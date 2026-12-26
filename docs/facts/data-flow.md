@@ -8,8 +8,8 @@ evidence header, precision/status vocabulary, unknown semantics, and template
 starter workflow.
 
 The public surface is intentionally policy-level. A rule either asks a
-bounded question with one `FlowQuery` and `flow.forbidden(query)`, or, for Go,
-an interprocedural one with a `FlowSpec` and `flow.flows(&spec)` (see
+bounded question with one `FlowQuery` and `flow.forbidden(query)`, or an
+interprocedural one with a `FlowSpec` and `flow.flows(&spec)` (see
 [Flows](#flows)). polint does not expose raw data-flow nodes, graph edges,
 solver IDs, summaries, provider rows, MIR IDs, or `AnalysisDb` to rule authors.
 
@@ -175,9 +175,10 @@ request-to-dangerous-call checks, but it is still preview:
 
 ## Flows
 
-`flow.flows(&spec)` answers an interprocedural question over a Go program and
-returns a `FlowAnswer`: every sink the tracked values reach, one `Flow` per sink
-site, and the unknowns that limited the search anywhere.
+`flow.flows(&spec)` answers an interprocedural question over the scanned Go,
+TypeScript and JavaScript code and returns a `FlowAnswer`: every sink the tracked
+values reach, one `Flow` per sink site, and the unknowns that limited the search
+anywhere.
 
 ```rust
 #[polint::rule(id = "local/request-to-sql", description = "Request data must not build SQL text", severity = "error")]
@@ -246,9 +247,15 @@ SARIF output renders as a code flow.
 package's step budget (`UnitBudget`), the question's deadline (`Deadline`),
 calls nested too deep or a recursive cycle that did not settle (`CallDepth`),
 dynamic calls with no known callee (`UnresolvedCall`), and a missing flow
-program for a scanned language (`NoProgram`). If a budget, deadline or depth
-limit cuts the search short, or a program is missing, `is_complete()` is
-false. An empty answer then leaves the question open.
+program for a scanned language (`NoProgram`). TypeScript and JavaScript add
+three more (see [Unknown values](#unknown-values)). If a budget, deadline or
+depth limit cuts the search short, a program is missing, or one of those three
+is present, `is_complete()` is false. An empty answer then leaves the question
+open.
+
+`Exact` says that a path through the control flow carries the value to the sink.
+It does not say that the conditions on that path can hold together:
+`let x = input(); if (b) x = "ls"; run(x)` is an exact flow, in Go as well.
 
 ### How Go is analysed
 
@@ -280,15 +287,83 @@ variables; one passed to a library function is assumed called by it
 program of hundreds of packages; each package has a step budget of two million
 facts per question and each question a two-minute deadline.
 
-### TypeScript and JavaScript
+### How TypeScript and JavaScript are analysed
 
-The solver has no TypeScript or JavaScript flow program yet. If the scan
-includes these files, `flows` adds `FlowUnknown::NoProgram` once to the
-answer and `is_complete()` returns false. Completeness applies to the whole
-scan, even for a query that matches only Go code. Mixed scans still return
-any Go flows found. For a Go-only scan, set `include = ["**/*.go"]` under
-`[workspace]` in `.polint.toml`. The separate `forbidden` query can still search the bounded
-value-flow graph.
+The first `flows` call lowers every scanned function into the same kind of flow
+program; a rule that never calls it pays nothing for it. Callees come from the
+refined call graph ([call-graph.md](call-graph.md)): only its exact and
+conservative edges are followed. Request types, imports and exports come from the
+same resolver as the other views.
+
+Functions and values outside the program are named like this, in `FlowSource`,
+`FlowSink`, `sanitizer` and the models:
+
+| Written | Name |
+|---|---|
+| `import { exec } from "node:child_process"`, `cp.exec` of an imported or required module | `child_process#exec` |
+| A global: `fetch`, `console.log`, `new Function` | `fetch`, `console.log`, `Function` |
+| A value read from a global or a module: `process.argv` | `process.argv`, as if it were a call |
+| A method of a parameter with a written type, `req: Request` from `express` | `(express#Request).get` |
+| Any other method | `(?).trim` |
+| A function of the program | `src/db.ts#raw`, `src/db.ts#Store.find` |
+
+A last name (`exec`, `Store.find`) works too. `parameter_of_type` takes a written
+type as `express#Request`, or `Request` for a global one.
+
+What each precision means:
+
+- `Exact`: every step is a local copy, text built with `+` or a template, a read
+  out of a tracked value, an awaited promise, or a modelled function named by its
+  import or global; every call has one exact callee; and the sink gets the value
+  itself, not an object or promise that holds it.
+- `Conservative`: the path also passes a property or element that was written, a
+  captured or module variable, a callback, an unknown key, several callees, a
+  method known by its name only, or a function without a model; or the value
+  arrives only if some operation throws.
+- `Heuristic`: the source is a request only by its parameters' names. In plain
+  JavaScript a handler has no types, so a parameter named `req` or `request` that
+  is followed by `res` or `response` is taken for a request. **A rule that keeps
+  only `Exact` flows does not see plain JavaScript handlers.**
+- `SetupAware` does not occur.
+
+#### Unknown values
+
+An answer without flows can mean that there is none, or that the value was lost.
+TypeScript and JavaScript answers say which:
+
+- `LeavesProgram`: a tracked value entered a function without a body or a model,
+  was thrown or yielded, or left a function that code outside the program can
+  call.
+- `UnknownOrigin`: a sink of the question gets a value, and the program does not
+  show where it comes from: a parameter of a function nothing in the program
+  calls or that was handed to a library, the result of a function without a
+  model, or a name that nothing defines. The sinks of a found flow are left out.
+- `UntrackedValue`: a function that holds a tracked value uses `eval` or `with`,
+  or a file has a syntax error or code the analysis did not read.
+
+`is_complete()` is true only without any of them: every tracked value was
+followed to its end, and every sink gets only values whose origin the program
+shows. It then also holds when no source of the question is in the program. Most
+answers on a real server are not complete, because responses, databases and
+templates are libraries. Report the flows, and read the unknowns as the places
+the question is still open. Go answers report no such unknowns: a Go question
+whose sources match nothing is complete.
+
+A misspelled sink matches nothing and gives an empty answer, which is complete if
+no tracked value leaves the program. Test a rule on a flow you know.
+
+#### Limits in TypeScript and JavaScript
+
+- The analysis does not enter packages. What goes into one without a model is
+  `LeavesProgram`, and its result is assumed to hold what went in.
+- Elements of an array are one place. So are all properties written with an
+  unknown key.
+- `throw`, `yield`, `new Promise`, `.call`, `.apply` and `.bind` are reported, not
+  followed.
+- A function the program exports and also calls counts as called only there. A
+  scan of a library therefore misses what its users pass.
+- `untracked(FlowValueKind::Number)` and the other kinds have no effect: there are
+  no types to tell. Numbers are recognised where an operator or a model makes one.
 
 ### Setup
 
@@ -305,11 +380,11 @@ every module root, files excluded by build tags, `_test.go` files without
 
 ### Models
 
-The built-in models (request data a gin or net/http handler reads, Watermill
+The built-in Go models (request data a gin or net/http handler reads, Watermill
 message payloads, GORM and `database/sql` query text, commands run, standard
 and structured logging, Watermill publishing, `strconv` and `uuid` parsers as
-sanitizers, comparisons as opaque, JSON and XML decoding as propagators) apply
-alongside a repository's own tables in `.polint/models/*.toml` (a file larger
+sanitizers, comparisons as opaque, JSON and XML decoding as propagators) and the
+built-in TypeScript models apply alongside a repository's own tables in `.polint/models/*.toml` (a file larger
 than 1 MiB, or one that resolves outside the repository, is reported and not
 read):
 
@@ -336,12 +411,43 @@ from = 0
 to = 1
 ```
 
+TypeScript and JavaScript have the same five tables as `[[ts_flow_source]]`,
+`[[ts_flow_sink]]`, `[[ts_flow_sanitizer]]`, `[[ts_flow_opaque]]` and
+`[[ts_flow_propagator]]`, with the names [above](#how-typescript-and-javascript-are-analysed):
+
+```toml
+[[ts_flow_sink]]
+kind = "sql"
+function = "some-database#query"
+arguments = [0]
+
+[[ts_flow_source]]
+kind = "http_request"
+parameter_type = "some-framework#Context"
+fields = ["query", "body"]
+
+[[ts_flow_propagator]]
+functions = ["some-package#clean"]
+from = "any"
+to = "result"
+```
+
+The built-in TypeScript kinds are the sources `http_request` (data of an Express,
+Node or web `Request`) and `process_input` (`process.argv`, `process.env`), and
+the sinks `exec` (`child_process`), `code` (`eval`, `Function`, `vm`), `file`
+(paths given to `fs`), `url` (`fetch`, `http`, `https`) and `log` (`console`).
+Number and boolean conversions are sanitizers. `encodeURIComponent` is not one:
+it leaves quotes and parentheses.
+
 A table names functions by `function` (or `functions`), or by `receivers` and
 `methods` (a method of a named type, through a pointer or not, or an interface
 method). Sources take `output = "result"` (the default) or
 `output = "argument"` with an `argument`, or a `parameter_type`; sinks take
 `arguments` or `arguments_from`; propagators move taint from argument `from`
-(or `"receiver"`) into what argument `to` points to. An invalid table is a
+(or `"receiver"`, or `"any"` of them) into what argument `to` points to, or into
+the `"result"`. A source with a `parameter_type` can list the `fields` of the
+parameter that are sources; without them all of it is. `receivers = ["?"]` names
+methods on an object whose type the TypeScript program does not show. An invalid table is a
 `polint/flow-model` warning and is left out; the other models still apply. The
 models take part in the run's analysis digests.
 

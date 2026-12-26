@@ -1,8 +1,9 @@
 //! The flow program the data-flow solver reads: per function body, numbered
 //! value slots and the statements that move values between them. A frontend
-//! lowers its own IR into this shape (Go: the semantic sidecar's SSA).
+//! lowers its own IR into this shape (Go: the semantic sidecar's SSA; TypeScript:
+//! its MIR, one slot per assignment).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// A function body's index in its [`FlowProgram`].
 pub(crate) type FnId = u32;
@@ -20,6 +21,10 @@ pub(crate) enum Step {
     Elem,
     /// What a pointer points to.
     Deref,
+    /// The value a promise settles to.
+    Settled,
+    /// The names of an object's properties.
+    Names,
     /// The Nth value of a tuple (a call with several results).
     Result(u16),
     /// The Nth free-variable binding of a closure of the body with this id
@@ -174,6 +179,30 @@ pub(crate) struct FlowFunction {
     /// `n` a number, `.` anything else); empty when every slot is `.`.
     pub(crate) classes: Vec<u8>,
     pub(crate) stmts: Vec<Stmt>,
+    /// What the frontend could not settle; empty for Go.
+    pub(crate) unsure: Unsure,
+}
+
+/// What a frontend without a full type checker leaves unsure about a body.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Unsure {
+    /// Statements that may not move the value they name: a property write
+    /// another write replaces, or a call matched by its method's name.
+    pub(crate) may: BTreeSet<u32>,
+    /// Calls that may also reach a function that is not among their callees.
+    pub(crate) open: BTreeSet<u32>,
+    /// The parameter that takes every argument from its position on.
+    pub(crate) rest: Option<u16>,
+    /// Parameters whose type is guessed from their names.
+    pub(crate) guessed: BTreeMap<Slot, String>,
+    /// Slots whose value comes from code the program does not show.
+    pub(crate) outside: BTreeSet<Slot>,
+    /// Slots that hold text or a number, which no callee can change.
+    pub(crate) text: BTreeSet<Slot>,
+    /// Code the program does not show may call the body.
+    pub(crate) exposed: bool,
+    /// Constructs that can use any value of the body unseen, with their lines.
+    pub(crate) untracked: BTreeSet<(u32, String)>,
 }
 
 /// Kinds of values a query can declare unable to carry what it tracks: a value
@@ -220,6 +249,10 @@ pub(crate) struct FlowProgram {
     pub(crate) by_name: BTreeMap<String, FnId>,
     pub(crate) symbols: Vec<String>,
     symbol_ids: BTreeMap<String, Sym>,
+    /// Every call has its receiver as argument 0, a value that leaves the
+    /// program is reported, an element may be any property, and an exact flow
+    /// is one whole value reaching a known sink.
+    pub(crate) strict: bool,
 }
 
 impl FlowProgram {
@@ -231,6 +264,11 @@ impl FlowProgram {
         self.symbols.push(name.to_string());
         self.symbol_ids.insert(name.to_string(), id);
         id
+    }
+
+    /// The symbol of a name some path uses.
+    pub(crate) fn known_symbol(&self, name: &str) -> Option<Sym> {
+        self.symbol_ids.get(name).copied()
     }
 
     pub(crate) fn symbol_name(&self, sym: Sym) -> &str {

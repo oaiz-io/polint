@@ -39,7 +39,7 @@ no-leak proof all exist. Broad raw graph/database APIs stay deferred.
 | `CallGraph<'_>` | preview | Resolved call edges under `polint::sdk::facts`; derives `call_graph`; documented in `docs/facts/call-graph.md`. Edges carry precision and resolution algorithm; unresolved sites stay in `polint unknowns --cap calls`; `Option<CallGraph<'_>>` runs a rule without it. Temp-repo SDK test in `crates/polint/tests/cli.rs`. |
 | `GoTypes<'_>` | preview | Typed Go frontend facts under `polint::sdk::facts`; derives `go_types`; documented in `docs/facts/go-semantic-types.md`. Unavailable (setup missing) when the frontend loaded no package; `Option<GoTypes<'_>>` runs a rule without it. Temp-repo SDK test in `crates/polint/tests/cli.rs`. |
 | `Routes<'_>` | preview | Framework routes from the typed Go frontend under `polint::sdk::facts`; derives `routes`; documented in `docs/facts/routes.md`. Built-in models for gin, chi, net/http and Watermill, repository models in `.polint/models/*.toml` (`[[go_route]]`); every route carries path and middleware completeness flags; an interpretation budget stop is a `budget_exceeded` completeness. Unavailable (setup missing) when the frontend loaded no package; `Option<Routes<'_>>` runs a rule without it. Temp-repo SDK test in `crates/polint/tests/cli.rs`. |
-| `DataFlow<'_>` | preview | Policy-level view documented in `docs/facts/data-flow.md`; v1.4 backs bounded source/sink/barrier queries while raw graph APIs stay private. `flows(&FlowSpec)` answers interprocedural Go questions with each flow's path, precision and unknowns; models are data (`[[go_flow_*]]` tables). |
+| `DataFlow<'_>` | preview | Policy-level view documented in `docs/facts/data-flow.md`; v1.4 backs bounded source/sink/barrier queries while raw graph APIs stay private. `flows(&FlowSpec)` answers interprocedural Go, TypeScript and JavaScript questions with each flow's path, precision and unknowns; models are data (`[[go_flow_*]]` and `[[ts_flow_*]]` tables). |
 | `Evidence<'_>` | internal | Evidence remains diagnostic rendering data, not a rule-author SDK view; see `docs/facts/evidence.md`. |
 | Effects/Summaries | internal | Private analysis substrate; no public SDK, stable CLI JSON, or docs/facts contract yet. |
 | Types/Values/Aliases | internal | Private precision substrate; no public SDK, stable CLI JSON, or docs/facts contract yet. |
@@ -241,8 +241,8 @@ functions, how sure each path is, and what the analysis could not see. The
 existing `DataFlow<'_>` view gains one method, `flows(&FlowSpec)`, and the
 question and answer types it uses are promoted; the solver, its summaries and
 the flow program stay crate-private, and sources, sinks, sanitizers and
-propagators beyond the built-in ones are data (`[[go_flow_*]]` tables in
-`.polint/models/*.toml`), not Rust API.
+propagators beyond the built-in ones are data (`[[go_flow_*]]` and
+`[[ts_flow_*]]` tables in `.polint/models/*.toml`), not Rust API.
 
 | Surface | Disposition | Required gates and notes |
 |---|---|---|
@@ -254,11 +254,11 @@ propagators beyond the built-in ones are data (`[[go_flow_*]]` tables in
 | `Flow` | preview | Source, sink, sink argument, steps, precision, unknowns; `diagnostic` with located path evidence (SARIF code flows). Probe witness `_assert_flow`. |
 | `FlowStep` | preview | File, path, line, column, function. Probe witness `_assert_flowstep`. |
 | `FlowPrecision` | preview | Non-exhaustive: exact, setup-aware, conservative, heuristic. Probe witness `_assert_flowprecision`. |
-| `FlowUnknown` | preview | Non-exhaustive: unit budget, deadline, call depth, unresolved call, no flow program for a scanned language. Probe witness `_assert_flowunknown`. |
+| `FlowUnknown` | preview | Non-exhaustive: unit budget, deadline, call depth, unresolved call, no flow program for a scanned language; for TypeScript and JavaScript also a value that leaves the program, a sink's value of unknown origin, and a construct that is not followed. Probe witness `_assert_flowunknown`. |
 
 The `ALLOWED_PRELUDE` count moved `143 -> 152` for these additions.
-`flows` returns Go paths and reports `NoProgram` when the scan includes
-TypeScript or JavaScript, even in a mixed-language repository.
+`flows` returns the paths of every scanned language. It reports `NoProgram` when
+the Go frontend loaded no program for scanned Go files.
 
 ## Additive source lookup methods on existing views (no prelude change)
 

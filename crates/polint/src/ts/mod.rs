@@ -15,6 +15,8 @@ pub use unavailable::semantic_graph;
 pub mod binding;
 pub(crate) mod constraints;
 pub mod error;
+#[cfg(feature = "lang-typescript")]
+pub(crate) mod flow;
 mod frontend;
 mod hash;
 pub mod ids;

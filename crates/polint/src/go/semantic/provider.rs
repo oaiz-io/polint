@@ -113,7 +113,7 @@ pub struct GoSemanticRequest {
     pub dataflow: bool,
     /// The data-flow models (the built-in ones and the repository's), when the
     /// plan reads data flow.
-    pub flow_models: Option<std::sync::Arc<crate::go::flow_models::GoFlowModels>>,
+    pub flow_models: Option<std::sync::Arc<crate::flow_models::FlowModels>>,
     /// Route-model files or tables that could not be used, reported once by
     /// the provider.
     pub route_model_problems: Vec<String>,
@@ -370,7 +370,7 @@ fn derive_go_semantic_with_runner(
                 models
                     .problems
                     .iter()
-                    .map(|problem| flow_model_diagnostic(problem)),
+                    .map(|problem| crate::flow_models::problem_diagnostic(problem)),
             );
         }
     }
@@ -776,17 +776,6 @@ fn route_model_diagnostic(problem: &str) -> Diagnostic {
         "<workspace>",
         TextRange::point(1, 1),
         format!("route model not used: {problem}"),
-    )
-}
-
-/// A data-flow model file or table the run could not use; the other models
-/// apply.
-fn flow_model_diagnostic(problem: &str) -> Diagnostic {
-    Diagnostic::warning(
-        "polint/flow-model",
-        "<workspace>",
-        TextRange::point(1, 1),
-        format!("data-flow model not used: {problem}"),
     )
 }
 

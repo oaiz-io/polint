@@ -230,6 +230,7 @@ fn lower_flow_body(program: &mut FlowProgram, row: &GoFlowRowFrame) {
         consts: body.consts.clone(),
         classes: body.classes.as_bytes().to_vec(),
         stmts,
+        ..FlowFunction::default()
     };
     if valid(&function, body) {
         program.add(function);

@@ -5712,6 +5712,107 @@ pub(crate) fn request_to_sql(ctx: &mut RuleCtx<'_>, flow: DataFlow<'_>) -> RuleR
     );
 }
 
+/// A web server in JavaScript whose handlers and routes are in different files,
+/// with models of its own database, and a rule that reports what it is told.
+fn write_ts_dataflow_rule_repo(root: &Path) {
+    write_file(
+        &root.join(".polint.toml"),
+        "[workspace]\ninclude = [\"src/**\"]\nexclude = []\n\n[rules]\npaths = [\".polint/rules\"]\n",
+    );
+    write_file(
+        &root.join("src/handlers.js"),
+        r#"const db = require("some-database");
+const { clean } = require("some-package");
+
+function find(name) {
+  return db.query("SELECT * FROM items WHERE name = '" + name + "'");
+}
+
+exports.search = function (req, res) {
+  res.send(find(req.query.name));
+};
+
+exports.quoted = function (req, res) {
+  res.send(db.query("SELECT * FROM items WHERE id = " + Number(req.query.id)));
+};
+
+exports.cleaned = function (req, res) {
+  res.send(db.query(clean(req.query.name)));
+};
+"#,
+    );
+    write_file(
+        &root.join("src/koa.js"),
+        r#"const db = require("some-database");
+
+exports.search = async (ctx) => {
+  ctx.body = await db.query(ctx.query.name);
+};
+"#,
+    );
+    write_file(
+        &root.join("src/routes.js"),
+        r#"const express = require("express");
+const handlers = require("./handlers");
+
+const app = express();
+app.get("/search", handlers.search);
+app.get("/quoted", handlers.quoted);
+app.get("/cleaned", handlers.cleaned);
+"#,
+    );
+    write_file(
+        &root.join(".polint/models/flows.toml"),
+        r#"
+[[ts_flow_sink]]
+kind = "sql"
+function = "some-database#query"
+arguments = [0]
+
+[[ts_flow_sink]]
+kind = "sql"
+function = "some-database#raw"
+argument = 0
+"#,
+    );
+    write_phase41_rule_pack(
+        root,
+        r#"use std::process::ExitCode;
+use polint::runner;
+mod rule;
+fn main() -> ExitCode {
+    runner::run_cli(vec![rule::request_to_sql()])
+}
+"#,
+        r#"use polint::sdk::prelude::*;
+
+#[polint::rule(id = "local/request-to-sql", description = "Request data must not build SQL text", severity = "error")]
+pub(crate) fn request_to_sql(ctx: &mut RuleCtx<'_>, flow: DataFlow<'_>, _graph: CallGraph<'_>) -> RuleResult {
+    let spec = FlowSpec::new()
+        .source(FlowSource::model("http_request"))
+        .sink(FlowSink::model("sql"));
+    let answer = flow.flows(&spec);
+    for found in &answer.flows {
+        ctx.report(found.diagnostic(ctx.rule_id(), format!("request data builds SQL text in {}", found.sink.function)));
+    }
+    let mut unknowns = answer.unknowns.iter().map(|unknown| match unknown {
+        FlowUnknown::LeavesProgram { function, callee: Some(callee), .. } => format!("{function} into {callee}"),
+        FlowUnknown::UnknownOrigin { function, line } => format!("{function} line {line} from an unknown origin"),
+        other => format!("{other:?}"),
+    }).collect::<Vec<_>>();
+    unknowns.sort();
+    ctx.report(Diagnostic::warning(
+        ctx.rule_id(),
+        "<workspace>",
+        DiagnosticRange::point(1, 1),
+        format!("complete: {}; {}", answer.is_complete(), unknowns.join("; ")),
+    ));
+    Ok(())
+}
+"#,
+    );
+}
+
 fn write_typed_go_views_rule_repo(root: &Path, with_module: bool) {
     write_file(
         &root.join(".polint.toml"),
@@ -11753,12 +11854,81 @@ pub(crate) fn coverage(
         assert_eq!(reports.len(), 1, "{json:#?}");
         assert_eq!(
             reports[0]["message"],
-            "flows=0 complete=false unknowns=[NoProgram] bounded=control_flow"
+            "flows=0 complete=true unknowns=[] bounded=control_flow"
         );
         assert!(
             diagnostics_for_rule(&json, "polint/resource-budget")
                 .iter()
                 .any(|d| diagnostic_has_evidence(d, "budget", "cfg_dominance_pairs")),
+            "{json:#?}"
+        );
+    }
+
+    #[test]
+    fn dataflow_flows_answer_an_outside_rule_over_plain_javascript() {
+        let temp = tempfile::tempdir().unwrap();
+        write_ts_dataflow_rule_repo(temp.path());
+        let check = |options: &[&str]| {
+            stdout_json(
+                polint_cmd()
+                    .current_dir(temp.path())
+                    .args(["check", "--format", "json", "--fail-on", "none"])
+                    .args(options)
+                    .assert()
+                    .success(),
+            )
+        };
+        // Without stored package graphs, writing them, and reading them.
+        let json = check(&["--no-cache"]);
+        for run in ["cold", "warm"] {
+            assert_eq!(
+                check(&[])["diagnostics"],
+                json["diagnostics"],
+                "a {run} store changes no flow"
+            );
+        }
+
+        let reports = diagnostics_for_rule(&json, "local/request-to-sql");
+        let flows = reports
+            .iter()
+            .filter(|report| report["severity"] == "error")
+            .collect::<Vec<_>>();
+        assert_eq!(flows.len(), 2, "a number is no SQL text: {json:#?}");
+        assert_eq!(
+            flows[0]["message"],
+            "request data builds SQL text in src/handlers.js#find"
+        );
+        assert!(
+            diagnostic_has_evidence(flows[0], "flow_precision", "heuristic"),
+            "only the parameters' names say that this is a request: {json:#?}"
+        );
+        let steps = flows[0]["evidence_v1"]["paths"][0]["edges"]
+            .as_array()
+            .unwrap_or_else(|| panic!("the flow has its steps: {json:#?}"))
+            .iter()
+            .map(|edge| edge["location"]["range"]["start_line"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!((steps.first(), steps.last()), (Some(&9), Some(&5)));
+        let summary = reports
+            .iter()
+            .find(|report| report["severity"] == "warn" || report["severity"] == "warning")
+            .and_then(|report| report["message"].as_str())
+            .unwrap_or_else(|| panic!("the rule says what is unknown: {json:#?}"));
+        assert!(summary.starts_with("complete: false"), "{summary}");
+        assert!(
+            summary.contains("into some-package#clean"),
+            "a package without a model on the way is named: {summary}"
+        );
+        assert!(
+            summary.contains("line 4 from an unknown origin"),
+            "a handler no model knows is not called clean: {summary}"
+        );
+        let problems = diagnostics_for_rule(&json, "polint/flow-model");
+        assert_eq!(problems.len(), 1, "{json:#?}");
+        assert!(
+            problems[0]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("ts_flow_sink 1: unknown field `argument`")),
             "{json:#?}"
         );
     }

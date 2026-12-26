@@ -38,9 +38,11 @@ pub(crate) enum FlowSourceKind {
 
 impl FlowSource {
     /// The sources the data-flow models of one kind name: the built-in
-    /// `http_request` (request data a gin or net/http handler reads) and
-    /// `message_payload` (a Watermill handler's message), or a repository
-    /// model's kind (`[[go_flow_source]]` in `.polint/models/*.toml`).
+    /// `http_request` (request data a gin, net/http, Express, Node or web
+    /// handler reads), `message_payload` (a Watermill handler's message) and
+    /// `process_input` (`process.argv` and `process.env`), or a repository
+    /// model's kind (`[[go_flow_source]]` or `[[ts_flow_source]]` in
+    /// `.polint/models/*.toml`).
     pub fn model(kind: impl Into<String>) -> Self {
         Self {
             kind: FlowSourceKind::Model(kind.into()),
@@ -48,7 +50,8 @@ impl FlowSource {
     }
 
     /// The result of a call to `function`: a qualified name
-    /// (`example.com/app/auth.Token`), a method as `Type.Method`, or a last name.
+    /// (`example.com/app/auth.Token`, `src/auth.ts#token`), a method as
+    /// `Type.Method`, or a last name.
     pub fn call_result(function: impl Into<String>) -> Self {
         Self {
             kind: FlowSourceKind::CallResult(function.into()),
@@ -63,8 +66,9 @@ impl FlowSource {
         }
     }
 
-    /// Every parameter of a type, written as the type checker prints it
-    /// (`*net/http.Request`).
+    /// Every parameter of a type, written as the Go type checker prints it
+    /// (`*net/http.Request`), or for TypeScript as the module and name of the
+    /// written type (`express#Request`).
     pub fn parameter_of_type(type_name: impl Into<String>) -> Self {
         Self {
             kind: FlowSourceKind::ParameterOfType(type_name.into()),
@@ -119,8 +123,10 @@ pub(crate) enum FlowSinkKind {
 impl FlowSink {
     /// The sinks the data-flow models of one kind name: the built-in `sql`
     /// (GORM and `database/sql` query text), `exec` (commands run), `log` and
-    /// `publish` (Watermill), or a repository model's kind
-    /// (`[[go_flow_sink]]` in `.polint/models/*.toml`).
+    /// `publish` (Watermill), for TypeScript `exec`, `code` (text run as code),
+    /// `file` (paths opened), `url` (addresses requested) and `log`, or a
+    /// repository model's kind (`[[go_flow_sink]]` or `[[ts_flow_sink]]` in
+    /// `.polint/models/*.toml`).
     pub fn model(kind: impl Into<String>) -> Self {
         Self {
             kind: FlowSinkKind::Model(kind.into()),
@@ -221,10 +227,12 @@ pub enum FlowPrecision {
     SetupAware,
     /// The path passes a class-hierarchy call candidate, a call with no known
     /// callee, a package variable, or a library function without a model
-    /// (assumed to pass its arguments to its result).
+    /// (assumed to pass its arguments to its result). In TypeScript also a
+    /// written property, a captured variable or a callback.
     Conservative,
     /// The path enters a function literal assumed to be called by the library
-    /// function it was passed to.
+    /// function it was passed to, or starts at a TypeScript parameter that is a
+    /// request only by its name.
     Heuristic,
 }
 
@@ -253,9 +261,40 @@ pub enum FlowUnknown {
         /// The call's line.
         line: u32,
     },
-    /// At least one scanned language has no flow program. This includes
-    /// TypeScript and JavaScript, and Go when the frontend loaded no program.
+    /// At least one scanned language has no flow program: the Go frontend
+    /// loaded none, or the host was built without the language.
     NoProgram,
+    /// A tracked value went where the analysed code does not show what happens
+    /// to it: into a function without a body or a model, or out of a function
+    /// that code outside the program can call. TypeScript and JavaScript only.
+    LeavesProgram {
+        /// The function the value leaves.
+        function: String,
+        /// The line it leaves at.
+        line: u32,
+        /// The function it enters, when it has a name; none when the value is
+        /// returned or stored on an object the caller holds.
+        callee: Option<String>,
+    },
+    /// A sink gets a value, and the analysed code does not show where it comes
+    /// from. TypeScript and JavaScript only.
+    UnknownOrigin {
+        /// The function the sink is in.
+        function: String,
+        /// The sink's line.
+        line: u32,
+    },
+    /// A function that holds a tracked value uses a construct the analysis does
+    /// not follow, or a file has code the analysis did not read. TypeScript and
+    /// JavaScript only.
+    UntrackedValue {
+        /// The function, or the file for code that was not read.
+        function: String,
+        /// The construct's line.
+        line: u32,
+        /// The construct, such as `eval` or `syntax error`.
+        construct: String,
+    },
 }
 
 /// A place on a flow's path.
@@ -335,8 +374,11 @@ pub struct FlowAnswer {
 }
 
 impl FlowAnswer {
-    /// Whether every scanned source language had a program and no budget,
-    /// deadline or call depth limit cut the search short.
+    /// Whether every scanned source language had a program, no budget, deadline
+    /// or call depth limit cut the search short, and, for TypeScript and
+    /// JavaScript, every tracked value was followed to its end and every sink
+    /// gets only values whose origin the program shows. Only then does an empty
+    /// answer say that there is no flow.
     pub fn is_complete(&self) -> bool {
         !self.unknowns.iter().any(|unknown| {
             matches!(
@@ -345,6 +387,9 @@ impl FlowAnswer {
                     | FlowUnknown::Deadline
                     | FlowUnknown::CallDepth { .. }
                     | FlowUnknown::NoProgram
+                    | FlowUnknown::LeavesProgram { .. }
+                    | FlowUnknown::UnknownOrigin { .. }
+                    | FlowUnknown::UntrackedValue { .. }
             )
         })
     }
@@ -371,6 +416,22 @@ fn unknown_label(unknown: &FlowUnknown) -> String {
         FlowUnknown::UnresolvedCall { function, line } => {
             format!("unresolved call: {function} line {line}")
         }
+        FlowUnknown::LeavesProgram {
+            function,
+            line,
+            callee: Some(callee),
+        } => format!("leaves the program: {function} line {line} into {callee}"),
+        FlowUnknown::LeavesProgram { function, line, .. } => {
+            format!("leaves the program: {function} line {line}")
+        }
+        FlowUnknown::UnknownOrigin { function, line } => {
+            format!("unknown origin: {function} line {line}")
+        }
+        FlowUnknown::UntrackedValue {
+            function,
+            line,
+            construct,
+        } => format!("untracked value: {function} line {line} uses {construct}"),
         FlowUnknown::NoProgram => "no flow program for a scanned language".to_string(),
     }
 }

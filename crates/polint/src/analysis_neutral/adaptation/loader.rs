@@ -27,8 +27,8 @@ struct ModelFileToml {
     /// and validates them.
     #[serde(default)]
     go_route: Vec<toml::Value>,
-    /// So do data-flow models; the Go flow-model loader reads and validates
-    /// them.
+    /// So do data-flow models, one set of tables per language; the flow-model
+    /// loader reads and validates them.
     #[serde(default)]
     go_flow_source: Vec<toml::Value>,
     #[serde(default)]
@@ -39,6 +39,16 @@ struct ModelFileToml {
     go_flow_opaque: Vec<toml::Value>,
     #[serde(default)]
     go_flow_propagator: Vec<toml::Value>,
+    #[serde(default)]
+    ts_flow_source: Vec<toml::Value>,
+    #[serde(default)]
+    ts_flow_sink: Vec<toml::Value>,
+    #[serde(default)]
+    ts_flow_sanitizer: Vec<toml::Value>,
+    #[serde(default)]
+    ts_flow_opaque: Vec<toml::Value>,
+    #[serde(default)]
+    ts_flow_propagator: Vec<toml::Value>,
 }
 
 impl ModelFileToml {
@@ -49,7 +59,12 @@ impl ModelFileToml {
             && self.go_flow_sink.is_empty()
             && self.go_flow_sanitizer.is_empty()
             && self.go_flow_opaque.is_empty()
-            && self.go_flow_propagator.is_empty())
+            && self.go_flow_propagator.is_empty()
+            && self.ts_flow_source.is_empty()
+            && self.ts_flow_sink.is_empty()
+            && self.ts_flow_sanitizer.is_empty()
+            && self.ts_flow_opaque.is_empty()
+            && self.ts_flow_propagator.is_empty())
     }
 }
 

@@ -1,0 +1,184 @@
+//! Data-flow models of one language: the built-in ones and a repository's
+//! source, sink, sanitizer, opaque and propagator tables of
+//! `.polint/models/*.toml` (`[[go_flow_sink]]`, `[[ts_flow_sink]]`), which
+//! apply alongside them. See `docs/facts/data-flow.md`.
+
+use std::path::Path;
+
+use crate::analysis_neutral::taint::models::{
+    Models, PropagatorModel, SinkModel, SourceModel, Target,
+};
+use crate::diagnostics::{Diagnostic, TextRange};
+use crate::go::model_files::{ModelFile, model_files};
+
+/// The keys a table of each kind may have.
+const TARGET_KEYS: &[&str] = &["function", "functions", "receivers", "methods"];
+const SOURCE_KEYS: &[&str] = &["kind", "output", "argument", "parameter_type", "fields"];
+const SINK_KEYS: &[&str] = &["kind", "arguments", "arguments_from"];
+const PROPAGATOR_KEYS: &[&str] = &["from", "to"];
+
+/// The built-in models and a repository's own.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct FlowModels {
+    pub(crate) models: Models,
+    /// One message per model file or table that could not be used, naming the
+    /// file. Such a table is left out; the other models still apply.
+    pub(crate) problems: Vec<String>,
+    /// The digest of the built-in models and of every repository table read.
+    pub(crate) digest: String,
+}
+
+/// A data-flow model file or table the run could not use; the other models
+/// apply.
+pub(crate) fn problem_diagnostic(problem: &str) -> Diagnostic {
+    Diagnostic::warning(
+        "polint/flow-model",
+        "<workspace>",
+        TextRange::point(1, 1),
+        format!("data-flow model not used: {problem}"),
+    )
+}
+
+/// Reads the built-in models and every table under `.polint/models` whose name
+/// starts with `prefix` (`go_flow_`).
+pub(crate) fn load(root: &Path, built_in: &str, prefix: &str) -> FlowModels {
+    let mut models = Models::parse(built_in).expect("the built-in flow models parse");
+    let mut problems = Vec::new();
+    let mut digest_parts = vec![built_in.to_string()];
+    for ModelFile { name, text } in model_files(root) {
+        let text = match text {
+            Ok(text) => text,
+            Err(error) => {
+                problems.push(format!("{name}: could not be read: {error}"));
+                continue;
+            }
+        };
+        let table = match toml::from_str::<toml::Table>(&text) {
+            Ok(table) => table,
+            Err(error) => {
+                problems.push(format!("{name}: invalid flow model: {error}"));
+                continue;
+            }
+        };
+        let mut read = Models::default();
+        for (key, value) in &table {
+            let Some(kind) = key.strip_prefix(prefix) else {
+                continue;
+            };
+            let Some(entries) = value.as_array() else {
+                problems.push(format!("{name}: `{key}` must be an array of tables"));
+                continue;
+            };
+            for (index, entry) in entries.iter().enumerate() {
+                if let Err(problem) = read_table(&mut read, prefix, kind, entry) {
+                    problems.push(format!("{name}: {key} {index}: {problem}"));
+                }
+            }
+        }
+        if read != Models::default() {
+            digest_parts.push(name);
+            digest_parts.push(text);
+            models.extend(read);
+        }
+    }
+    let parts = digest_parts.iter().map(String::as_str).collect::<Vec<_>>();
+    FlowModels {
+        models,
+        problems,
+        digest: crate::internal_core::stable_hash(&parts),
+    }
+}
+
+/// Reads one `[[<prefix><kind>]]` table into `models`.
+fn read_table(
+    models: &mut Models,
+    prefix: &str,
+    kind: &str,
+    entry: &toml::Value,
+) -> Result<(), String> {
+    let Some(table) = entry.as_table() else {
+        return Err("must be a table".to_string());
+    };
+    let allowed: Vec<&str> = match kind {
+        "source" => TARGET_KEYS.iter().chain(SOURCE_KEYS).copied().collect(),
+        "sink" => TARGET_KEYS.iter().chain(SINK_KEYS).copied().collect(),
+        "sanitizer" | "opaque" => TARGET_KEYS.to_vec(),
+        "propagator" => TARGET_KEYS.iter().chain(PROPAGATOR_KEYS).copied().collect(),
+        _ => return Err(format!("unknown table `{prefix}{kind}`")),
+    };
+    if let Some(unknown) = table.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(format!("unknown field `{unknown}`"));
+    }
+    let parse_error = |error: toml::de::Error| error.message().to_string();
+    match kind {
+        "source" => {
+            let model: SourceModel = entry.clone().try_into().map_err(parse_error)?;
+            if model.kind.trim().is_empty() {
+                return Err("`kind` must not be empty".to_string());
+            }
+            match model.output.as_deref() {
+                None | Some("result") => {}
+                Some("argument") if model.argument.is_some() => {}
+                Some("argument") => {
+                    return Err("`output = \"argument\"` needs an `argument`".to_string());
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "unknown output `{other}` (expected `result` or `argument`)"
+                    ));
+                }
+            }
+            if model.parameter_type.is_none() {
+                check_target(&model.target)?;
+                if !model.fields.is_empty() {
+                    return Err("`fields` needs a `parameter_type`".to_string());
+                }
+            }
+            models.sources.push(model);
+        }
+        "sink" => {
+            let model: SinkModel = entry.clone().try_into().map_err(parse_error)?;
+            if model.kind.trim().is_empty() {
+                return Err("`kind` must not be empty".to_string());
+            }
+            check_target(&model.target)?;
+            models.sinks.push(model);
+        }
+        "sanitizer" | "opaque" => {
+            let target: Target = entry.clone().try_into().map_err(parse_error)?;
+            check_target(&target)?;
+            if kind == "sanitizer" {
+                models.sanitizers.push(target);
+            } else {
+                models.opaque.push(target);
+            }
+        }
+        _ => {
+            let model: PropagatorModel = entry.clone().try_into().map_err(parse_error)?;
+            check_target(&model.target)?;
+            models.propagators.push(model);
+        }
+    }
+    Ok(())
+}
+
+/// A model names functions by `function`/`functions`, or by both `receivers`
+/// and `methods`, not by both forms.
+fn check_target(target: &Target) -> Result<(), String> {
+    let names_functions = target
+        .function
+        .as_deref()
+        .is_some_and(|function| !function.trim().is_empty())
+        || !target.functions.is_empty();
+    let names_methods = !target.receivers.is_empty() && !target.methods.is_empty();
+    match (names_functions, names_methods) {
+        (true, true) => Err(
+            "name either a `function` (or `functions`) or `receivers` and `methods`, not both"
+                .to_string(),
+        ),
+        (false, false) => {
+            Err("needs a `function` or `functions`, or both `receivers` and `methods`".to_string())
+        }
+        _ => Ok(()),
+    }
+}

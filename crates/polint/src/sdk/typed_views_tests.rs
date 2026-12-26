@@ -319,8 +319,8 @@ fn flows_report_no_program_when_a_mixed_scan_loaded_no_go_package() {
 
 #[cfg(feature = "lang-typescript")]
 #[test]
-fn flows_keep_go_findings_but_report_missing_javascript_coverage() {
-    use crate::sdk::facts::{DataFlow, FlowSink, FlowSource, FlowSpec, FlowUnknown};
+fn flows_answer_both_languages_of_a_mixed_scan() {
+    use crate::sdk::facts::{DataFlow, FlowSink, FlowSource, FlowSpec};
 
     let (_temp, output) = run_files(
         Some(MODULE),
@@ -343,14 +343,13 @@ fn flows_keep_go_findings_but_report_missing_javascript_coverage() {
         .source(FlowSource::named(["token"]))
         .sink(FlowSink::call("send"));
     let answer = flow.flows(&spec);
-    assert_eq!(answer.flows.len(), 1);
-    assert_eq!(answer.flows[0].sink.path, "typed.go");
-    assert_eq!(answer.unknowns, vec![FlowUnknown::NoProgram]);
-    assert!(!answer.is_complete());
-    assert_eq!(
-        flow.flows(&FlowSpec::new()).unknowns,
-        vec![FlowUnknown::NoProgram]
-    );
+    let sinks = answer
+        .flows
+        .iter()
+        .map(|flow| (flow.sink.path.as_str(), flow.sink_argument))
+        .collect::<Vec<_>>();
+    assert_eq!(sinks, vec![("typed.go", Some(0)), ("app.js", Some(0))]);
+    assert!(answer.is_complete(), "{:?}", answer.unknowns);
 }
 
 #[test]

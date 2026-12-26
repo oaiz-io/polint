@@ -1,0 +1,144 @@
+# Data-flow models of Node's own modules and of the web platform.
+#
+# A function is named by its module and export (`child_process#exec`; `node:`
+# is left out), a global by its own name (`fetch`, `console.log`). `receivers`
+# names a written type (`express#Request`), or `?` for an object whose type the
+# program does not show. A value read from a global or a module is named the
+# same way (`process.argv`). See `docs/facts/data-flow.md`.
+
+# Data a client controls.
+
+[[source]]
+kind = "http_request"
+parameter_type = "express#Request"
+fields = [
+    "query", "params", "body", "headers", "rawHeaders", "cookies", "signedCookies", "url",
+    "originalUrl", "path", "hostname", "host", "ip", "file", "files",
+]
+
+[[source]]
+kind = "http_request"
+receivers = ["express#Request"]
+methods = ["get", "header", "param"]
+
+[[source]]
+kind = "http_request"
+parameter_type = "http#IncomingMessage"
+fields = ["url", "headers", "rawHeaders"]
+
+[[source]]
+kind = "http_request"
+parameter_type = "Request"
+fields = ["url", "headers", "body"]
+
+[[source]]
+kind = "http_request"
+receivers = ["Request"]
+methods = ["json", "text", "formData", "arrayBuffer", "blob"]
+
+# Input of the process.
+
+[[source]]
+kind = "process_input"
+functions = ["process.argv", "process.env", "process#argv", "process#env"]
+
+# Runs a command.
+
+[[sink]]
+kind = "exec"
+functions = ["child_process#exec", "child_process#execSync"]
+arguments = [0]
+
+[[sink]]
+kind = "exec"
+functions = [
+    "child_process#spawn", "child_process#spawnSync", "child_process#execFile",
+    "child_process#execFileSync",
+]
+arguments = [0, 1]
+
+# Runs text as code.
+
+[[sink]]
+kind = "code"
+functions = ["eval", "vm#runInThisContext", "vm#runInNewContext", "vm#runInContext"]
+arguments = [0]
+
+[[sink]]
+kind = "code"
+functions = ["Function"]
+
+# Opens a path.
+
+[[sink]]
+kind = "file"
+functions = [
+    "fs#readFile", "fs#readFileSync", "fs#writeFile", "fs#writeFileSync", "fs#appendFile",
+    "fs#appendFileSync", "fs#open", "fs#openSync", "fs#createReadStream",
+    "fs#createWriteStream", "fs#unlink", "fs#unlinkSync", "fs#rm", "fs#rmSync",
+    "fs#readdir", "fs#readdirSync", "fs/promises#readFile", "fs/promises#writeFile",
+    "fs/promises#appendFile", "fs/promises#open", "fs/promises#unlink", "fs/promises#rm",
+    "fs/promises#readdir", "fs#promises.readFile", "fs#promises.writeFile",
+    "fs#promises.appendFile", "fs#promises.open", "fs#promises.unlink", "fs#promises.rm",
+    "fs#promises.readdir",
+]
+arguments = [0]
+
+# Requests an address.
+
+[[sink]]
+kind = "url"
+functions = ["fetch", "http#get", "http#request", "https#get", "https#request"]
+arguments = [0]
+
+[[sink]]
+kind = "log"
+functions = ["console.log", "console.info", "console.warn", "console.error", "console.debug", "console.trace"]
+
+# The result is a number or a boolean, never text.
+
+[[sanitizer]]
+functions = ["Number", "parseInt", "parseFloat", "Number.parseInt", "Number.parseFloat", "BigInt", "Boolean"]
+
+# Nothing comes out: a number, a boolean, or the end of the value.
+
+[[opaque]]
+functions = [
+    "isNaN", "isFinite", "Array.isArray", "Number.isInteger", "Number.isNaN", "Number.isFinite",
+    "Number.isSafeInteger", "Math.abs", "Math.ceil", "Math.floor", "Math.max", "Math.min",
+    "Math.random", "Math.round", "Math.trunc", "Date.now", "clearTimeout", "clearInterval",
+]
+
+[[opaque]]
+receivers = ["?"]
+methods = ["startsWith", "endsWith", "includes", "indexOf", "lastIndexOf", "localeCompare", "charCodeAt", "test"]
+
+[[opaque]]
+receivers = ["express#Response"]
+methods = [
+    "send", "json", "render", "write", "writeHead", "redirect", "status", "set", "setHeader",
+    "cookie", "end", "sendStatus", "type", "location",
+]
+
+# Text functions: the result holds what goes in.
+
+[[propagator]]
+functions = [
+    "String", "Error", "TypeError", "RangeError", "JSON.parse", "JSON.stringify",
+    "encodeURI", "encodeURIComponent", "decodeURI", "decodeURIComponent", "Object.keys",
+    "Object.values", "Object.entries", "Object.fromEntries", "Object.freeze", "path#join",
+    "path#resolve", "path#normalize", "path#basename", "path#dirname", "path#extname",
+    "path#relative", "util#format",
+]
+from = "any"
+to = "result"
+
+[[propagator]]
+receivers = ["?"]
+methods = [
+    "trim", "trimStart", "trimEnd", "slice", "substring", "substr", "replace", "replaceAll",
+    "split", "concat", "join", "at", "charAt", "toLowerCase", "toUpperCase", "toString",
+    "padStart", "padEnd", "repeat", "match", "normalize",
+]
+from = "any"
+to = "result"

@@ -1,5 +1,9 @@
 mod control;
 
+use super::values::{
+    FileSyntax, ITERATED, NAMES, Role, SPREAD, SPREAD_ARGUMENT, ValueMir, hoisted_names,
+    property_name, read_syntax,
+};
 use control::{Control, Label, Step};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -50,6 +54,34 @@ use crate::ts::{
 
 type PlaceIds = foldhash::HashMap<std::sync::Arc<str>, PlaceId>;
 
+/// Lowers one file with its value moves: string building, destructuring,
+/// defaults and compound assignments write what they compute, and a call names
+/// the place it calls. The rows live in their own interner, so the program's
+/// facts and stable keys stay as they are.
+pub(crate) fn lower_ts_value_mir(
+    db: &impl AnalysisHost,
+    index: &LoweringIndex<'_>,
+    file: &SourceFile,
+) -> ValueMir {
+    let interner = crate::internal_core::StableKeyInterner::default();
+    let mut lowering = TsMirLowering::default();
+    let mut values = FileValues::default();
+    lowering.lower_file(&interner, db, index, file, Some(&mut values));
+    ValueMir {
+        output: lowering.finish(&interner),
+        syntax: values.syntax,
+        bodies: values.bodies,
+        helpers: values.helpers,
+    }
+}
+
+#[derive(Default)]
+struct FileValues {
+    syntax: FileSyntax,
+    bodies: BTreeMap<(u32, u32), MirBodyId>,
+    helpers: BTreeSet<MirBodyId>,
+}
+
 #[doc(hidden)]
 pub fn lower_ts_mir(db: &impl AnalysisHost) -> MirOutput {
     let interner_handle = db.stable_key_interner();
@@ -64,41 +96,10 @@ pub fn lower_ts_mir(db: &impl AnalysisHost) -> MirOutput {
     files.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
 
     for file in files {
-        lowering.lower_file(interner, db, &index, file);
+        lowering.lower_file(interner, db, &index, file, None);
     }
-
-    let (places, place_types) = std::mem::take(&mut lowering.places).finish_with_types(interner);
-    let place_ids = places
-        .iter()
-        .map(|place| (interner.resolve(place.stable_key), place.id))
-        .collect::<PlaceIds>();
-    let operations = lowering.finish_operations(&place_ids);
-    let unsupported = lowering.finish_unsupported(interner, &place_ids);
-    let control_effects = lowering
-        .operations
-        .iter()
-        .filter_map(|operation| operation.to_control_effect(&place_ids))
-        .collect::<Vec<_>>();
-    let (blocks, statements, terminators) = lower_control_flow(
-        interner,
-        &lowering.bodies,
-        &operations,
-        &lowering.operations,
-        &control_effects,
-    );
-
-    MirOutput {
-        bodies: lowering.bodies,
-        blocks,
-        statements,
-        terminators,
-        places,
-        place_types,
-        operations,
-        unsupported,
-    }
+    lowering.finish(interner)
 }
-
 fn lower_control_flow(
     interner: &crate::internal_core::StableKeyInterner,
     bodies: &[MirBody],
@@ -608,6 +609,7 @@ impl TsMirLowering {
         db: &impl AnalysisHost,
         index: &LoweringIndex<'_>,
         file: &SourceFile,
+        mut values: Option<&mut FileValues>,
     ) {
         let allocator = Allocator::default();
         let parsed = parse_ts_file(&allocator, file);
@@ -639,6 +641,9 @@ impl TsMirLowering {
                     ],
                     conservative_action: ConservativeAction::StopLowering,
                 }));
+        }
+        if let Some(values) = values.as_deref_mut() {
+            values.syntax = read_syntax(parsed.program(), file.source.as_ref());
         }
         let mut functions = Vec::new();
         collect_functions(file.source.as_ref(), parsed.program(), &mut functions);
@@ -678,6 +683,11 @@ impl TsMirLowering {
                 continue;
             }
             let body = self.push_body(interner, index, file, function_fact, span);
+            if !span_contains(&body.span, &function_fact.span)
+                && let Some(values) = values.as_deref_mut()
+            {
+                values.helpers.insert(body.id);
+            }
             prepared.push((function, function_fact.id, body));
         }
         // Every function of the file reads the same closure tables, so they
@@ -688,12 +698,15 @@ impl TsMirLowering {
                 .map(|(function, _, body)| ((function.span.start, function.span.end), body.id))
                 .collect::<BTreeMap<_, _>>(),
         );
-        let closure_capture_names = Rc::new(closure_capture_names(
-            db,
-            file.id,
-            file.source.as_ref(),
-            &prepared,
-        ));
+        let closure_capture_names = Rc::new(match values.as_deref_mut() {
+            // The value moves resolve a captured name by its scope instead.
+            Some(values) => {
+                values.bodies = (*closure_bodies).clone();
+                BTreeMap::new()
+            }
+            None => closure_capture_names(db, file.id, file.source.as_ref(), &prepared),
+        });
+        let values = values.map(|values| &values.syntax);
 
         // Resolve bindings on the first access that can throw. Uncaught
         // errors also affect cleanup. All bodies share the same Oxc scopes.
@@ -733,6 +746,13 @@ impl TsMirLowering {
                 closure_bodies.clone(),
                 closure_capture_names.clone(),
             );
+            module_lowering.values = values.is_some();
+            module_lowering.hoist(
+                interner,
+                &parsed.program().body,
+                &mut self.places,
+                &mut self.operations,
+            );
             module_lowering.lower_statements(
                 interner,
                 &parsed.program().body,
@@ -752,7 +772,16 @@ impl TsMirLowering {
                 closure_bodies.clone(),
                 closure_capture_names.clone(),
             );
+            function_lowering.values = values.is_some();
             function_lowering.lower_parameters(&function.parameters, &mut self.places);
+            if let CandidateBody::Statements(statements) = function.body {
+                function_lowering.hoist(
+                    interner,
+                    statements,
+                    &mut self.places,
+                    &mut self.operations,
+                );
+            }
             if let Some(formals) = function.formals {
                 function_lowering.lower_parameter_expressions(
                     interner,
@@ -770,6 +799,19 @@ impl TsMirLowering {
                     &mut self.operations,
                     &mut self.unsupported,
                 ),
+                CandidateBody::Expression(expression) if values.is_some() => {
+                    let shape = values.and_then(|syntax| {
+                        syntax.bodies.get(&(function.span.start, function.span.end))
+                    });
+                    function_lowering.lower_field(
+                        interner,
+                        shape.map(|shape| &shape.role),
+                        expression,
+                        &mut self.places,
+                        &mut self.operations,
+                        &mut self.unsupported,
+                    );
+                }
                 CandidateBody::Expression(expression) => {
                     function_lowering.lower_expression(
                         interner,
@@ -837,6 +879,39 @@ impl TsMirLowering {
         };
         self.bodies.push(body.clone());
         body
+    }
+
+    fn finish(mut self, interner: &crate::internal_core::StableKeyInterner) -> MirOutput {
+        let (places, place_types) = std::mem::take(&mut self.places).finish_with_types(interner);
+        let place_ids = places
+            .iter()
+            .map(|place| (interner.resolve(place.stable_key), place.id))
+            .collect::<PlaceIds>();
+        let operations = self.finish_operations(&place_ids);
+        let unsupported = self.finish_unsupported(interner, &place_ids);
+        let control_effects = self
+            .operations
+            .iter()
+            .filter_map(|operation| operation.to_control_effect(&place_ids))
+            .collect::<Vec<_>>();
+        let (blocks, statements, terminators) = lower_control_flow(
+            interner,
+            &self.bodies,
+            &operations,
+            &self.operations,
+            &control_effects,
+        );
+
+        MirOutput {
+            bodies: self.bodies,
+            blocks,
+            statements,
+            terminators,
+            places,
+            place_types,
+            operations,
+            unsupported,
+        }
     }
 
     fn finish_operations(&self, place_ids: &PlaceIds) -> Vec<MirOperation> {
@@ -1155,7 +1230,9 @@ fn collect_class_functions<'ast>(
 /// property key (after any `static` modifier) through the initializer value.
 /// Shared by the frontend FunctionFact emission and MIR lowering so the
 /// span-keyed fact and the MIR body always agree (and align with Jelly's oracle).
-fn property_init_function_span(property: &oxc_ast::ast::PropertyDefinition<'_>) -> oxc_span::Span {
+pub(super) fn property_init_function_span(
+    property: &oxc_ast::ast::PropertyDefinition<'_>,
+) -> oxc_span::Span {
     // Start after any `static` modifier (at the key), end at the property
     // definition's end — which includes the trailing `;`, matching Jelly's
     // field-initializer function span (so the fun2fun mirror edge matches).
@@ -2050,6 +2127,9 @@ struct FunctionLowering<'source> {
     /// var declarations do not participate in this stack.
     lexical: Vec<(String, Option<PlaceRoot>)>,
     control: Control,
+    /// Every computed value is written to its place. The program's own MIR
+    /// leaves out moves its readers do not follow.
+    values: bool,
 }
 
 impl<'source> FunctionLowering<'source> {
@@ -2085,6 +2165,7 @@ impl<'source> FunctionLowering<'source> {
             retired: BTreeSet::new(),
             lexical: Vec::new(),
             control: Control::default(),
+            values: false,
         }
     }
 
@@ -2109,6 +2190,9 @@ impl<'source> FunctionLowering<'source> {
         unsupported: &mut Vec<UnsupportedDraft>,
     ) {
         self.predeclare_block(statements, places);
+        if self.values {
+            self.define_block(interner, statements, places, operations);
+        }
         for statement in statements {
             self.lower_statement(interner, statement, places, operations, unsupported);
         }
@@ -2140,9 +2224,13 @@ impl<'source> FunctionLowering<'source> {
         unsupported: &mut Vec<UnsupportedDraft>,
     ) {
         if let Some(members) = crate::ts::runtime_enum_members(statement) {
+            let object = self
+                .values
+                .then(|| self.define_enum(interner, statement, places, operations))
+                .flatten();
             for member in members {
                 if let Some(expression) = &member.initializer {
-                    self.lower_expression(
+                    let value = self.lower_expression(
                         interner,
                         expression,
                         places,
@@ -2150,6 +2238,11 @@ impl<'source> FunctionLowering<'source> {
                         unsupported,
                         false,
                     );
+                    if let (Some(object), Some(value)) = (&object, value) {
+                        let name = member.id.static_name().to_string();
+                        let span = member.span;
+                        self.write_member(interner, places, operations, span, object, name, &value);
+                    }
                 }
                 // Even an auto-numbered member writes a property. A setter
                 // or reverse-key conversion can run before the next member.
@@ -2183,6 +2276,8 @@ impl<'source> FunctionLowering<'source> {
                     );
                 }
             }
+            // An ambient name is a value the program does not define.
+            Statement::VariableDeclaration(variable) if self.values && variable.declare => {}
             Statement::VariableDeclaration(variable) => {
                 for declarator in &variable.declarations {
                     self.lower_variable_declarator(
@@ -2227,6 +2322,18 @@ impl<'source> FunctionLowering<'source> {
                         false,
                     )
                 {
+                    if self.values {
+                        let key = self.insert_local(places, "default", export.span, true, None);
+                        self.push_assign(
+                            interner,
+                            operations,
+                            export.span,
+                            key,
+                            ValueDraft::PlaceKey(shape.key),
+                            AssignMode::DeclarationBinding,
+                        );
+                        return;
+                    }
                     self.push_operation(
                         interner,
                         operations,
@@ -2443,15 +2550,26 @@ impl<'source> FunctionLowering<'source> {
         unsupported: &mut Vec<UnsupportedDraft>,
     ) {
         let Some(name) = binding_identifier_name(&declarator.id) else {
+            let source = if self.values {
+                // The initializer runs before the names it is taken apart into.
+                declarator.init.as_ref().and_then(|init| {
+                    self.lower_expression(interner, init, places, operations, unsupported, false)
+                })
+            } else {
+                None
+            };
             for id in declarator.id.get_binding_identifiers() {
                 self.insert_local(places, &id.name, id.span, !declarator.kind.is_var(), None);
             }
-            if let Some(init) = &declarator.init {
+            if !self.values
+                && let Some(init) = &declarator.init
+            {
                 self.lower_expression(interner, init, places, operations, unsupported, false);
             }
             self.lower_binding_pattern_expressions(
                 interner,
                 &declarator.id,
+                source,
                 places,
                 operations,
                 unsupported,
@@ -2490,7 +2608,8 @@ impl<'source> FunctionLowering<'source> {
                 value,
                 AssignMode::DeclarationBinding,
             );
-        } else {
+        } else if !self.values || !declarator.kind.is_var() {
+            // A `var` without a value keeps what an earlier statement wrote.
             self.push_operation(
                 interner,
                 operations,
@@ -2512,22 +2631,46 @@ impl<'source> FunctionLowering<'source> {
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
     ) {
-        for parameter in &parameters.items {
+        for (position, parameter) in parameters.items.iter().enumerate() {
+            let passed = self
+                .values
+                .then(|| self.parameter_shape(position, &parameter.pattern, places));
             if let Some(initializer) = &parameter.initializer {
-                self.lower_default(interner, initializer, places, operations, unsupported);
+                let into = passed.as_ref().map(|shape| shape.key.clone());
+                self.lower_default(interner, initializer, into, places, operations, unsupported);
+            }
+            if let Some(passed) = &passed
+                && parameter.has_modifier()
+                && let Some(name) = binding_identifier_name(&parameter.pattern)
+            {
+                let this = self.this_shape(places);
+                let span = parameter.span;
+                self.write_member(interner, places, operations, span, &this, name, passed);
+            }
+            let source = passed.filter(|_| binding_identifier_name(&parameter.pattern).is_none());
+            if self.values && source.is_none() {
+                continue;
             }
             self.lower_binding_pattern_expressions(
                 interner,
                 &parameter.pattern,
+                source,
                 places,
                 operations,
                 unsupported,
             );
         }
         if let Some(rest) = &parameters.rest {
+            let source = self
+                .values
+                .then(|| self.parameter_shape(parameters.items.len(), &rest.rest.argument, places));
+            if self.values && binding_identifier_name(&rest.rest.argument).is_some() {
+                return;
+            }
             self.lower_binding_pattern_expressions(
                 interner,
                 &rest.rest.argument,
+                source,
                 places,
                 operations,
                 unsupported,
@@ -2535,11 +2678,13 @@ impl<'source> FunctionLowering<'source> {
         }
     }
 
-    /// A binding only evaluates its default when its input is undefined.
+    /// A binding only evaluates its default when its input is undefined; `into`
+    /// is the place that then gets it.
     fn lower_default(
         &mut self,
         interner: &crate::internal_core::StableKeyInterner,
         initializer: &Expression<'_>,
+        into: Option<String>,
         places: &mut PlaceTableBuilder,
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
@@ -2551,7 +2696,7 @@ impl<'source> FunctionLowering<'source> {
             initializer.span(),
             ControlShape::Guard(done),
         );
-        self.lower_expression(
+        let value = self.lower_expression(
             interner,
             initializer,
             places,
@@ -2559,21 +2704,45 @@ impl<'source> FunctionLowering<'source> {
             unsupported,
             false,
         );
+        if let Some(into) = into {
+            self.push_assign(
+                interner,
+                operations,
+                initializer.span(),
+                into,
+                moved(value.as_ref(), "default value"),
+                AssignMode::Overwrite,
+            );
+        }
         self.step(interner, operations, initializer.span(), Step::Label(done));
     }
 
     /// Defaults (`{a = f()}`) and computed keys (`{[k()]: a}`) of a binding
-    /// pattern, lowered for their operations only.
+    /// pattern. With value moves on, each name also gets its part of `source`.
     fn lower_binding_pattern_expressions(
         &mut self,
         interner: &crate::internal_core::StableKeyInterner,
         pattern: &BindingPattern<'_>,
+        source: Option<PlaceShape>,
         places: &mut PlaceTableBuilder,
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
     ) {
         match pattern {
-            BindingPattern::BindingIdentifier(_) => {}
+            BindingPattern::BindingIdentifier(id) => {
+                if self.values
+                    && let Some(target) = self.lower_identifier(&id.name, places, false)
+                {
+                    self.push_assign(
+                        interner,
+                        operations,
+                        id.span,
+                        target.key,
+                        moved(source.as_ref(), "destructured value"),
+                        AssignMode::DeclarationBinding,
+                    );
+                }
+            }
             BindingPattern::ObjectPattern(object) => {
                 // Even an empty object pattern rejects a nullish value before
                 // any computed key runs. Each later read can invoke a getter.
@@ -2592,9 +2761,12 @@ impl<'source> FunctionLowering<'source> {
                         );
                     }
                     self.implicit_throw(interner, operations, property.span);
+                    let name = property_name(&property.key, property.computed);
+                    let value = self.part(places, source.as_ref(), named_or_unknown(name));
                     self.lower_binding_pattern_expressions(
                         interner,
                         &property.value,
+                        value,
                         places,
                         operations,
                         unsupported,
@@ -2602,9 +2774,18 @@ impl<'source> FunctionLowering<'source> {
                 }
                 if let Some(rest) = &object.rest {
                     self.implicit_throw(interner, operations, rest.span);
+                    let value = self.remainder(
+                        interner,
+                        rest.span,
+                        MirAggregateKind::Object,
+                        source.as_ref(),
+                        places,
+                        operations,
+                    );
                     self.lower_binding_pattern_expressions(
                         interner,
                         &rest.argument,
+                        value,
                         places,
                         operations,
                         unsupported,
@@ -2615,9 +2796,11 @@ impl<'source> FunctionLowering<'source> {
                 // Opening, advancing and closing the iterator can all throw.
                 self.implicit_throw(interner, operations, array.span);
                 for element in array.elements.iter().flatten() {
+                    let value = self.part(places, source.as_ref(), iterated());
                     self.lower_binding_pattern_expressions(
                         interner,
                         element,
+                        value,
                         places,
                         operations,
                         unsupported,
@@ -2625,9 +2808,18 @@ impl<'source> FunctionLowering<'source> {
                     self.implicit_throw(interner, operations, element.span());
                 }
                 if let Some(rest) = &array.rest {
+                    let value = self.remainder(
+                        interner,
+                        rest.span,
+                        MirAggregateKind::Array,
+                        source.as_ref(),
+                        places,
+                        operations,
+                    );
                     self.lower_binding_pattern_expressions(
                         interner,
                         &rest.argument,
+                        value,
                         places,
                         operations,
                         unsupported,
@@ -2635,16 +2827,47 @@ impl<'source> FunctionLowering<'source> {
                 }
             }
             BindingPattern::AssignmentPattern(assignment) => {
-                self.lower_default(interner, &assignment.right, places, operations, unsupported);
+                let source = self.defaulted(
+                    interner,
+                    assignment.span,
+                    source,
+                    &assignment.right,
+                    places,
+                    operations,
+                    unsupported,
+                );
                 self.lower_binding_pattern_expressions(
                     interner,
                     &assignment.left,
+                    source,
                     places,
                     operations,
                     unsupported,
                 );
             }
         }
+    }
+
+    /// `source`, or `default` where it is undefined.
+    #[expect(clippy::too_many_arguments, reason = "the lowering's shared outputs")]
+    fn defaulted(
+        &mut self,
+        interner: &crate::internal_core::StableKeyInterner,
+        span: oxc_span::Span,
+        source: Option<PlaceShape>,
+        default: &Expression<'_>,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        unsupported: &mut Vec<UnsupportedDraft>,
+    ) -> Option<PlaceShape> {
+        let result = self.values.then(|| {
+            let result = self.temporary_shape(places, span);
+            self.write_choice(interner, operations, span, &result, source.as_ref());
+            result
+        });
+        let into = result.as_ref().map(|shape| shape.key.clone());
+        self.lower_default(interner, default, into, places, operations, unsupported);
+        result
     }
 
     fn lower_for_statement_init(
@@ -2714,7 +2937,12 @@ impl<'source> FunctionLowering<'source> {
             }),
             Expression::BinaryExpression(binary) => {
                 let value = ValueDraft::BinOp {
-                    op: binary_operator_text(self.source, binary),
+                    op: if self.values {
+                        // The text between the operands can hold a comment.
+                        binary.operator.as_str().to_string()
+                    } else {
+                        binary_operator_text(self.source, binary)
+                    },
                     lhs: Box::new(
                         self.lower_value(interner, &binary.left, places, operations, unsupported)
                             .unwrap_or_else(|| ValueDraft::Unknown {
@@ -2736,15 +2964,16 @@ impl<'source> FunctionLowering<'source> {
                 }
                 Some(value)
             }
-            Expression::ObjectExpression(object) => Some(ValueDraft::Aggregate {
-                kind: MirAggregateKind::Object,
-                fields: object
+            Expression::ObjectExpression(object) => {
+                // The names computed keys give the object's properties.
+                let mut computed = Vec::new();
+                let mut fields = object
                     .properties
                     .iter()
                     .filter_map(|property| match property {
                         ObjectPropertyKind::ObjectProperty(property) => {
                             if property.computed {
-                                self.lower_expression(
+                                let key = self.lower_expression(
                                     interner,
                                     property.key.to_expression(),
                                     places,
@@ -2753,16 +2982,28 @@ impl<'source> FunctionLowering<'source> {
                                     false,
                                 );
                                 self.implicit_throw(interner, operations, property.key.span());
+                                if let Some(key) = self.part(places, key.as_ref(), names()) {
+                                    computed.push((None, ValueDraft::PlaceKey(key.key)));
+                                }
                             }
                             let name = constant_property_key(&property.key);
-                            let value = self
-                                .lower_value(
-                                    interner,
-                                    &property.value,
-                                    places,
-                                    operations,
-                                    unsupported,
-                                )
+                            if self.values && property.kind != oxc_ast::ast::PropertyKind::Init {
+                                // An accessor is a function the property runs.
+                                return None;
+                            }
+                            let method = (self.values && property.method).then(|| {
+                                self.closure_value(object_method_function_span(property), places)
+                            });
+                            let value = method
+                                .unwrap_or_else(|| {
+                                    self.lower_value(
+                                        interner,
+                                        &property.value,
+                                        places,
+                                        operations,
+                                        unsupported,
+                                    )
+                                })
                                 .unwrap_or_else(|| ValueDraft::Unknown {
                                     evidence: "object property value".to_string(),
                                 });
@@ -2787,12 +3028,19 @@ impl<'source> FunctionLowering<'source> {
                                 .unwrap_or_else(|| ValueDraft::Unknown {
                                     evidence: "object spread value".to_string(),
                                 });
+                            let value =
+                                self.spread(places, operations, interner, spread.span, value);
                             self.implicit_throw(interner, operations, spread.span);
                             Some((None, value))
                         }
                     })
-                    .collect(),
-            }),
+                    .collect::<Vec<_>>();
+                fields.append(&mut computed);
+                Some(ValueDraft::Aggregate {
+                    kind: MirAggregateKind::Object,
+                    fields,
+                })
+            }
             Expression::ArrayExpression(array) => {
                 let mut fields = Vec::new();
                 let mut next = Some(0usize);
@@ -2815,9 +3063,12 @@ impl<'source> FunctionLowering<'source> {
                         .unwrap_or_else(|| ValueDraft::Unknown {
                             evidence: "array element value".into(),
                         });
-                    if let ArrayExpressionElement::SpreadElement(spread) = element {
+                    let value = if let ArrayExpressionElement::SpreadElement(spread) = element {
                         self.implicit_throw(interner, operations, spread.span);
-                    }
+                        self.spread(places, operations, interner, spread.span, value)
+                    } else {
+                        value
+                    };
                     fields.push((next.map(|index| index.to_string()), value));
                     next = next.map(|index| index + 1);
                 }
@@ -2918,7 +3169,11 @@ impl<'source> FunctionLowering<'source> {
                         operations,
                         update.span,
                         previous.key.clone(),
-                        ValueDraft::PlaceKey(target.key.clone()),
+                        if self.values {
+                            constant("number")
+                        } else {
+                            ValueDraft::PlaceKey(target.key.clone())
+                        },
                         AssignMode::Overwrite,
                     );
                     previous
@@ -2928,8 +3183,12 @@ impl<'source> FunctionLowering<'source> {
                     operations,
                     update.span,
                     target.key.clone(),
-                    ValueDraft::Unknown {
-                        evidence: "update expression".to_string(),
+                    if self.values {
+                        constant("number")
+                    } else {
+                        ValueDraft::Unknown {
+                            evidence: "update expression".to_string(),
+                        }
                     },
                     AssignMode::Overwrite,
                 );
@@ -2939,7 +3198,7 @@ impl<'source> FunctionLowering<'source> {
                     if target.projections.is_empty() {
                         target
                     } else {
-                        self.temporary_shape(places, update.span)
+                        self.constant_shape(interner, places, operations, update.span)
                     }
                 }))
             }
@@ -3017,7 +3276,7 @@ impl<'source> FunctionLowering<'source> {
                     key,
                 }),
             Expression::BinaryExpression(binary) => {
-                self.lower_expression(
+                let left = self.lower_expression(
                     interner,
                     &binary.left,
                     places,
@@ -3025,7 +3284,7 @@ impl<'source> FunctionLowering<'source> {
                     unsupported,
                     false,
                 );
-                self.lower_expression(
+                let right = self.lower_expression(
                     interner,
                     &binary.right,
                     places,
@@ -3039,13 +3298,32 @@ impl<'source> FunctionLowering<'source> {
                 ) {
                     self.implicit_throw(interner, operations, binary.span);
                 }
-                Some(self.temporary_shape_typed(
+                let result = self.temporary_shape_typed(
                     places,
                     binary.span,
                     TypeShape::Unknown {
                         reason: format!("binary {}", binary_operator_text(self.source, binary)),
                     },
-                ))
+                );
+                if self.values {
+                    let value = if binary.operator == BinaryOperator::Addition {
+                        joined(
+                            moved(left.as_ref(), "binary left operand"),
+                            moved(right.as_ref(), "binary right operand"),
+                        )
+                    } else {
+                        constant("number or boolean")
+                    };
+                    self.push_assign(
+                        interner,
+                        operations,
+                        binary.span,
+                        result.key.clone(),
+                        value,
+                        AssignMode::Overwrite,
+                    );
+                }
+                Some(result)
             }
             Expression::UnaryExpression(unary) => {
                 let operand = self.lower_expression(
@@ -3076,7 +3354,7 @@ impl<'source> FunctionLowering<'source> {
                         AssignMode::UnknownWrite,
                     );
                 }
-                Some(self.temporary_shape(places, unary.span))
+                Some(self.constant_shape(interner, places, operations, unary.span))
             }
             Expression::ConditionalExpression(conditional) => {
                 self.lower_conditional(interner, conditional, places, operations, unsupported)
@@ -3090,14 +3368,20 @@ impl<'source> FunctionLowering<'source> {
                     unsupported,
                     false,
                 );
-                let result = self.temporary_shape(places, logical.span);
-                self.write_choice(
-                    interner,
-                    operations,
-                    logical.left.span(),
-                    &result,
-                    lowered.as_ref(),
-                );
+                let result = if self.values && logical.operator == LogicalOperator::And {
+                    // `a && b` is `a` only where `a` is false, null or empty.
+                    self.constant_shape(interner, places, operations, logical.span)
+                } else {
+                    let result = self.temporary_shape(places, logical.span);
+                    self.write_choice(
+                        interner,
+                        operations,
+                        logical.left.span(),
+                        &result,
+                        lowered.as_ref(),
+                    );
+                    result
+                };
                 let branch = self.push_branch(
                     interner,
                     operations,
@@ -3142,8 +3426,9 @@ impl<'source> FunctionLowering<'source> {
                 Some(result)
             }
             Expression::TemplateLiteral(template) => {
+                let mut text = constant("text");
                 for expression in &template.expressions {
-                    self.lower_expression(
+                    let part = self.lower_expression(
                         interner,
                         expression,
                         places,
@@ -3152,8 +3437,22 @@ impl<'source> FunctionLowering<'source> {
                         false,
                     );
                     self.implicit_throw(interner, operations, expression.span());
+                    if self.values {
+                        text = joined(text, moved(part.as_ref(), "template part"));
+                    }
                 }
-                Some(self.temporary_shape(places, template.span))
+                let result = self.temporary_shape(places, template.span);
+                if self.values {
+                    self.push_assign(
+                        interner,
+                        operations,
+                        template.span,
+                        result.key.clone(),
+                        text,
+                        AssignMode::Overwrite,
+                    );
+                }
+                Some(result)
             }
             Expression::TaggedTemplateExpression(tagged) => self.lower_tagged_template_expression(
                 interner,
@@ -3203,6 +3502,11 @@ impl<'source> FunctionLowering<'source> {
                 // Await can unwrap a promise. Preserve possible value flow
                 // from the operand without identifying it with the result.
                 let result = self.temporary_shape(places, await_expression.span);
+                let shape = if self.values {
+                    self.part(places, shape.as_ref(), PlaceProjection::AwaitResult)
+                } else {
+                    shape
+                };
                 self.write_choice(
                     interner,
                     operations,
@@ -3303,7 +3607,7 @@ impl<'source> FunctionLowering<'source> {
                 );
                 // A private brand check throws when its RHS is a primitive.
                 self.implicit_throw(interner, operations, private_in.span);
-                Some(self.temporary_shape(places, private_in.span))
+                Some(self.constant_shape(interner, places, operations, private_in.span))
             }
             Expression::ArrowFunctionExpression(function) => {
                 let value = self.closure_value(function.span, places)?;
@@ -3373,12 +3677,10 @@ impl<'source> FunctionLowering<'source> {
                 assignment_destination,
             ),
             Expression::JSXElement(element) => {
-                self.lower_jsx_element(interner, element, places, operations, unsupported);
-                Some(self.temporary_shape(places, element.span))
+                self.lower_jsx_element(interner, element, places, operations, unsupported)
             }
             Expression::JSXFragment(fragment) => {
-                self.lower_jsx_fragment(interner, fragment, places, operations, unsupported);
-                Some(self.temporary_shape(places, fragment.span))
+                self.lower_jsx_fragment(interner, fragment, places, operations, unsupported)
             }
             Expression::V8IntrinsicExpression(intrinsic) => {
                 self.push_unsupported(
@@ -3391,12 +3693,14 @@ impl<'source> FunctionLowering<'source> {
                 );
                 Some(self.temporary_shape(places, intrinsic.span))
             }
-            Expression::BigIntLiteral(literal) => Some(self.temporary_shape(places, literal.span)),
-            Expression::RegExpLiteral(literal) => Some(self.temporary_shape(places, literal.span)),
-            Expression::BooleanLiteral(_)
+            Expression::BigIntLiteral(_)
+            | Expression::RegExpLiteral(_)
+            | Expression::BooleanLiteral(_)
             | Expression::NullLiteral(_)
             | Expression::NumericLiteral(_)
-            | Expression::StringLiteral(_) => Some(self.temporary_shape(places, expression.span())),
+            | Expression::StringLiteral(_) => {
+                Some(self.constant_shape(interner, places, operations, expression.span()))
+            }
         }
     }
 
@@ -3647,6 +3951,331 @@ impl<'source> FunctionLowering<'source> {
         alternate
     }
 
+    /// A temporary that holds nothing a source could have put there.
+    fn constant_shape(
+        &self,
+        interner: &crate::internal_core::StableKeyInterner,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        span: oxc_span::Span,
+    ) -> PlaceShape {
+        let shape = self.temporary_shape(places, span);
+        if self.values {
+            self.push_assign(
+                interner,
+                operations,
+                span,
+                shape.key.clone(),
+                constant("constant"),
+                AssignMode::Overwrite,
+            );
+        }
+        shape
+    }
+
+    /// The part of `whole` a projection names, with value moves on.
+    fn part(
+        &self,
+        places: &mut PlaceTableBuilder,
+        whole: Option<&PlaceShape>,
+        projection: PlaceProjection,
+    ) -> Option<PlaceShape> {
+        if !self.values {
+            return None;
+        }
+        let mut shape = whole?.clone();
+        shape.projections.push(projection);
+        shape.key = self.insert_shape(places, &shape);
+        Some(shape)
+    }
+
+    /// The new object or array a rest element collects.
+    fn remainder(
+        &self,
+        interner: &crate::internal_core::StableKeyInterner,
+        span: oxc_span::Span,
+        kind: MirAggregateKind,
+        whole: Option<&PlaceShape>,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+    ) -> Option<PlaceShape> {
+        let rest = self.part(places, whole, spread_values())?;
+        let result = self.temporary_shape(places, span);
+        self.push_assign(
+            interner,
+            operations,
+            span,
+            result.key.clone(),
+            ValueDraft::Aggregate {
+                kind,
+                fields: vec![(None, ValueDraft::PlaceKey(rest.key))],
+            },
+            AssignMode::Overwrite,
+        );
+        Some(result)
+    }
+
+    /// The value whose elements or properties a literal spreads.
+    fn spread(
+        &self,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        interner: &crate::internal_core::StableKeyInterner,
+        span: oxc_span::Span,
+        value: ValueDraft,
+    ) -> ValueDraft {
+        if !self.values {
+            return value;
+        }
+        let whole = self.temporary_shape(places, span);
+        self.push_assign(
+            interner,
+            operations,
+            span,
+            whole.key.clone(),
+            value,
+            AssignMode::Overwrite,
+        );
+        match self.part(places, Some(&whole), spread_values()) {
+            Some(part) => ValueDraft::PlaceKey(part.key),
+            None => ValueDraft::PlaceKey(whole.key),
+        }
+    }
+
+    fn called_place(&self, key: Option<String>) -> Option<ValueDraft> {
+        key.filter(|_| self.values).map(ValueDraft::PlaceKey)
+    }
+
+    /// An argument keeps its position even when its value was not lowered.
+    fn passed(
+        &self,
+        places: &mut PlaceTableBuilder,
+        span: oxc_span::Span,
+        shape: Option<PlaceShape>,
+    ) -> Option<String> {
+        shape
+            .or_else(|| self.values.then(|| self.temporary_shape(places, span)))
+            .map(|shape| shape.key)
+    }
+
+    /// Where a parameter's argument arrives.
+    fn parameter_shape(
+        &mut self,
+        position: usize,
+        pattern: &BindingPattern<'_>,
+        places: &mut PlaceTableBuilder,
+    ) -> PlaceShape {
+        let name = binding_identifier_name(pattern);
+        if name.is_none() {
+            for id in pattern.get_binding_identifiers() {
+                self.insert_local(places, &id.name, id.span, true, None);
+            }
+        }
+        let mut shape = PlaceShape {
+            root: PlaceRoot::Parameter {
+                function: self.function,
+                index: position as u32,
+                name,
+            },
+            projections: Vec::new(),
+            status: PlaceStatus::Resolved,
+            key: String::new(),
+        };
+        shape.key = self.insert_shape(places, &shape);
+        shape
+    }
+
+    fn this_shape(&self, places: &mut PlaceTableBuilder) -> PlaceShape {
+        let mut shape = PlaceShape {
+            root: PlaceRoot::Unknown {
+                evidence: "this".to_string(),
+            },
+            projections: Vec::new(),
+            status: PlaceStatus::Unknown,
+            key: String::new(),
+        };
+        shape.key = self.insert_shape(places, &shape);
+        shape
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "the lowering's shared outputs")]
+    fn write_member(
+        &self,
+        interner: &crate::internal_core::StableKeyInterner,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        span: oxc_span::Span,
+        object: &PlaceShape,
+        name: String,
+        value: &PlaceShape,
+    ) {
+        if let Some(member) = self.part(places, Some(object), PlaceProjection::Property(name)) {
+            self.push_assign(
+                interner,
+                operations,
+                span,
+                member.key,
+                ValueDraft::PlaceKey(value.key.clone()),
+                AssignMode::ProjectionMutation,
+            );
+        }
+    }
+
+    /// A class field's initializer writes the property of the new object.
+    fn lower_field(
+        &mut self,
+        interner: &crate::internal_core::StableKeyInterner,
+        role: Option<&Role>,
+        initializer: &Expression<'_>,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        unsupported: &mut Vec<UnsupportedDraft>,
+    ) {
+        let value = self.lower_expression(
+            interner,
+            initializer,
+            places,
+            operations,
+            unsupported,
+            false,
+        );
+        let this = self.this_shape(places);
+        let name = match role {
+            Some(Role::Field(name)) => name.clone(),
+            _ => None,
+        };
+        if let Some(member) = self.part(places, Some(&this), named_or_unknown(name)) {
+            self.push_assign(
+                interner,
+                operations,
+                initializer.span(),
+                member.key,
+                moved(value.as_ref(), "field value"),
+                AssignMode::ProjectionMutation,
+            );
+        }
+    }
+
+    /// `var` names exist from the start of their function.
+    fn hoist(
+        &mut self,
+        interner: &crate::internal_core::StableKeyInterner,
+        statements: &[Statement<'_>],
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+    ) {
+        if self.values {
+            for (name, span) in hoisted_names(statements) {
+                let key = self.insert_local(places, &name, span, false, None);
+                if !self.parameters.contains_key(&name) {
+                    self.push_operation(
+                        interner,
+                        operations,
+                        span,
+                        OperationKindDraft::StorageLive { place_key: key },
+                        MirStatus::Partial,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Gives each function and class a block declares its value, which exists
+    /// before the block's first statement.
+    fn define_block(
+        &mut self,
+        interner: &crate::internal_core::StableKeyInterner,
+        statements: &[Statement<'_>],
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+    ) {
+        for statement in statements {
+            let (id, span, exported) = match statement {
+                Statement::FunctionDeclaration(function) if function.body.is_some() => {
+                    (function.id.as_ref(), function.span, false)
+                }
+                Statement::ClassDeclaration(class) if !class.declare => {
+                    (class.id.as_ref(), class.span, false)
+                }
+                Statement::ExportNamedDeclaration(export) => match &export.declaration {
+                    Some(Declaration::FunctionDeclaration(function)) if function.body.is_some() => {
+                        (function.id.as_ref(), function.span, true)
+                    }
+                    Some(Declaration::ClassDeclaration(class)) if !class.declare => {
+                        (class.id.as_ref(), class.span, true)
+                    }
+                    _ => continue,
+                },
+                Statement::ExportDefaultDeclaration(export) => match &export.declaration {
+                    ExportDefaultDeclarationKind::FunctionDeclaration(function)
+                        if function.body.is_some() =>
+                    {
+                        (function.id.as_ref(), function.span, true)
+                    }
+                    ExportDefaultDeclarationKind::ClassDeclaration(class) => {
+                        (class.id.as_ref(), class.span, true)
+                    }
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            // An export without a name is bound to `default`.
+            let (name, at) = id.map_or(("default", span), |id| (id.name.as_str(), id.span));
+            if exported {
+                self.insert_local(places, name, at, true, None);
+            }
+            let Some(target) = self.lower_identifier(name, places, false) else {
+                continue;
+            };
+            let value = self
+                .closure_value(span, places)
+                .unwrap_or_else(|| ValueDraft::Unknown {
+                    evidence: "implicit constructor".to_string(),
+                });
+            self.push_assign(
+                interner,
+                operations,
+                span,
+                target.key,
+                value,
+                AssignMode::DeclarationBinding,
+            );
+        }
+    }
+
+    /// The object an enum declaration creates.
+    fn define_enum(
+        &mut self,
+        interner: &crate::internal_core::StableKeyInterner,
+        statement: &Statement<'_>,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+    ) -> Option<PlaceShape> {
+        let declaration = match statement {
+            Statement::TSEnumDeclaration(declaration) => declaration,
+            Statement::ExportNamedDeclaration(export) => match &export.declaration {
+                Some(Declaration::TSEnumDeclaration(declaration)) => declaration,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let id = &declaration.id;
+        self.insert_local(places, &id.name, id.span, true, None);
+        let object = self.lower_identifier(&id.name, places, false)?;
+        self.push_assign(
+            interner,
+            operations,
+            declaration.span,
+            object.key.clone(),
+            ValueDraft::Aggregate {
+                kind: MirAggregateKind::Object,
+                fields: Vec::new(),
+            },
+            AssignMode::DeclarationBinding,
+        );
+        Some(object)
+    }
+
     /// Each possible value flows into a common temporary. Using the last
     /// operand's place directly would assert its identity on both paths.
     fn write_choice(
@@ -3752,9 +4381,11 @@ impl<'source> FunctionLowering<'source> {
                 &result,
                 source.as_ref(),
             );
+            let source = self.values.then(|| result.clone());
             self.assignment_target_shape(
                 interner,
                 &assignment.left,
+                source,
                 places,
                 operations,
                 unsupported,
@@ -3764,6 +4395,7 @@ impl<'source> FunctionLowering<'source> {
         let target = self.assignment_target_shape(
             interner,
             &assignment.left,
+            None,
             places,
             operations,
             unsupported,
@@ -3798,6 +4430,16 @@ impl<'source> FunctionLowering<'source> {
                 .unwrap_or_else(|| ValueDraft::Unknown {
                     evidence: "assignment value".to_string(),
                 });
+            let value = if !self.values
+                || assignment.operator.is_assign()
+                || assignment.operator.is_logical()
+            {
+                value
+            } else if assignment.operator == oxc_ast::ast::AssignmentOperator::Addition {
+                joined(ValueDraft::PlaceKey(target.key.clone()), value)
+            } else {
+                constant("number")
+            };
             if !target.projections.is_empty()
                 || !assignment.operator.is_assign()
                 || binding
@@ -4051,28 +4693,68 @@ impl<'source> FunctionLowering<'source> {
         places: &mut PlaceTableBuilder,
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
-    ) {
+    ) -> Option<PlaceShape> {
         // Looking up the factory and Fragment precedes the children.
         // Invoking the factory can then fail after the children ran.
         self.implicit_property_effect(interner, places, operations, fragment.opening_fragment.span);
+        let mut props = Vec::new();
         self.lower_jsx_children(
             interner,
             &fragment.children,
+            &mut props,
             places,
             operations,
             unsupported,
         );
+        let element = self.jsx_value(interner, fragment.span, props, places, operations);
         if (self.bindings.local_factory)(&fragment.node_id) {
+            let given = self.jsx_arguments(&element);
             self.emit_call(
                 interner,
                 places,
                 operations,
                 fragment.opening_fragment.span,
                 "<jsx>",
-                Vec::new(),
+                given,
             );
         } else {
             self.implicit_property_effect(interner, places, operations, fragment.span);
+        }
+        Some(element)
+    }
+
+    /// An element holds its attributes and children, as the object its
+    /// component gets.
+    fn jsx_value(
+        &self,
+        interner: &crate::internal_core::StableKeyInterner,
+        span: oxc_span::Span,
+        props: Vec<(Option<String>, ValueDraft)>,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+    ) -> PlaceShape {
+        let element = self.temporary_shape(places, span);
+        if self.values {
+            self.push_assign(
+                interner,
+                operations,
+                span,
+                element.key.clone(),
+                ValueDraft::Aggregate {
+                    kind: MirAggregateKind::Object,
+                    fields: props,
+                },
+                AssignMode::Overwrite,
+            );
+        }
+        element
+    }
+
+    fn jsx_arguments(&self, element: &PlaceShape) -> Vec<String> {
+        if self.values {
+            vec![element.key.clone()]
+        } else {
+            Vec::new()
         }
     }
 
@@ -4083,7 +4765,8 @@ impl<'source> FunctionLowering<'source> {
         places: &mut PlaceTableBuilder,
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
-    ) {
+    ) -> Option<PlaceShape> {
+        let mut props = Vec::new();
         // A classic factory lookup or the component expression can
         // throw before any prop, even on a tag spelled as an identifier.
         self.implicit_property_effect(
@@ -4133,17 +4816,19 @@ impl<'source> FunctionLowering<'source> {
             match attribute {
                 oxc_ast::ast::JSXAttributeItem::Attribute(attribute) => {
                     if let Some(value) = &attribute.value {
-                        self.lower_jsx_attribute_value(
+                        let value = self.lower_jsx_attribute_value(
                             interner,
                             value,
                             places,
                             operations,
                             unsupported,
                         );
+                        let name = attribute.name.get_identifier().name.to_string();
+                        props.push((Some(name), moved(value.as_ref(), "attribute value")));
                     }
                 }
                 oxc_ast::ast::JSXAttributeItem::SpreadAttribute(spread) => {
-                    self.lower_expression(
+                    let value = self.lower_expression(
                         interner,
                         &spread.argument,
                         places,
@@ -4151,6 +4836,9 @@ impl<'source> FunctionLowering<'source> {
                         unsupported,
                         false,
                     );
+                    if let Some(value) = self.part(places, value.as_ref(), spread_values()) {
+                        props.push((None, ValueDraft::PlaceKey(value.key)));
+                    }
                     // Copying props can invoke a getter before later attributes.
                     self.implicit_property_effect(interner, places, operations, spread.span);
                 }
@@ -4166,7 +4854,14 @@ impl<'source> FunctionLowering<'source> {
                 boundary,
             );
         }
-        self.lower_jsx_children(interner, &element.children, places, operations, unsupported);
+        self.lower_jsx_children(
+            interner,
+            &element.children,
+            &mut props,
+            places,
+            operations,
+            unsupported,
+        );
         if let Some(boundary) = boundaries.get(steps) {
             self.jsx_order_boundary(
                 interner,
@@ -4175,22 +4870,25 @@ impl<'source> FunctionLowering<'source> {
                 boundary,
             );
         }
+        let value = self.jsx_value(interner, element.span, props, places, operations);
         if crate::ts::jsx::is_callsite(&element.opening_element)
             || (self.bindings.local_factory)(&element.node_id)
         {
+            let given = self.jsx_arguments(&value);
             self.emit_call(
                 interner,
                 places,
                 operations,
                 element.opening_element.span,
                 "<jsx>",
-                Vec::new(),
+                given,
             );
         } else {
             // Even intrinsic tags invoke a factory. Coercing a key, for
             // example, can throw before the following statement runs.
             self.implicit_property_effect(interner, places, operations, element.span);
         }
+        Some(value)
     }
 
     fn lower_jsx_attribute_value(
@@ -4200,63 +4898,66 @@ impl<'source> FunctionLowering<'source> {
         places: &mut PlaceTableBuilder,
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
-    ) {
+    ) -> Option<PlaceShape> {
         match value {
-            oxc_ast::ast::JSXAttributeValue::ExpressionContainer(container) => {
-                self.lower_jsx_expression(
+            oxc_ast::ast::JSXAttributeValue::ExpressionContainer(container) => self
+                .lower_jsx_expression(
                     interner,
                     &container.expression,
                     places,
                     operations,
                     unsupported,
-                );
-            }
+                ),
             oxc_ast::ast::JSXAttributeValue::Element(element) => {
-                self.lower_jsx_element(interner, element, places, operations, unsupported);
+                self.lower_jsx_element(interner, element, places, operations, unsupported)
             }
             oxc_ast::ast::JSXAttributeValue::Fragment(fragment) => {
-                self.lower_jsx_fragment(interner, fragment, places, operations, unsupported);
+                self.lower_jsx_fragment(interner, fragment, places, operations, unsupported)
             }
-            oxc_ast::ast::JSXAttributeValue::StringLiteral(_) => {}
+            oxc_ast::ast::JSXAttributeValue::StringLiteral(text) => {
+                Some(self.constant_shape(interner, places, operations, text.span))
+            }
         }
     }
 
+    /// Lowers each child, and adds what it gives to `props`.
     fn lower_jsx_children(
         &mut self,
         interner: &crate::internal_core::StableKeyInterner,
         children: &[oxc_ast::ast::JSXChild<'_>],
+        props: &mut Vec<(Option<String>, ValueDraft)>,
         places: &mut PlaceTableBuilder,
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
     ) {
         for child in children {
-            match child {
+            let value = match child {
                 oxc_ast::ast::JSXChild::Element(element) => {
-                    self.lower_jsx_element(interner, element, places, operations, unsupported);
+                    self.lower_jsx_element(interner, element, places, operations, unsupported)
                 }
                 oxc_ast::ast::JSXChild::Fragment(fragment) => {
-                    self.lower_jsx_fragment(interner, fragment, places, operations, unsupported);
+                    self.lower_jsx_fragment(interner, fragment, places, operations, unsupported)
                 }
-                oxc_ast::ast::JSXChild::ExpressionContainer(container) => {
-                    self.lower_jsx_expression(
+                oxc_ast::ast::JSXChild::ExpressionContainer(container) => self
+                    .lower_jsx_expression(
                         interner,
                         &container.expression,
                         places,
                         operations,
                         unsupported,
-                    );
-                }
-                oxc_ast::ast::JSXChild::Spread(spread) => {
-                    self.lower_expression(
-                        interner,
-                        &spread.expression,
-                        places,
-                        operations,
-                        unsupported,
-                        false,
-                    );
-                }
-                oxc_ast::ast::JSXChild::Text(_) => {}
+                    ),
+                oxc_ast::ast::JSXChild::Spread(spread) => self.lower_expression(
+                    interner,
+                    &spread.expression,
+                    places,
+                    operations,
+                    unsupported,
+                    false,
+                ),
+                oxc_ast::ast::JSXChild::Text(_) => continue,
+            };
+            if value.is_some() {
+                props.push((Some("children".to_string()), moved(value.as_ref(), "child")));
             }
         }
     }
@@ -4268,19 +4969,17 @@ impl<'source> FunctionLowering<'source> {
         places: &mut PlaceTableBuilder,
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
-    ) {
+    ) -> Option<PlaceShape> {
         match expression {
-            oxc_ast::ast::JSXExpression::EmptyExpression(_) => {}
-            _ => {
-                self.lower_expression(
-                    interner,
-                    expression.to_expression(),
-                    places,
-                    operations,
-                    unsupported,
-                    false,
-                );
-            }
+            oxc_ast::ast::JSXExpression::EmptyExpression(_) => None,
+            _ => self.lower_expression(
+                interner,
+                expression.to_expression(),
+                places,
+                operations,
+                unsupported,
+                false,
+            ),
         }
     }
 
@@ -4353,7 +5052,7 @@ impl<'source> FunctionLowering<'source> {
                 ),
             );
         }
-        self.lower_expression(
+        let key = self.lower_expression(
             interner,
             &member.expression,
             places,
@@ -4361,6 +5060,25 @@ impl<'source> FunctionLowering<'source> {
             unsupported,
             false,
         );
+        if self.values
+            && assignment_destination
+            && let Some(key) = key
+            && let Some(PlaceProjection::IndexUnknown { .. }) = shape.projections.last()
+        {
+            // The written key becomes one of the object's property names.
+            let mut object = shape.clone();
+            object.projections.pop();
+            if let Some(names) = self.part(places, Some(&object), names()) {
+                self.push_assign(
+                    interner,
+                    operations,
+                    member.span,
+                    names.key,
+                    ValueDraft::PlaceKey(key.key),
+                    AssignMode::ProjectionMutation,
+                );
+            }
+        }
         if !assignment_destination {
             self.implicit_throw(interner, operations, member.span);
         }
@@ -4411,6 +5129,7 @@ impl<'source> FunctionLowering<'source> {
         interner: &crate::internal_core::StableKeyInterner,
         target: &oxc_ast::ast::AssignmentTarget<'_>,
         default: Option<&Expression<'_>>,
+        source: Option<PlaceShape>,
         places: &mut PlaceTableBuilder,
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
@@ -4427,11 +5146,43 @@ impl<'source> FunctionLowering<'source> {
             )
         });
         self.implicit_throw(interner, operations, span);
-        if let Some(init) = default {
-            self.lower_default(interner, init, places, operations, unsupported);
-        }
+        let source = match default {
+            Some(init) => self.defaulted(
+                interner,
+                span,
+                source,
+                init,
+                places,
+                operations,
+                unsupported,
+            ),
+            None => source,
+        };
         if simple.is_none() {
-            self.lower_assignment_pattern(interner, target, places, operations, unsupported);
+            self.lower_assignment_pattern(
+                interner,
+                target,
+                source,
+                places,
+                operations,
+                unsupported,
+            );
+        } else if self.values
+            && let Some(place) = destination
+        {
+            self.implicit_throw(interner, operations, span);
+            self.push_assign(
+                interner,
+                operations,
+                span,
+                place.key,
+                moved(source.as_ref(), "destructured value"),
+                if place.projections.is_empty() {
+                    AssignMode::Overwrite
+                } else {
+                    AssignMode::ProjectionMutation
+                },
+            );
         } else if let Some(mut place) = destination {
             // A write through a member can also invalidate the base that
             // an earlier guard tested.
@@ -4467,6 +5218,7 @@ impl<'source> FunctionLowering<'source> {
         &mut self,
         interner: &crate::internal_core::StableKeyInterner,
         target: &oxc_ast::ast::AssignmentTarget<'_>,
+        source: Option<PlaceShape>,
         places: &mut PlaceTableBuilder,
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
@@ -4505,10 +5257,13 @@ impl<'source> FunctionLowering<'source> {
                                 self.implicit_throw(interner, operations, key.span());
                             }
                             let (target, default) = split(&field.binding);
+                            let name = property_name(&field.name, field.computed);
+                            let value = self.part(places, source.as_ref(), named_or_unknown(name));
                             self.lower_assignment_element(
                                 interner,
                                 target,
                                 default,
+                                value,
                                 places,
                                 operations,
                                 unsupported,
@@ -4516,15 +5271,37 @@ impl<'source> FunctionLowering<'source> {
                         }
                         AssignmentTargetProperty::AssignmentTargetPropertyIdentifier(field) => {
                             self.implicit_throw(interner, operations, field.span);
+                            let name = Some(field.binding.name.to_string());
+                            let mut value =
+                                self.part(places, source.as_ref(), named_or_unknown(name));
                             if let Some(init) = &field.init {
-                                self.lower_default(interner, init, places, operations, unsupported);
+                                value = self.defaulted(
+                                    interner,
+                                    field.span,
+                                    value,
+                                    init,
+                                    places,
+                                    operations,
+                                    unsupported,
+                                );
                             }
                             if let Some(place) =
                                 self.lower_identifier(&field.binding.name, places, true)
                             {
-                                self.destructured_write(
-                                    interner, operations, field.span, place.key,
-                                );
+                                if self.values {
+                                    self.push_assign(
+                                        interner,
+                                        operations,
+                                        field.span,
+                                        place.key,
+                                        moved(value.as_ref(), "destructured value"),
+                                        AssignMode::Overwrite,
+                                    );
+                                } else {
+                                    self.destructured_write(
+                                        interner, operations, field.span, place.key,
+                                    );
+                                }
                             }
                         }
                     }
@@ -4535,10 +5312,12 @@ impl<'source> FunctionLowering<'source> {
                 for item in &array.elements {
                     if let Some(item) = item {
                         let (target, default) = split(item);
+                        let value = self.part(places, source.as_ref(), iterated());
                         self.lower_assignment_element(
                             interner,
                             target,
                             default,
+                            value,
                             places,
                             operations,
                             unsupported,
@@ -4552,10 +5331,24 @@ impl<'source> FunctionLowering<'source> {
             _ => return,
         };
         if let Some(rest) = rest {
+            let kind = if matches!(target, AssignmentTarget::ArrayAssignmentTarget(_)) {
+                MirAggregateKind::Array
+            } else {
+                MirAggregateKind::Object
+            };
+            let value = self.remainder(
+                interner,
+                rest.span,
+                kind,
+                source.as_ref(),
+                places,
+                operations,
+            );
             self.lower_assignment_element(
                 interner,
                 &rest.target,
                 None,
+                value,
                 places,
                 operations,
                 unsupported,
@@ -4565,10 +5358,12 @@ impl<'source> FunctionLowering<'source> {
         }
     }
 
+    /// A destination, or none for a pattern, which takes `source` apart.
     fn assignment_target_shape(
         &mut self,
         interner: &crate::internal_core::StableKeyInterner,
         target: &oxc_ast::ast::AssignmentTarget<'_>,
+        source: Option<PlaceShape>,
         places: &mut PlaceTableBuilder,
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
@@ -4582,7 +5377,7 @@ impl<'source> FunctionLowering<'source> {
                 unsupported,
             );
         }
-        self.lower_assignment_pattern(interner, target, places, operations, unsupported);
+        self.lower_assignment_pattern(interner, target, source, places, operations, unsupported);
         self.push_unsupported(
             interner,
             operations,
@@ -4919,6 +5714,7 @@ impl<'source> FunctionLowering<'source> {
             unsupported,
             false,
         );
+        let called = receiver.as_ref().map(|shape| shape.key.clone());
         if call.optional {
             self.guard_chain(
                 interner,
@@ -4927,20 +5723,16 @@ impl<'source> FunctionLowering<'source> {
                 receiver.map(|shape| shape.key),
             );
         }
-        let callee = callee_text(&call.callee).map_or_else(
-            || ValueDraft::Unknown {
-                evidence: "call".to_string(),
-            },
-            |evidence| ValueDraft::Unknown { evidence },
-        );
-        let mut arguments = Vec::new();
-        for argument in &call.arguments {
-            if let Some(shape) =
-                self.argument_shape(interner, argument, places, operations, unsupported)
-            {
-                arguments.push(shape.key);
-            }
-        }
+        let callee = self.called_place(called).unwrap_or_else(|| {
+            callee_text(&call.callee).map_or_else(
+                || ValueDraft::Unknown {
+                    evidence: "call".to_string(),
+                },
+                |evidence| ValueDraft::Unknown { evidence },
+            )
+        });
+        let arguments =
+            self.lower_arguments(interner, &call.arguments, places, operations, unsupported);
         self.check_invocation(interner, operations, &call.callee);
         self.push_operation(
             interner,
@@ -4978,28 +5770,36 @@ impl<'source> FunctionLowering<'source> {
             Vec::new(),
             PlaceStatus::Partial,
         );
-        self.lower_expression(
-            interner,
-            &tagged.tag,
-            places,
-            operations,
-            unsupported,
-            false,
-        );
-        let callee = callee_text(&tagged.tag).map_or_else(
-            || ValueDraft::Unknown {
-                evidence: "tagged template".to_string(),
-            },
-            |evidence| ValueDraft::Unknown { evidence },
-        );
+        let called = self
+            .lower_expression(
+                interner,
+                &tagged.tag,
+                places,
+                operations,
+                unsupported,
+                false,
+            )
+            .map(|shape| shape.key);
+        let callee = self.called_place(called).unwrap_or_else(|| {
+            callee_text(&tagged.tag).map_or_else(
+                || ValueDraft::Unknown {
+                    evidence: "tagged template".to_string(),
+                },
+                |evidence| ValueDraft::Unknown { evidence },
+            )
+        });
         // The strings array occupies argument slot 0; interpolations follow.
-        let mut arguments = vec![self.temporary_shape(places, span).key];
+        let strings = if self.values {
+            // The tag starts where the template does, and is still to be called.
+            self.constant_shape(interner, places, operations, tagged.quasi.span)
+        } else {
+            self.temporary_shape(places, span)
+        };
+        let mut arguments = vec![strings.key];
         for expression in &tagged.quasi.expressions {
-            if let Some(shape) =
-                self.lower_expression(interner, expression, places, operations, unsupported, false)
-            {
-                arguments.push(shape.key);
-            }
+            let shape =
+                self.lower_expression(interner, expression, places, operations, unsupported, false);
+            arguments.extend(self.passed(places, expression.span(), shape));
         }
         self.check_invocation(interner, operations, &tagged.tag);
         self.push_operation(
@@ -5048,30 +5848,33 @@ impl<'source> FunctionLowering<'source> {
             Vec::new(),
             PlaceStatus::Partial,
         );
-        self.lower_expression(
+        let called = self
+            .lower_expression(
+                interner,
+                &expression.callee,
+                places,
+                operations,
+                unsupported,
+                false,
+            )
+            .map(|shape| shape.key);
+        let callee = self.called_place(called).unwrap_or_else(|| {
+            callee_text(&expression.callee).map_or_else(
+                || ValueDraft::Unknown {
+                    evidence: "new".to_string(),
+                },
+                |evidence| ValueDraft::Unknown {
+                    evidence: format!("new {evidence}"),
+                },
+            )
+        });
+        let arguments = self.lower_arguments(
             interner,
-            &expression.callee,
+            &expression.arguments,
             places,
             operations,
             unsupported,
-            false,
         );
-        let callee = callee_text(&expression.callee).map_or_else(
-            || ValueDraft::Unknown {
-                evidence: "new".to_string(),
-            },
-            |evidence| ValueDraft::Unknown {
-                evidence: format!("new {evidence}"),
-            },
-        );
-        let mut arguments = Vec::new();
-        for argument in &expression.arguments {
-            if let Some(shape) =
-                self.argument_shape(interner, argument, places, operations, unsupported)
-            {
-                arguments.push(shape.key);
-            }
-        }
         self.check_invocation(interner, operations, &expression.callee);
         self.push_operation(
             interner,
@@ -5086,6 +5889,22 @@ impl<'source> FunctionLowering<'source> {
             MirStatus::Partial,
         );
         Some(return_key)
+    }
+
+    fn lower_arguments(
+        &mut self,
+        interner: &crate::internal_core::StableKeyInterner,
+        arguments: &[Argument<'_>],
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        unsupported: &mut Vec<UnsupportedDraft>,
+    ) -> Vec<String> {
+        let mut keys = Vec::new();
+        for argument in arguments {
+            let shape = self.argument_shape(interner, argument, places, operations, unsupported);
+            keys.extend(self.passed(places, argument.span(), shape));
+        }
+        keys
     }
 
     fn argument_shape(
@@ -5108,7 +5927,7 @@ impl<'source> FunctionLowering<'source> {
                 )?;
                 self.implicit_throw(interner, operations, spread.span);
                 shape.projections.push(PlaceProjection::IndexUnknown {
-                    evidence: "spread argument".into(),
+                    evidence: SPREAD_ARGUMENT.into(),
                 });
                 shape.key = self.insert_shape(places, &shape);
                 Some(shape)
@@ -5506,6 +6325,55 @@ impl OperationKindDraft {
             Self::Step(_) | Self::Branch { .. } | Self::Unsupported { .. } => {}
         }
     }
+}
+
+fn moved(shape: Option<&PlaceShape>, evidence: &str) -> ValueDraft {
+    shape.map_or_else(
+        || ValueDraft::Unknown {
+            evidence: evidence.to_string(),
+        },
+        |shape| ValueDraft::PlaceKey(shape.key.clone()),
+    )
+}
+
+fn constant(value: &str) -> ValueDraft {
+    ValueDraft::Literal {
+        value: value.to_string(),
+    }
+}
+
+/// Text built from both operands.
+fn joined(left: ValueDraft, right: ValueDraft) -> ValueDraft {
+    ValueDraft::BinOp {
+        op: "+".to_string(),
+        lhs: Box::new(left),
+        rhs: Box::new(right),
+    }
+}
+
+fn index_unknown(evidence: &str) -> PlaceProjection {
+    PlaceProjection::IndexUnknown {
+        evidence: evidence.to_string(),
+    }
+}
+
+fn named_or_unknown(name: Option<String>) -> PlaceProjection {
+    name.map_or_else(
+        || index_unknown("destructured key"),
+        PlaceProjection::Property,
+    )
+}
+
+fn iterated() -> PlaceProjection {
+    index_unknown(ITERATED)
+}
+
+fn spread_values() -> PlaceProjection {
+    index_unknown(SPREAD)
+}
+
+fn names() -> PlaceProjection {
+    index_unknown(NAMES)
 }
 
 #[derive(Debug, Clone)]
@@ -5913,7 +6781,7 @@ fn span_from_oxc(file: &SourceFile, span: oxc_span::Span) -> Span {
     file.span_from_byte_range(span.start as usize, span.end as usize)
 }
 
-fn call_site_for_span(span: oxc_span::Span) -> CallSiteId {
+pub(super) fn call_site_for_span(span: oxc_span::Span) -> CallSiteId {
     CallSiteId(((span.start as u64) << 32) | span.end as u64)
 }
 

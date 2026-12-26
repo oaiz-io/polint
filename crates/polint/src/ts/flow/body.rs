@@ -1,0 +1,2234 @@
+//! One file's bodies as flow functions.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use super::definitions::{Blocks, Definitions, Reaching, Var};
+use super::{Import, Lowering, Module, PropertyRead, PropertyWrite};
+use crate::analysis_api::SourceFile;
+use crate::analysis_neutral::calls::facts::{CallTargetStatus, ClaimTier};
+use crate::analysis_neutral::ids::{CallSiteId, MirOpId, PlaceId};
+use crate::analysis_neutral::mir_body::{MirBlock, MirBody, MirTerminatorKind, SuspendKind};
+use crate::analysis_neutral::mir_op::{
+    AssignMode, MirAggregateKind, MirOperation, MirOperationKind, MirValue,
+};
+use crate::analysis_neutral::places::{PlaceFact, PlaceProjection, PlaceRoot};
+use crate::analysis_neutral::refined_calls::facts::RefinedCallEdgeFact;
+use crate::analysis_neutral::taint::ir::{
+    Algorithm, CallMode, Callee, FlowFunction, Operand, Pos, Slot, Step, Stmt, StmtKind,
+};
+use crate::analysis_neutral::taint::solver::OWN_PROPERTY;
+use crate::internal_core::{FileId, Span};
+use crate::ts::constraints::platform::{self, Invocation, Method, Operation};
+use crate::ts::mir::{
+    BodyShape, Bytes, ClassShape, ITERATED, NAMES, Role, SPREAD, SPREAD_ARGUMENT, ValueMir,
+};
+
+/// Written values that carry nothing a source could have put there.
+const EMPTY_VALUES: &[&str] = &[
+    "empty literal lowering",
+    "implicit constructor",
+    "implicit property write",
+    "property deletion",
+];
+
+/// Constructs that can read and write any name of the functions around them.
+const OPAQUE_CONSTRUCTS: &[&str] = &[
+    "eval",
+    "with",
+    "v8 intrinsic",
+    "unresolved break",
+    "unresolved continue",
+];
+
+/// The most arguments a spread argument stands for.
+const SPREAD_POSITIONS: usize = 8;
+
+/// What a name written in a body means there.
+enum Binding<'db> {
+    /// A variable of this body or of one around it.
+    Declared(usize),
+    Import(Import<'db>),
+    /// `exports`, or `module` whose `exports` it is.
+    Exports,
+    /// Nothing in the file declares it.
+    Global,
+}
+
+/// A callee outside the program, by the name its models use.
+struct External {
+    name: String,
+    /// The name stands for that function and no other.
+    certain: bool,
+}
+
+/// What one file's bodies share.
+struct File<'a, 'db> {
+    id: FileId,
+    path: &'a str,
+    mir: &'a ValueMir,
+    places: HashMap<PlaceId, &'a PlaceFact>,
+    /// By body, in the order of the lowered bodies.
+    shapes: Vec<BodyShape>,
+    names: Vec<String>,
+    parents: Vec<Option<usize>>,
+    declared: Vec<HashSet<&'a str>>,
+    /// Variables another body also uses, and those another body writes. They
+    /// live in a cell every body shares.
+    captured: HashSet<(usize, String)>,
+    shared: HashSet<(usize, String)>,
+    /// Variables that only ever hold one function.
+    functions: HashSet<(usize, &'a str)>,
+    /// The names the file imports, and the module-level names `require` gives
+    /// their only value.
+    imports: HashMap<&'a str, Import<'db>>,
+    required: HashMap<&'a str, (Module<'db>, &'a str)>,
+    /// Each call's callee and arguments.
+    calls: HashMap<CallSiteId, (&'a MirValue, &'a [PlaceId])>,
+    /// Global names the file assigns, which then may not be the platform's.
+    replaced: HashSet<&'a str>,
+    /// Each body's parameter roots, by position.
+    parameters: Vec<BTreeMap<u32, &'a PlaceRoot>>,
+    /// The lines and names of the constructs that can use any name of a body.
+    opaque: Vec<BTreeSet<(u32, String)>>,
+}
+
+pub(super) fn lower_file(lowering: &mut Lowering<'_>, source: &SourceFile, mir: &ValueMir) {
+    let file = File::new(lowering, source, mir);
+    for (class, shape) in &mir.syntax.classes {
+        file.class(lowering, *class, shape, source);
+    }
+    for (body, shape) in file.shapes.iter().enumerate() {
+        let accessors = match &shape.role {
+            Role::Getter(name) => Some((name, true)),
+            Role::Setter(name) => Some((name, false)),
+            _ => None,
+        };
+        if let Some((name, getter)) = accessors {
+            let name = name.as_deref().unwrap_or("computed name");
+            let symbol = lowering.program.symbol(name);
+            let table = if getter {
+                &mut lowering.accessors.getters
+            } else {
+                &mut lowering.accessors.setters
+            };
+            table
+                .entry(symbol)
+                .or_default()
+                .push(file.names[body].clone());
+            if !getter {
+                lowering.assigned.insert(symbol);
+            }
+        }
+    }
+    let mut operations: Vec<Vec<&MirOperation>> = vec![Vec::new(); mir.output.bodies.len()];
+    for operation in &mir.output.operations {
+        operations[operation.body.0 as usize].push(operation);
+    }
+    let mut blocks: Vec<Vec<&MirBlock>> = vec![Vec::new(); mir.output.bodies.len()];
+    for block in &mir.output.blocks {
+        blocks[block.body.0 as usize].push(block);
+    }
+    for (at, body) in mir.output.bodies.iter().enumerate() {
+        Body::lower(lowering, &file, at, body, &blocks[at], &operations[at]);
+    }
+}
+
+impl<'a, 'db> File<'a, 'db> {
+    fn new(lowering: &Lowering<'db>, source: &'a SourceFile, mir: &'a ValueMir) -> File<'a, 'db> {
+        let bodies = &mir.output.bodies;
+        let by_id: HashMap<usize, Bytes> = mir
+            .bodies
+            .iter()
+            .map(|(key, id)| (id.0 as usize, *key))
+            .collect();
+        let mut shapes = Vec::with_capacity(bodies.len());
+        let mut names = Vec::with_capacity(bodies.len());
+        for (at, body) in bodies.iter().enumerate() {
+            let shape = by_id.get(&at).map(|key| {
+                mir.syntax
+                    .bodies
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_else(|| BodyShape {
+                        scope: *key,
+                        ..BodyShape::default()
+                    })
+            });
+            // The module's own body has no span of its own in the syntax.
+            shapes.push(shape.unwrap_or_else(|| BodyShape {
+                scope: (0, u32::MAX),
+                ..BodyShape::default()
+            }));
+            let name = lowering.names.get(&body.function).cloned();
+            let name = name.unwrap_or_else(|| source.relative_path.clone());
+            names.push(if mir.helpers.contains(&body.id) {
+                format!("{name}@{}", body.span.start_byte)
+            } else {
+                name
+            });
+        }
+        let mut file = File {
+            id: source.id,
+            path: &source.relative_path,
+            mir,
+            places: mir
+                .output
+                .places
+                .iter()
+                .map(|place| (place.id, place))
+                .collect(),
+            parents: enclosing(&shapes),
+            declared: vec![HashSet::new(); bodies.len()],
+            shapes,
+            names,
+            captured: HashSet::new(),
+            shared: HashSet::new(),
+            functions: HashSet::new(),
+            imports: HashMap::new(),
+            required: HashMap::new(),
+            calls: HashMap::new(),
+            replaced: HashSet::new(),
+            parameters: vec![BTreeMap::new(); bodies.len()],
+            opaque: vec![BTreeSet::new(); bodies.len()],
+        };
+        for row in &mir.output.unsupported {
+            if OPAQUE_CONSTRUCTS.contains(&row.construct.as_str()) {
+                // Code run from text sees the names of every function around it.
+                let mut at = row.body.map(|body| body.0 as usize);
+                while let Some(body) = at {
+                    file.opaque[body].insert((row.span.start_line, row.construct.clone()));
+                    at = file.parents[body];
+                }
+            }
+        }
+        for place in &mir.output.places {
+            if let PlaceRoot::Unknown { evidence: name } = &place.root
+                && let Some(import) = lowering.imports.get(&(source.id, name.as_str()))
+            {
+                file.imports.insert(name, *import);
+            }
+        }
+        for operation in &mir.output.operations {
+            if let MirOperationKind::Call {
+                site,
+                callee,
+                arguments,
+                ..
+            } = &operation.kind
+            {
+                file.calls.insert(*site, (callee, arguments));
+            }
+        }
+        file.declare(bodies);
+        file.capture(lowering);
+        file
+    }
+
+    /// The module's body: the one no other surrounds.
+    fn module(&self) -> Option<usize> {
+        self.shapes
+            .iter()
+            .position(|shape| shape.scope == (0, u32::MAX))
+    }
+
+    fn declare(&mut self, bodies: &[MirBody]) {
+        let mut own = HashMap::new();
+        for (at, body) in bodies.iter().enumerate() {
+            if !self.mir.helpers.contains(&body.id) {
+                own.entry(body.function).or_insert(at);
+            }
+        }
+        for place in &self.mir.output.places {
+            if let Some((function, name)) = declared_name(&place.root)
+                && let Some(body) = own.get(&function)
+            {
+                self.declared[*body].insert(name);
+            }
+            if let PlaceRoot::Parameter {
+                function, index, ..
+            } = &place.root
+                && let Some(body) = own.get(function)
+            {
+                self.parameters[*body].insert(*index, &place.root);
+            }
+        }
+        // A helper body shares its owner's function, so only what its own
+        // operations use is its.
+        for operation in &self.mir.output.operations {
+            if self.mir.helpers.contains(&operation.body) {
+                for place in operation_places(&operation.kind) {
+                    if let Some((_, name)) = declared_name(&self.places[&place].root) {
+                        self.declared[operation.body.0 as usize].insert(name);
+                    }
+                }
+            }
+        }
+    }
+
+    fn capture(&mut self, lowering: &Lowering<'db>) {
+        let mut captured = HashSet::new();
+        let mut shared = HashSet::new();
+        let output = &self.mir.output;
+        let operations = output.operations.iter().map(|operation| {
+            let places = operation_places(&operation.kind);
+            (operation.body, places, written(&operation.kind))
+        });
+        let thrown = output.terminators.iter().map(|terminator| {
+            let mut places = Vec::new();
+            if let MirTerminatorKind::Throw {
+                value: Some(value), ..
+            }
+            | MirTerminatorKind::Suspend {
+                value: Some(value), ..
+            } = &terminator.kind
+            {
+                value_places(value, &mut places);
+            }
+            (terminator.body, places, None)
+        });
+        for (body, places, written) in operations.chain(thrown) {
+            let body = body.0 as usize;
+            for id in places {
+                let place = self.places[&id];
+                let (PlaceRoot::Unknown { evidence: name } | PlaceRoot::Global { name, .. }) =
+                    &place.root
+                else {
+                    continue;
+                };
+                let writes = written == Some(id) && place.projections.is_empty();
+                match self.binding(body, name) {
+                    Binding::Declared(owner) if owner != body => {
+                        if writes {
+                            shared.insert((owner, name.clone()));
+                        }
+                        captured.insert((owner, name.clone()));
+                    }
+                    Binding::Global if writes => {
+                        self.replaced.insert(name.as_str());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Another file reads an export at any time.
+        if let Some(module) = self.module() {
+            for name in &self.declared[module] {
+                let exported = lowering.exported.get(self.path);
+                if *name == "default" || exported.is_some_and(|names| names.contains(name)) {
+                    shared.insert((module, (*name).to_string()));
+                }
+            }
+        }
+        let mut required = HashMap::new();
+        let mut writes: HashMap<(usize, &str), (usize, bool)> = HashMap::new();
+        for operation in &self.mir.output.operations {
+            if let MirOperationKind::Assign { place, value, .. } = &operation.kind
+                && let place = self.places[place]
+                && place.projections.is_empty()
+                && let Some((_, name)) = declared_name(&place.root)
+            {
+                let function = matches!(value, MirValue::Closure { .. });
+                if Some(operation.body.0 as usize) == self.module()
+                    && let Some(import) = self.required_value(lowering, value)
+                {
+                    required.insert(name, import);
+                }
+                let (count, only_function) = writes
+                    .entry((operation.body.0 as usize, name))
+                    .or_insert((0, true));
+                *count += 1;
+                *only_function &= function;
+            }
+        }
+        let module = self.module();
+        required.retain(|name, _| {
+            module.is_some_and(|module| {
+                writes
+                    .get(&(module, *name))
+                    .is_some_and(|(count, _)| *count == 1)
+                    && !shared.contains(&(module, (*name).to_string()))
+            })
+        });
+        self.required = required;
+        self.functions = writes
+            .into_iter()
+            .filter(|((owner, name), (count, function))| {
+                *count == 1 && *function && !shared.contains(&(*owner, (*name).to_string()))
+            })
+            .map(|(variable, _)| variable)
+            .collect();
+        captured.extend(shared.iter().cloned());
+        self.captured = captured;
+        self.shared = shared;
+    }
+
+    /// The module a `require` or `import()` call loads.
+    fn requested(
+        &self,
+        lowering: &Lowering<'db>,
+        body: usize,
+        callee: &MirValue,
+        arguments: &[PlaceId],
+    ) -> Option<(Module<'db>, bool)> {
+        let dynamic = match callee {
+            MirValue::Unknown { evidence } => evidence == "dynamic import",
+            MirValue::Place(place) => {
+                let place = self.places[place];
+                let named = matches!(&place.root, PlaceRoot::Unknown { evidence } if evidence == "require")
+                    && matches!(self.binding(body, "require"), Binding::Global);
+                if !named || !place.projections.is_empty() {
+                    return None;
+                }
+                false
+            }
+            _ => return None,
+        };
+        // A literal's place is numbered by where it is written.
+        let PlaceRoot::Temporary { ordinal, .. } = &self.places[arguments.first()?].root else {
+            return None;
+        };
+        let module = lowering.requests.get(&(self.id, *ordinal))?;
+        Some((*module, dynamic))
+    }
+
+    /// The module and export a value read from `require` is; `*` is the module.
+    fn required_value(
+        &self,
+        lowering: &Lowering<'db>,
+        value: &MirValue,
+    ) -> Option<(Module<'db>, &'a str)> {
+        let MirValue::Place(place) = value else {
+            return None;
+        };
+        let place = self.places[place];
+        let PlaceRoot::CallReturn { call } = &place.root else {
+            return None;
+        };
+        let (callee, arguments) = self.calls.get(call)?;
+        let module = self.module()?;
+        let (module, false) = self.requested(lowering, module, callee, arguments)? else {
+            return None;
+        };
+        let name = match place.projections.as_slice() {
+            [] => "*",
+            [PlaceProjection::Property(name)] => name.as_str(),
+            _ => return None,
+        };
+        Some((module, name))
+    }
+
+    fn binding(&self, body: usize, name: &str) -> Binding<'db> {
+        if matches!(name, "this" | "super" | "arguments") {
+            let mut at = body;
+            while self.shapes[at].arrow
+                && let Some(parent) = self.parents[at]
+            {
+                at = parent;
+            }
+            return Binding::Declared(at);
+        }
+        let mut at = Some(body);
+        while let Some(body) = at {
+            if self.declared[body].contains(name) {
+                return Binding::Declared(body);
+            }
+            at = self.parents[body];
+        }
+        if let Some(import) = self.imports.get(name) {
+            return Binding::Import(*import);
+        }
+        if matches!(name, "module" | "exports") {
+            return Binding::Exports;
+        }
+        Binding::Global
+    }
+
+    /// The import behind a name: an import binding, or a module-level name
+    /// `require` gave its only value; and whether it is the first.
+    fn imported(&self, body: usize, name: &str) -> Option<(Module<'db>, &'a str, bool)>
+    where
+        'db: 'a,
+    {
+        match self.binding(body, name) {
+            Binding::Import(import) => Some((import.module, import.name, true)),
+            Binding::Declared(owner) if Some(owner) == self.module() => {
+                let (module, name) = self.required.get(name)?;
+                Some((*module, name, false))
+            }
+            _ => None,
+        }
+    }
+
+    /// The outside function or value a place names: a module's export or a
+    /// global, and the members read from it.
+    fn external(&self, body: usize, place: &PlaceFact) -> Option<External> {
+        let (PlaceRoot::Unknown { evidence: name }
+        | PlaceRoot::Global { name, .. }
+        | PlaceRoot::Local { name, .. }) = &place.root
+        else {
+            return None;
+        };
+        let mut members = Vec::new();
+        for projection in &place.projections {
+            match projection {
+                PlaceProjection::Property(name) | PlaceProjection::IndexKnown(name) => {
+                    members.push(name.as_str());
+                }
+                _ => return None,
+            }
+        }
+        if let Some((module, export, certain)) = self.imported(body, name) {
+            if module.file.is_some() {
+                return None;
+            }
+            if !matches!(export, "*" | "default") {
+                members.insert(0, export);
+            } else if members.is_empty() {
+                members.push("default");
+            }
+            return Some(External {
+                name: format!("{}#{}", module.name, members.join(".")),
+                certain,
+            });
+        }
+        if matches!(name.as_str(), "this" | "super" | "arguments")
+            || !matches!(self.binding(body, name), Binding::Global)
+        {
+            return None;
+        }
+        members.insert(0, name);
+        if members[0] == "globalThis" && members.len() > 1 {
+            members.remove(0);
+        }
+        Some(External {
+            name: members.join("."),
+            certain: !self.replaced.contains(members[0]),
+        })
+    }
+
+    /// A written type as `module#Name`, `path#Name` for one the file declares,
+    /// or a global's plain name.
+    fn type_name(&self, lowering: &Lowering<'db>, written: &str) -> Option<String> {
+        let (head, member) = match written.split_once('.') {
+            Some((head, member)) => (head, Some(member)),
+            None => (written, None),
+        };
+        match (lowering.imports.get(&(self.id, head)), member) {
+            (Some(import), None) => Some(format!("{}#{}", import.module.name, import.name)),
+            (Some(import), Some(member)) => Some(format!("{}#{member}", import.module.name)),
+            (None, None) if lowering.declared.contains(&(self.id, head)) => {
+                Some(format!("{}#{head}", self.path))
+            }
+            (None, None) => Some(head.to_string()),
+            (None, Some(_)) => None,
+        }
+    }
+
+    /// A class's function runs its field initializers on the new object. One
+    /// without a constructor gets a body that does only that.
+    fn class(
+        &self,
+        lowering: &mut Lowering<'_>,
+        class: Bytes,
+        shape: &ClassShape,
+        source: &SourceFile,
+    ) {
+        let Some(name) = self.class_name(lowering, class) else {
+            return;
+        };
+        let methods = shape
+            .methods
+            .iter()
+            .filter_map(|method| self.body_name(*method))
+            .collect();
+        lowering.methods.insert(name.clone(), methods);
+        if shape.constructor {
+            return;
+        }
+        let span = source.span_from_byte_range(class.0 as usize, class.1 as usize);
+        let mut function = FlowFunction {
+            name,
+            unit: self.path.to_string(),
+            file: self.path.to_string(),
+            results: 1,
+            params: vec![0, 1],
+            param_types: vec![String::new(); 2],
+            slots: 2,
+            ..FlowFunction::default()
+        };
+        function.unsure.rest = Some(1);
+        let mut call = |callees: Vec<Callee>, args: Vec<Operand>| {
+            if callees.is_empty() {
+                function.unsure.open.insert(function.stmts.len() as u32);
+            }
+            function.stmts.push(Stmt {
+                kind: StmtKind::Call {
+                    dst: None,
+                    algorithm: if callees.is_empty() {
+                        Algorithm::Cha
+                    } else {
+                        Algorithm::Static
+                    },
+                    interface: callees.is_empty().then(|| "super".to_string()),
+                    callees,
+                    builtin: None,
+                    closure: None,
+                    args,
+                    mode: CallMode::Call,
+                },
+                pos: position(&span),
+            });
+        };
+        if shape.derived {
+            let parent = self.parent_class(lowering, shape);
+            call(
+                parent.map(Callee::External).into_iter().collect(),
+                vec![Operand::Slot(0), Operand::Slot(1)],
+            );
+        }
+        for field in &shape.fields {
+            if let Some(field) = self.body_name(*field) {
+                call(vec![Callee::External(field)], vec![Operand::Slot(0)]);
+            }
+        }
+        lowering.program.add(function);
+    }
+
+    fn class_name(&self, lowering: &Lowering<'_>, class: Bytes) -> Option<String> {
+        let function = lowering.by_span.get(&(self.id, class))?;
+        lowering.names.get(function).cloned()
+    }
+
+    fn parent_class(&self, lowering: &Lowering<'_>, shape: &ClassShape) -> Option<String> {
+        // Only a parent the file declares once is known by its name.
+        let parent = shape.parent.as_deref()?;
+        let mut found = self
+            .mir
+            .syntax
+            .classes
+            .keys()
+            .filter_map(|class| self.class_name(lowering, *class))
+            .filter(|name| name.split_once('#').is_some_and(|(_, name)| name == parent));
+        let name = found.next()?;
+        found.next().is_none().then_some(name)
+    }
+
+    fn body_name(&self, key: Bytes) -> Option<String> {
+        let body = self.mir.bodies.get(&key)?;
+        Some(self.names[body.0 as usize].clone())
+    }
+}
+
+/// The body around each body, by the text their names resolve in.
+fn enclosing(shapes: &[BodyShape]) -> Vec<Option<usize>> {
+    let mut order: Vec<usize> = (0..shapes.len()).collect();
+    order.sort_by_key(|at| (shapes[*at].scope.0, std::cmp::Reverse(shapes[*at].scope.1)));
+    let mut parents = vec![None; shapes.len()];
+    let mut open: Vec<usize> = Vec::new();
+    for at in order {
+        while open
+            .last()
+            .is_some_and(|outer| shapes[*outer].scope.1 < shapes[at].scope.1)
+        {
+            open.pop();
+        }
+        parents[at] = open.last().copied();
+        open.push(at);
+    }
+    parents
+}
+
+fn declared_name(root: &PlaceRoot) -> Option<(crate::internal_core::FunctionId, &str)> {
+    match root {
+        PlaceRoot::Local { function, name } | PlaceRoot::ScopedLocal { function, name, .. } => {
+            Some((*function, name))
+        }
+        PlaceRoot::Parameter {
+            function,
+            name: Some(name),
+            ..
+        } => Some((*function, name)),
+        _ => None,
+    }
+}
+
+fn written(kind: &MirOperationKind) -> Option<PlaceId> {
+    match kind {
+        // An unknown write says only that the property may have changed.
+        MirOperationKind::Assign {
+            mode: AssignMode::UnknownWrite,
+            ..
+        } => None,
+        MirOperationKind::Bind { place, .. }
+        | MirOperationKind::Assign { place, .. }
+        | MirOperationKind::Write { place, .. }
+        | MirOperationKind::StorageLive { place } => Some(*place),
+        MirOperationKind::Call { return_place, .. } => Some(*return_place),
+        _ => None,
+    }
+}
+
+fn value_places(value: &MirValue, out: &mut Vec<PlaceId>) {
+    match value {
+        MirValue::Place(place) => out.push(*place),
+        MirValue::BinOp { lhs, rhs, .. } => {
+            value_places(lhs, out);
+            value_places(rhs, out);
+        }
+        MirValue::Aggregate { fields, .. } => {
+            fields
+                .iter()
+                .for_each(|field| value_places(&field.value, out));
+        }
+        _ => {}
+    }
+}
+
+fn operation_places(kind: &MirOperationKind) -> Vec<PlaceId> {
+    let mut out = Vec::new();
+    match kind {
+        MirOperationKind::Bind { place, value }
+        | MirOperationKind::Assign { place, value, .. }
+        | MirOperationKind::Write { place, value } => {
+            out.push(*place);
+            value_places(value, &mut out);
+        }
+        MirOperationKind::StorageLive { place } | MirOperationKind::Read { place } => {
+            out.push(*place);
+        }
+        MirOperationKind::Call {
+            callee,
+            arguments,
+            return_place,
+            ..
+        } => {
+            value_places(callee, &mut out);
+            out.extend(arguments);
+            out.push(*return_place);
+        }
+        MirOperationKind::Return { value: Some(value) } => value_places(value, &mut out),
+        _ => {}
+    }
+    out
+}
+
+fn position(span: &Span) -> Pos {
+    Pos {
+        line: span.start_line,
+        col: span.start_col,
+        start_byte: span.start_byte,
+        end_byte: span.end_byte,
+    }
+}
+
+const NOTHING: Operand = Operand::Const(0);
+
+/// The call graph's answer for one call.
+#[derive(Default)]
+struct Targets {
+    callees: Vec<Callee>,
+    /// Functions a platform method runs, each with the method.
+    callbacks: Vec<(String, String)>,
+    exact: bool,
+    /// The call graph names a reason the call may reach other functions.
+    open: bool,
+    /// It only says that it did not resolve every function.
+    unresolved: bool,
+}
+
+/// One body being translated.
+struct Body<'l, 'db, 'a> {
+    lowering: &'l mut Lowering<'db>,
+    file: &'a File<'a, 'db>,
+    at: usize,
+    out: FlowFunction,
+    vars: HashMap<PlaceRoot, Var>,
+    blocks: Blocks,
+    definitions: Definitions,
+    cells: HashMap<String, Slot>,
+    /// Slots that hold an array or collection the program created, and slots
+    /// that hold one known function.
+    collections: HashSet<Slot>,
+    closures: HashSet<Slot>,
+    /// Reads of another file's exports, with their cells.
+    loaded: Vec<(Slot, String)>,
+    /// Property reads and writes, whose function id is known at the end.
+    reads: Vec<PropertyRead>,
+    writes: Vec<PropertyWrite>,
+    this: Slot,
+    arguments: Option<Slot>,
+    pos: Pos,
+    /// The current operation runs only where another one threw.
+    unlikely: bool,
+    block: usize,
+    operation: usize,
+}
+
+impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
+    fn lower(
+        lowering: &'l mut Lowering<'db>,
+        file: &'a File<'a, 'db>,
+        at: usize,
+        body: &MirBody,
+        blocks: &[&MirBlock],
+        operations: &[&MirOperation],
+    ) {
+        let output = &file.mir.output;
+        let terminators: Vec<_> = blocks
+            .iter()
+            .map(|block| {
+                let terminator = &output.terminators[block.terminator.0 as usize];
+                (*block, &terminator.kind)
+            })
+            .collect();
+        let by_id: HashMap<MirOpId, &MirOperation> = operations
+            .iter()
+            .map(|operation| (operation.id, *operation))
+            .collect();
+        let steps: Vec<Vec<&MirOperation>> = terminators
+            .iter()
+            .map(|(block, _)| {
+                block
+                    .statements
+                    .iter()
+                    .filter_map(|id| {
+                        by_id
+                            .get(&output.statements[id.0 as usize].operation)
+                            .copied()
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut this = Body {
+            out: FlowFunction {
+                name: file.names[at].clone(),
+                unit: file.path.to_string(),
+                file: file.path.to_string(),
+                results: 1,
+                ..FlowFunction::default()
+            },
+            lowering,
+            file,
+            at,
+            vars: HashMap::new(),
+            blocks: Blocks::new(&terminators),
+            definitions: Definitions::default(),
+            cells: HashMap::new(),
+            collections: HashSet::new(),
+            closures: HashSet::new(),
+            loaded: Vec::new(),
+            reads: Vec::new(),
+            writes: Vec::new(),
+            this: 0,
+            arguments: None,
+            pos: position(&body.span),
+            unlikely: false,
+            block: 0,
+            operation: 0,
+        };
+        this.enter(body);
+        let mut slots = HashMap::new();
+        for (block, steps) in steps.iter().enumerate() {
+            for (at, operation) in steps.iter().enumerate() {
+                if let Some(place) = written(&operation.kind)
+                    && this.blocks.reachable[block]
+                    && let Some(var) = this.variable(place)
+                {
+                    let slot = this.slot();
+                    this.name(slot, &file.places[&place].root);
+                    // Operation 0 of the first block is the body's entry.
+                    this.definitions.define(var, block, at + 1, slot);
+                    slots.insert(operation.id, slot);
+                }
+            }
+        }
+        for (block, steps) in steps.iter().enumerate() {
+            if !this.blocks.reachable[block] {
+                continue;
+            }
+            this.block = block;
+            this.unlikely = !this.blocks.certain[block];
+            for (at, operation) in steps.iter().enumerate() {
+                this.operation = at + 1;
+                this.pos = position(&operation.span);
+                this.translate(operation, slots.get(&operation.id).copied());
+            }
+            this.operation = usize::MAX;
+            match terminators[block].1 {
+                MirTerminatorKind::Throw {
+                    value: Some(value), ..
+                } => this.lose("throw", value),
+                MirTerminatorKind::Suspend {
+                    kind: SuspendKind::Yield,
+                    value: Some(value),
+                    ..
+                } => this.lose("yield", value),
+                _ => {}
+            }
+        }
+        this.finish();
+    }
+
+    /// The parameters, `this` first, and the variables that start with them.
+    fn enter(&mut self, body: &MirBody) {
+        let file = self.file;
+        let shape = &file.shapes[self.at];
+        let count = shape.parameters.len();
+        self.this = self.slot();
+        self.out.names.insert(self.this, "this".to_string());
+        self.out.params.push(self.this);
+        let parameters = &file.parameters[self.at];
+        for position in 0..count {
+            let slot = self.slot();
+            self.out.params.push(slot);
+            if let Some(root) = parameters.get(&(position as u32)) {
+                self.name(slot, root);
+                let mut held = slot;
+                if shape.uses_arguments {
+                    // `arguments` can replace what the parameter holds.
+                    held = self.slot();
+                    self.copy_maybe(held, slot);
+                }
+                let var = self.var(root);
+                self.definitions.define(var, 0, 0, held);
+            }
+        }
+        self.out.param_types = vec![String::new()];
+        for written in &shape.parameters {
+            let ty = written
+                .as_deref()
+                .and_then(|ty| file.type_name(self.lowering, ty));
+            self.out.param_types.push(ty.unwrap_or_default());
+        }
+        self.recognize_request(body, parameters, count);
+        let uses_arguments = shape.uses_arguments && !shape.arrow;
+        if shape.rest || uses_arguments {
+            // One more parameter stands for every further argument.
+            let further = self.slot();
+            self.out.params.push(further);
+            self.out.param_types.push(String::new());
+            self.out.unsure.rest = Some(count as u16 + 1);
+            if shape.rest
+                && let Some(root) = parameters.get(&(count as u32))
+            {
+                let array = self.array();
+                self.name(array, root);
+                self.put_element(array, further);
+                let var = self.var(root);
+                self.definitions.define(var, 0, 0, array);
+            }
+            if uses_arguments {
+                let array = self.array();
+                for slot in self.out.params[1..].to_vec() {
+                    self.put_element(array, slot);
+                }
+                self.arguments = Some(array);
+            }
+        }
+        for root in parameters.values() {
+            if let Some((_, name)) = declared_name(root) {
+                let var = self.var(root);
+                if let Reaching::Slot(slot) = self.reaching(var, 0, 1) {
+                    self.share(name, slot);
+                }
+            }
+        }
+        self.share("this", self.this);
+        if let Some(arguments) = self.arguments {
+            self.share("arguments", arguments);
+        }
+        for field in self.own_fields(body) {
+            let this = Operand::Slot(self.this);
+            self.call(
+                None,
+                vec![Callee::External(field)],
+                Algorithm::Static,
+                vec![this],
+            );
+        }
+        if shape.generator {
+            // What the caller gets is an iterator over yielded values.
+            let yielded = self.outside();
+            self.push(StmtKind::Return {
+                values: vec![yielded],
+            });
+        }
+    }
+
+    /// The initializers a constructor runs before its own statements.
+    fn own_fields(&self, body: &MirBody) -> Vec<String> {
+        let key = (body.span.start_byte, body.span.end_byte);
+        match self.file.mir.syntax.classes.get(&key) {
+            Some(class) if self.file.shapes[self.at].role == Role::Function => class
+                .fields
+                .iter()
+                .filter_map(|field| self.file.body_name(*field))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// A parameter is a web request by its written type, by a route that
+    /// registers the function, or by being `req` next to `res`.
+    fn recognize_request(
+        &mut self,
+        body: &MirBody,
+        parameters: &BTreeMap<u32, &PlaceRoot>,
+        count: usize,
+    ) {
+        let named = |at: usize, names: &[&str]| {
+            parameters.get(&(at as u32)).is_some_and(|root| {
+                declared_name(root).is_some_and(|(_, name)| names.contains(&name))
+            })
+        };
+        let pair = (0..count)
+            .find(|at| named(*at, &["req", "request"]) && named(at + 1, &["res", "response"]));
+        let handler = self
+            .lowering
+            .handlers
+            .get(&body.function)
+            .map(|handler| (handler.request.clone(), handler.certain));
+        let Some(at) = pair.or(handler.is_some().then_some(0)) else {
+            return;
+        };
+        let (request, certain) = handler.unwrap_or(("express#Request".to_string(), false));
+        let response = request.replace("#Request", "#Response");
+        for (at, label) in [(at, request), (at + 1, response)] {
+            let Some(slot) = self.out.params.get(at + 1).copied() else {
+                continue;
+            };
+            let written = &mut self.out.param_types[at + 1];
+            if *written == label {
+                continue;
+            }
+            if certain && written.is_empty() {
+                *written = label;
+            } else {
+                self.out.unsure.guessed.insert(slot, label);
+            }
+        }
+    }
+
+    fn finish(mut self) {
+        self.unlikely = false;
+        let out = &mut self.out;
+        let copies = self.definitions.settle_joins(&self.blocks, &mut || {
+            out.slots += 1;
+            out.slots - 1
+        });
+        for (join, slot, certain) in copies {
+            if certain {
+                self.copy(join, Operand::Slot(slot));
+            } else {
+                self.copy_maybe(join, slot);
+            }
+        }
+        self.out.unsure.untracked = self.file.opaque[self.at].clone();
+        let opaque = !self.out.unsure.untracked.is_empty();
+        if opaque || self.file.shapes[self.at].generator {
+            self.out.unsure.may = (0..self.out.stmts.len() as u32).collect();
+        }
+        let id = self.lowering.program.add(self.out);
+        self.lowering
+            .loaded
+            .extend(self.loaded.into_iter().map(|(slot, cell)| (id, slot, cell)));
+        self.lowering
+            .reads
+            .extend(self.reads.into_iter().map(|read| PropertyRead {
+                function: id,
+                ..read
+            }));
+        self.lowering
+            .writes
+            .extend(self.writes.into_iter().map(|write| PropertyWrite {
+                function: id,
+                ..write
+            }));
+    }
+
+    // Slots and statements.
+
+    fn slot(&mut self) -> Slot {
+        self.out.slots += 1;
+        self.out.slots - 1
+    }
+
+    fn push(&mut self, kind: StmtKind) -> u32 {
+        let stmt = self.out.stmts.len() as u32;
+        if self.unlikely {
+            self.out.unsure.may.insert(stmt);
+        }
+        self.out.stmts.push(Stmt {
+            kind,
+            pos: self.pos,
+        });
+        stmt
+    }
+
+    fn maybe(&mut self, kind: StmtKind) -> u32 {
+        let stmt = self.push(kind);
+        self.out.unsure.may.insert(stmt);
+        stmt
+    }
+
+    fn copy(&mut self, dst: Slot, src: Operand) {
+        if src != NOTHING {
+            self.push(StmtKind::Copy { dst, src });
+        }
+    }
+
+    fn copy_maybe(&mut self, dst: Slot, src: Slot) {
+        self.maybe(StmtKind::Copy {
+            dst,
+            src: Operand::Slot(src),
+        });
+    }
+
+    fn load(&mut self, base: Operand, step: Step) -> Operand {
+        if base == NOTHING {
+            return NOTHING;
+        }
+        let dst = self.slot();
+        self.push(StmtKind::Load { dst, base, step });
+        Operand::Slot(dst)
+    }
+
+    /// Writes below an object. Another write can replace it, so the value may
+    /// not be there when it is read.
+    fn put(&mut self, target: Operand, path: Vec<Step>, value: Operand) {
+        if target != NOTHING && value != NOTHING {
+            self.maybe(StmtKind::Store {
+                target,
+                path,
+                value,
+            });
+        }
+    }
+
+    fn put_element(&mut self, array: Slot, value: Slot) {
+        self.put(
+            Operand::Slot(array),
+            vec![Step::Deref, Step::Elem],
+            Operand::Slot(value),
+        );
+    }
+
+    fn array(&mut self) -> Slot {
+        let array = self.slot();
+        self.push(StmtKind::Alloc { dst: array });
+        self.collections.insert(array);
+        array
+    }
+
+    /// A value from code the program does not show.
+    fn outside(&mut self) -> Operand {
+        let slot = self.slot();
+        self.out.unsure.outside.insert(slot);
+        Operand::Slot(slot)
+    }
+
+    fn call(
+        &mut self,
+        dst: Option<Slot>,
+        callees: Vec<Callee>,
+        algorithm: Algorithm,
+        args: Vec<Operand>,
+    ) -> u32 {
+        self.push(StmtKind::Call {
+            dst,
+            callees,
+            algorithm,
+            builtin: None,
+            closure: None,
+            args,
+            mode: CallMode::Call,
+            interface: None,
+        })
+    }
+
+    /// A call that may reach any function: `name` says what it is.
+    fn open_call(&mut self, dst: Option<Slot>, name: &str, args: Vec<Operand>) {
+        let stmt = self.push(StmtKind::Call {
+            dst,
+            callees: Vec::new(),
+            algorithm: Algorithm::Cha,
+            builtin: None,
+            closure: None,
+            args,
+            mode: CallMode::Call,
+            interface: Some(name.to_string()),
+        });
+        self.out.unsure.open.insert(stmt);
+    }
+
+    /// A value leaves by a way the translation does not follow.
+    fn lose(&mut self, how: &str, value: &MirValue) {
+        let slot = self.slot();
+        self.value(value, slot);
+        self.open_call(None, how, vec![NOTHING, Operand::Slot(slot)]);
+    }
+
+    // Variables and names.
+
+    fn var(&mut self, root: &PlaceRoot) -> Var {
+        let next = self.vars.len();
+        *self.vars.entry(root.clone()).or_insert(next)
+    }
+
+    /// The variable a write to a place defines, when the place is one of the
+    /// body's own and not a part of its value.
+    fn variable(&mut self, place: PlaceId) -> Option<Var> {
+        let place = self.file.places[&place];
+        let free = matches!(
+            place.root,
+            PlaceRoot::Unknown { .. } | PlaceRoot::Global { .. }
+        );
+        (place.projections.is_empty() && !free).then(|| self.var(&place.root))
+    }
+
+    fn name(&mut self, slot: Slot, root: &PlaceRoot) {
+        if let Some((_, name)) = declared_name(root) {
+            self.out.names.insert(slot, name.to_string());
+        }
+    }
+
+    fn reaching(&mut self, var: Var, block: usize, at: usize) -> Reaching {
+        let out = &mut self.out;
+        self.definitions
+            .reaching(&self.blocks, var, block, at, &mut || {
+                out.slots += 1;
+                out.slots - 1
+            })
+    }
+
+    fn cell(&mut self, name: String) -> Slot {
+        if let Some(slot) = self.cells.get(&name) {
+            return *slot;
+        }
+        let slot = self.slot();
+        self.out.globals.insert(slot, name.clone());
+        self.cells.insert(name, slot);
+        slot
+    }
+
+    fn variable_cell(&mut self, owner: usize, name: &str) -> Slot {
+        self.cell(format!("{}.{name}", self.file.names[owner]))
+    }
+
+    /// The cell of the file's own CommonJS exports object.
+    fn own_exports(&mut self) -> Slot {
+        let name = format!("{}#*", self.file.path);
+        self.lowering.exports.insert(name.clone());
+        self.cell(name)
+    }
+
+    /// The value of a cell another scanned file writes, if it does.
+    fn loaded(&mut self, name: String) -> Operand {
+        let cell = self.cell(name.clone());
+        let value = self.load(Operand::Slot(cell), Step::Deref);
+        if let Operand::Slot(slot) = value {
+            self.loaded.push((slot, name));
+        }
+        value
+    }
+
+    /// Writes a variable other bodies use to the cell they share.
+    fn share(&mut self, name: &str, value: Slot) {
+        if self.file.captured.contains(&(self.at, name.to_string())) {
+            let cell = self.variable_cell(self.at, name);
+            if name == "default" {
+                let name = self.out.globals[&cell].clone();
+                self.lowering.exports.insert(name);
+            }
+            self.push(StmtKind::Store {
+                target: Operand::Slot(cell),
+                path: vec![Step::Deref],
+                value: Operand::Slot(value),
+            });
+        }
+    }
+
+    fn import(&mut self, import: Import<'db>) -> Operand {
+        if let Some((path, name)) = import.declaration {
+            return self.declaration(path, name);
+        }
+        if import.name == "default"
+            && let Some(path) = import.module.file
+            && self.lowering.exported.contains_key(path)
+        {
+            return self.loaded(format!("{path}#<module>.default"));
+        }
+        let module = self.module(import.module, import.name == "*");
+        if matches!(import.name, "*" | "default") {
+            return module;
+        }
+        self.property(module, import.name)
+    }
+
+    /// The variable another scanned file declares.
+    fn declaration(&mut self, path: &str, name: &str) -> Operand {
+        let cell = self.cell(format!("{path}#<module>.{name}"));
+        self.load(Operand::Slot(cell), Step::Deref)
+    }
+
+    /// What loading a module gives: for a scanned file its CommonJS exports
+    /// object, and with `whole` an object of the names it exports.
+    fn module(&mut self, module: Module<'db>, whole: bool) -> Operand {
+        let Some(path) = module.file else {
+            return self.foreign(format!("{}#*", module.name));
+        };
+        let names = self.lowering.exported.get(path).cloned();
+        if whole && let Some(names) = names {
+            let object = self.slot();
+            self.push(StmtKind::Alloc { dst: object });
+            for name in names {
+                let value = self.declaration(path, name);
+                let field = Step::Field(self.lowering.program.symbol(name));
+                self.put(Operand::Slot(object), vec![Step::Deref, field], value);
+            }
+            return Operand::Slot(object);
+        }
+        self.loaded(format!("{path}#*"))
+    }
+
+    /// The export of a scanned module that a member of its namespace names.
+    fn namespace_member(&mut self, place: &PlaceFact) -> Option<Operand> {
+        let PlaceRoot::Unknown { evidence: name } = &place.root else {
+            return None;
+        };
+        let Binding::Import(import) = self.file.binding(self.at, name) else {
+            return None;
+        };
+        let (Some(path), "*", Some(PlaceProjection::Property(member))) =
+            (import.module.file, import.name, place.projections.first())
+        else {
+            return None;
+        };
+        let names = self.lowering.exported.get(path)?;
+        names
+            .contains(member.as_str())
+            .then(|| self.declaration(path, member))
+    }
+
+    /// A value the program does not define, by name: a model can call it a
+    /// source, and code of the program can have written it.
+    fn foreign(&mut self, name: String) -> Operand {
+        let cell = self.cell(name);
+        let Operand::Slot(value) = self.load(Operand::Slot(cell), Step::Deref) else {
+            return NOTHING;
+        };
+        self.out.unsure.outside.insert(value);
+        Operand::Slot(value)
+    }
+
+    /// What a place's root holds at the current operation.
+    fn root(&mut self, root: &PlaceRoot) -> Operand {
+        let file = self.file;
+        let (PlaceRoot::Unknown { evidence: name } | PlaceRoot::Global { name, .. }) = root else {
+            if let Some((_, name)) = declared_name(root)
+                && file.shared.contains(&(self.at, name.to_string()))
+            {
+                // Another body can have replaced what this one wrote.
+                let cell = self.variable_cell(self.at, name);
+                let dst = self.slot();
+                self.maybe(StmtKind::Load {
+                    dst,
+                    base: Operand::Slot(cell),
+                    step: Step::Deref,
+                });
+                return Operand::Slot(dst);
+            }
+            let var = self.var(root);
+            return match self.reaching(var, self.block, self.operation) {
+                Reaching::Slot(slot) => Operand::Slot(slot),
+                // Something gave it a value that no operation shows.
+                Reaching::Undefined => self.outside(),
+            };
+        };
+        match file.binding(self.at, name) {
+            Binding::Declared(owner) if owner == self.at => match (name.as_str(), self.arguments) {
+                ("arguments", Some(arguments)) => Operand::Slot(arguments),
+                ("this" | "super", _) => Operand::Slot(self.this),
+                // Read before the statement that declares it.
+                _ => self.outside(),
+            },
+            Binding::Declared(owner) => {
+                let name = if name == "super" { "this" } else { name };
+                let cell = self.variable_cell(owner, name);
+                let value = self.load(Operand::Slot(cell), Step::Deref);
+                if let Operand::Slot(value) = value
+                    && file.functions.contains(&(owner, name))
+                {
+                    self.closures.insert(value);
+                }
+                value
+            }
+            Binding::Import(import) => self.import(import),
+            Binding::Exports => {
+                let cell = self.own_exports();
+                self.load(Operand::Slot(cell), Step::Deref)
+            }
+            Binding::Global if matches!(name.as_str(), "undefined" | "NaN" | "Infinity") => NOTHING,
+            Binding::Global => self.foreign(format!("global#{name}")),
+        }
+    }
+
+    fn write_root(&mut self, root: &PlaceRoot, slot: Option<Slot>, value: Operand) {
+        if let Some(slot) = slot {
+            self.copy(slot, value);
+            if let Some((_, name)) = declared_name(root) {
+                self.share(name, slot);
+            }
+            return;
+        }
+        let (PlaceRoot::Unknown { evidence: name } | PlaceRoot::Global { name, .. }) = root else {
+            return;
+        };
+        let cell = match self.file.binding(self.at, name) {
+            Binding::Declared(owner) => self.variable_cell(owner, name),
+            Binding::Exports => self.own_exports(),
+            Binding::Import(_) | Binding::Global => self.cell(format!("global#{name}")),
+        };
+        self.push(StmtKind::Store {
+            target: Operand::Slot(cell),
+            path: vec![Step::Deref],
+            value,
+        });
+    }
+
+    // Places and values.
+
+    /// The step to a property, and whether its name is written out.
+    fn step(&mut self, projection: &PlaceProjection) -> (Step, bool) {
+        match projection {
+            PlaceProjection::Field(name)
+            | PlaceProjection::Property(name)
+            | PlaceProjection::IndexKnown(name)
+            | PlaceProjection::Unknown { evidence: name } => (self.key(name), true),
+            PlaceProjection::AwaitResult => (Step::Settled, true),
+            PlaceProjection::IndexUnknown { evidence } => match evidence.as_str() {
+                NAMES => (Step::Names, true),
+                ITERATED | SPREAD | SPREAD_ARGUMENT => (Step::Elem, true),
+                _ => (Step::Elem, false),
+            },
+            PlaceProjection::Deref | PlaceProjection::CallReturn(_) => (Step::Elem, false),
+        }
+    }
+
+    /// A property by name. Numbered ones are elements: `a[0]` and `a[i]` can be
+    /// the same.
+    fn key(&mut self, name: &str) -> Step {
+        if name.starts_with(|first: char| first.is_ascii_digit()) {
+            Step::Elem
+        } else {
+            Step::Field(self.lowering.program.symbol(name))
+        }
+    }
+
+    fn property(&mut self, base: Operand, name: &str) -> Operand {
+        self.part(base, &PlaceProjection::Property(name.to_string()))
+    }
+
+    /// What `base.projection` holds. A promise owns its value; every other
+    /// object is reached through its reference.
+    fn part(&mut self, base: Operand, projection: &PlaceProjection) -> Operand {
+        if base == NOTHING {
+            return NOTHING;
+        }
+        let (step, certain) = self.step(projection);
+        if step == Step::Settled {
+            let dst = self.slot();
+            self.push(StmtKind::Load { dst, base, step });
+            // Awaiting anything but a promise gives the thing itself.
+            self.copy(dst, base);
+            return Operand::Slot(dst);
+        }
+        if matches!(projection, PlaceProjection::Property(name) if name == "length") {
+            let dst = self.slot();
+            self.maybe(StmtKind::Call {
+                dst: Some(dst),
+                callees: Vec::new(),
+                algorithm: Algorithm::Static,
+                builtin: Some(OWN_PROPERTY.to_string()),
+                closure: None,
+                args: vec![base],
+                mode: CallMode::Call,
+                interface: Some("length".to_string()),
+            });
+            return Operand::Slot(dst);
+        }
+        let object = self.load(base, Step::Deref);
+        let dst = self.slot();
+        let load = StmtKind::Load {
+            dst,
+            base: object,
+            step,
+        };
+        let stmt = if certain {
+            self.push(load)
+        } else {
+            self.maybe(load)
+        };
+        self.reads.push(PropertyRead {
+            function: 0,
+            stmt,
+            base,
+            dst,
+            field: match step {
+                Step::Field(name) => Some(name),
+                _ => None,
+            },
+        });
+        Operand::Slot(dst)
+    }
+
+    fn read(&mut self, place: PlaceId) -> Operand {
+        let place = self.file.places[&place];
+        self.read_part(place, place.projections.len())
+    }
+
+    /// What a place holds up to its first `count` projections.
+    fn read_part(&mut self, place: &PlaceFact, count: usize) -> Operand {
+        let mut projections = &place.projections[..count];
+        if count > 0
+            && let Some(member) = self.namespace_member(place)
+        {
+            return projections[1..]
+                .iter()
+                .fold(member, |base, projection| self.part(base, projection));
+        }
+        let mut base = self.root(&place.root);
+        if self.is_module_object(&place.root)
+            && matches!(projections.first(), Some(PlaceProjection::Property(name)) if name == "exports")
+        {
+            projections = &projections[1..];
+        }
+        for (at, projection) in projections.iter().enumerate() {
+            base = self.part(base, projection);
+            if at == 0 {
+                self.model_source(place, base);
+            }
+        }
+        if projections.is_empty() && count == 0 {
+            self.model_source(place, base);
+        }
+        base
+    }
+
+    fn is_module_object(&self, root: &PlaceRoot) -> bool {
+        matches!(root, PlaceRoot::Unknown { evidence: name } | PlaceRoot::Global { name, .. }
+            if name == "module" && matches!(self.file.binding(self.at, name), Binding::Exports))
+    }
+
+    /// Reading a member of a global or of another module gives it the name a
+    /// source model can use (`process.argv`), as a call without arguments.
+    fn model_source(&mut self, place: &PlaceFact, value: Operand) {
+        let Operand::Slot(dst) = value else {
+            return;
+        };
+        let mut member = place.clone();
+        member.projections.truncate(1);
+        if let Some(external) = self.file.external(self.at, &member) {
+            let algorithm = if external.certain {
+                Algorithm::Static
+            } else {
+                Algorithm::Cha
+            };
+            self.call(
+                Some(dst),
+                vec![Callee::External(external.name)],
+                algorithm,
+                Vec::new(),
+            );
+        }
+    }
+
+    fn write(&mut self, place: PlaceId, slot: Option<Slot>, value: Operand) {
+        let place = self.file.places[&place];
+        let Some((last, before)) = place.projections.split_last() else {
+            self.write_root(&place.root, slot, value);
+            return;
+        };
+        if self.is_module_object(&place.root)
+            && before.is_empty()
+            && matches!(last, PlaceProjection::Property(name) if name == "exports")
+        {
+            self.write_root(&place.root, None, value);
+            return;
+        }
+        let base = self.read_part(place, before.len());
+        let (step, certain) = self.step(last);
+        let field = match step {
+            Step::Field(name) => Some(name),
+            _ => None,
+        };
+        if let Some(field) = field {
+            self.lowering.assigned.insert(field);
+        }
+        if step != Step::Names {
+            self.writes.push(PropertyWrite {
+                function: 0,
+                base,
+                value,
+                pos: self.pos,
+                field: if certain { field } else { None },
+            });
+        }
+        self.put(base, vec![Step::Deref, step], value);
+    }
+
+    /// Gives `dst` a value.
+    fn value(&mut self, value: &MirValue, dst: Slot) {
+        match value {
+            MirValue::Place(place) => {
+                let src = self.read(*place);
+                if let Operand::Slot(src) = src {
+                    if self.collections.contains(&src) {
+                        self.collections.insert(dst);
+                    }
+                    if self.closures.contains(&src) {
+                        self.closures.insert(dst);
+                    }
+                }
+                self.copy(dst, src);
+            }
+            // Text concatenation carries both operands; the other operators
+            // give numbers and booleans.
+            MirValue::BinOp { op, lhs, rhs } => {
+                self.out.unsure.text.insert(dst);
+                if op == "+" {
+                    for operand in [lhs, rhs] {
+                        let part = self.slot();
+                        self.value(operand, part);
+                        self.copy(dst, Operand::Slot(part));
+                    }
+                }
+            }
+            MirValue::Aggregate { kind, fields } => {
+                self.push(StmtKind::Alloc { dst });
+                if *kind == MirAggregateKind::Array {
+                    self.collections.insert(dst);
+                }
+                for field in fields {
+                    self.member(dst, *kind, field.name.as_deref(), &field.value);
+                }
+            }
+            MirValue::Closure { body, .. } => {
+                self.closures.insert(dst);
+                let function = self.file.names[body.0 as usize].clone();
+                self.push(StmtKind::Closure {
+                    dst,
+                    function: Some(Callee::External(function)),
+                    bindings: Vec::new(),
+                });
+            }
+            MirValue::Literal { .. } => {
+                self.out.unsure.text.insert(dst);
+            }
+            MirValue::Unknown { evidence } if EMPTY_VALUES.contains(&evidence.as_str()) => {}
+            MirValue::Unknown { .. } | MirValue::Temporary(_) | MirValue::CallReturn(_) => {
+                self.out.unsure.outside.insert(dst);
+            }
+        }
+    }
+
+    /// Adds one member of an object or array literal.
+    fn member(
+        &mut self,
+        object: Slot,
+        kind: MirAggregateKind,
+        name: Option<&str>,
+        value: &MirValue,
+    ) {
+        let object = Operand::Slot(object);
+        if let MirValue::Place(id) = value
+            && let place = self.file.places[id]
+            && let Some(PlaceProjection::IndexUnknown { evidence }) = place.projections.last()
+            && matches!(evidence.as_str(), SPREAD | NAMES)
+        {
+            let whole = self.read_part(place, place.projections.len() - 1);
+            if evidence == NAMES {
+                self.put(object, vec![Step::Deref, Step::Names], whole);
+            } else if kind == MirAggregateKind::Array {
+                let element = self.part(
+                    whole,
+                    &PlaceProjection::IndexUnknown {
+                        evidence: ITERATED.to_string(),
+                    },
+                );
+                self.put(object, vec![Step::Deref, Step::Elem], element);
+            } else {
+                let contents = self.load(whole, Step::Deref);
+                self.put(object, vec![Step::Deref], contents);
+            }
+            return;
+        }
+        let step = match (name, kind) {
+            (Some(name), MirAggregateKind::Object) => self.key(name),
+            _ => Step::Elem,
+        };
+        let slot = self.slot();
+        self.value(value, slot);
+        self.put(object, vec![Step::Deref, step], Operand::Slot(slot));
+    }
+
+    // Operations.
+
+    fn translate(&mut self, operation: &MirOperation, slot: Option<Slot>) {
+        match &operation.kind {
+            MirOperationKind::Assign {
+                mode: AssignMode::UnknownWrite,
+                ..
+            } => {}
+            MirOperationKind::Assign { place, value, .. }
+            | MirOperationKind::Bind { place, value }
+            | MirOperationKind::Write { place, value } => {
+                if let Some(slot) = slot {
+                    self.value(value, slot);
+                    if let Some((_, name)) = declared_name(&self.file.places[place].root) {
+                        self.share(name, slot);
+                    }
+                    self.define_class(operation, slot);
+                } else {
+                    let held = self.slot();
+                    self.value(value, held);
+                    self.write(*place, None, Operand::Slot(held));
+                }
+            }
+            MirOperationKind::Return { value: Some(value) } => self.give_back(value),
+            MirOperationKind::Call {
+                site,
+                callee,
+                arguments,
+                ..
+            } => self.translate_call(operation, *site, callee, arguments, slot),
+            _ => {}
+        }
+    }
+
+    /// A class value: its function, and its static initializers run on it.
+    fn define_class(&mut self, operation: &MirOperation, slot: Slot) {
+        let key = (operation.span.start_byte, operation.span.end_byte);
+        let Some(class) = self.file.mir.syntax.classes.get(&key) else {
+            return;
+        };
+        if !class.constructor
+            && let Some(name) = self.file.class_name(self.lowering, key)
+        {
+            self.push(StmtKind::Closure {
+                dst: slot,
+                function: Some(Callee::External(name)),
+                bindings: Vec::new(),
+            });
+        }
+        for body in &class.statics {
+            if let Some(name) = self.file.body_name(*body) {
+                self.call(
+                    None,
+                    vec![Callee::External(name)],
+                    Algorithm::Static,
+                    vec![Operand::Slot(slot)],
+                );
+            }
+        }
+    }
+
+    fn give_back(&mut self, value: &MirValue) {
+        let shape = &self.file.shapes[self.at];
+        if shape.generator {
+            self.lose("yield", value);
+            return;
+        }
+        let mut result = self.slot();
+        self.value(value, result);
+        if shape.asynchronous {
+            // The caller gets a promise of the value, or of what the value,
+            // if it is a promise itself, settles to.
+            let settled = self.part(Operand::Slot(result), &PlaceProjection::AwaitResult);
+            let promise = self.slot();
+            self.push(StmtKind::Store {
+                target: Operand::Slot(promise),
+                path: vec![Step::Settled],
+                value: settled,
+            });
+            result = promise;
+        }
+        self.push(StmtKind::Return {
+            values: vec![Operand::Slot(result)],
+        });
+    }
+
+    // Calls.
+
+    fn translate_call(
+        &mut self,
+        operation: &MirOperation,
+        site: CallSiteId,
+        callee: &MirValue,
+        arguments: &[PlaceId],
+        slot: Option<Slot>,
+    ) {
+        let file = self.file;
+        let Some(dst) = slot else {
+            return;
+        };
+        if let Some((module, dynamic)) = file.requested(self.lowering, self.at, callee, arguments) {
+            let loaded = self.module(module, true);
+            if dynamic {
+                self.put(Operand::Slot(dst), vec![Step::Settled], loaded);
+            } else {
+                self.copy(dst, loaded);
+            }
+            return;
+        }
+        let place = match callee {
+            MirValue::Place(place) => Some(file.places[place]),
+            _ => None,
+        };
+        let external = place.and_then(|place| file.external(self.at, place));
+        let mut args = vec![self.receiver(place, external.is_some())];
+        let mut spread = false;
+        for argument in arguments {
+            let value = self.read(*argument);
+            args.push(value);
+            if matches!(file.places[argument].projections.last(),
+                Some(PlaceProjection::IndexUnknown { evidence }) if evidence == SPREAD_ARGUMENT)
+            {
+                // The elements take this position and the ones after it.
+                spread = true;
+                while args.len() <= SPREAD_POSITIONS {
+                    args.push(value);
+                }
+            }
+        }
+        let creates = file.mir.syntax.constructions.contains(&site);
+        if creates {
+            let object = self.slot();
+            self.push(StmtKind::Alloc { dst: object });
+            args[0] = Operand::Slot(object);
+            self.copy(dst, Operand::Slot(object));
+        }
+        let mut targets = self.targets(operation, external.is_some());
+        targets.open |= spread;
+        let method = place.and_then(|place| match place.projections.last() {
+            Some(PlaceProjection::Property(name)) => Some(name.as_str()),
+            _ => None,
+        });
+        let model = external
+            .as_ref()
+            .map(|external| {
+                let kind = if creates { "new" } else { "global" };
+                format!("{kind}:{}", external.name)
+            })
+            .or_else(|| method.map(|method| format!("member:{method}")));
+        if creates && args.len() == 1 && external.is_some() && creates_empty(model.as_deref()) {
+            self.push(StmtKind::Alloc { dst });
+            self.collections.insert(dst);
+            return;
+        }
+        if self.platform_call(
+            &mut targets,
+            model.as_deref(),
+            external.as_ref(),
+            &args,
+            dst,
+        ) {
+            return;
+        }
+        let name = match (&external, method, callee) {
+            (Some(external), ..) => {
+                if targets.callees.is_empty() {
+                    targets.exact = external.certain && !targets.open;
+                    targets.callees = vec![Callee::External(external.name.clone())];
+                } else {
+                    targets.exact = false;
+                    targets
+                        .callees
+                        .push(Callee::External(external.name.clone()));
+                }
+                None
+            }
+            (None, Some(method), _) => Some(format!("({}).{method}", self.receiver_type(place))),
+            (None, None, MirValue::Unknown { evidence }) => {
+                targets.open = true;
+                Some(evidence.clone())
+            }
+            (None, None, _) => None,
+        };
+        if targets.callees.is_empty() {
+            targets.open = true;
+        }
+        let called = if targets.open && external.is_none() {
+            place.and_then(|place| self.read_part(place, place.projections.len()).slot())
+        } else {
+            None
+        };
+        let by_name = targets.callees.is_empty();
+        let stmt = self.push(StmtKind::Call {
+            dst: Some(dst),
+            algorithm: if targets.exact && !targets.callees.is_empty() {
+                Algorithm::Static
+            } else {
+                Algorithm::Cha
+            },
+            interface: name.filter(|_| by_name),
+            callees: targets.callees,
+            builtin: None,
+            closure: called,
+            args,
+            mode: CallMode::Call,
+        });
+        if targets.open {
+            self.out.unsure.open.insert(stmt);
+        }
+        if by_name {
+            self.out.unsure.may.insert(stmt);
+        }
+    }
+
+    /// The object a call is made on. A module or global that only names the
+    /// callee is none.
+    fn receiver(&mut self, place: Option<&PlaceFact>, external: bool) -> Operand {
+        match place {
+            Some(place) if !place.projections.is_empty() && !external => {
+                self.read_part(place, place.projections.len() - 1)
+            }
+            // `super(...)` runs the parent's constructor on the same object.
+            Some(place) if matches!(&place.root, PlaceRoot::Unknown { evidence } if evidence == "super") => {
+                self.root(&place.root)
+            }
+            _ => NOTHING,
+        }
+    }
+
+    /// The written or recognised type of the parameter a method is called on,
+    /// or `?`.
+    fn receiver_type(&self, place: Option<&PlaceFact>) -> String {
+        let label = place.and_then(|place| match (&place.root, place.projections.len()) {
+            (PlaceRoot::Parameter { index, .. }, 1) => {
+                let at = *index as usize + 1;
+                let written = self.out.param_types.get(at).filter(|ty| !ty.is_empty());
+                written.or_else(|| self.out.unsure.guessed.get(self.out.params.get(at)?))
+            }
+            _ => None,
+        });
+        label.map_or_else(|| "?".to_string(), Clone::clone)
+    }
+
+    /// The functions of the program a call reaches. A heuristic edge claims
+    /// nothing and is left out.
+    fn targets(&self, operation: &MirOperation, external: bool) -> Targets {
+        let caller = self.file.mir.output.bodies[operation.body.0 as usize].function;
+        let span = (operation.span.start_byte, operation.span.end_byte);
+        let rows: &[&RefinedCallEdgeFact] = self
+            .lowering
+            .edges
+            .get(&(self.file.id, span, caller))
+            .map_or(&[], Vec::as_slice);
+        let mut targets = Targets {
+            exact: true,
+            ..Targets::default()
+        };
+        for row in rows {
+            let tier = row.precision.tier();
+            match row.status {
+                CallTargetStatus::Resolved if tier > ClaimTier::Conservative => continue,
+                CallTargetStatus::Resolved => {}
+                CallTargetStatus::Unreachable => {
+                    targets.exact = false;
+                    continue;
+                }
+                // A name that identifies its callee needs no other answer.
+                _ if external => continue,
+                _ => {
+                    let says = |what: &str| row.evidence.iter().any(|evidence| evidence == what);
+                    if says("ts_js_points_to_unresolved") {
+                        targets.unresolved = true;
+                    } else if !says("platform_model_open") {
+                        targets.open = true;
+                    }
+                    continue;
+                }
+            }
+            let function = row
+                .target_function
+                .and_then(|function| self.lowering.names.get(&function));
+            if row.has_remapped_arguments() {
+                let method = row.evidence.iter().find_map(|evidence| {
+                    evidence
+                        .strip_prefix("platform:callback:")
+                        .or_else(|| evidence.strip_prefix("platform:invocation:"))
+                });
+                match (function, method) {
+                    (Some(function), Some(method)) => {
+                        targets
+                            .callbacks
+                            .push((function.clone(), method.to_string()));
+                    }
+                    _ => targets.open = true,
+                }
+                continue;
+            }
+            let callee = match (function, &row.synthetic_target) {
+                (Some(function), _) => Callee::External(function.clone()),
+                (None, Some(label)) if !external => {
+                    Callee::External(label.replacen("#default.", "#", 1).replace("platform#", ""))
+                }
+                _ => continue,
+            };
+            targets.exact &= tier == ClaimTier::Exact && !row.may_remap_arguments();
+            if !targets.callees.contains(&callee) {
+                targets.callees.push(callee);
+            }
+        }
+        targets.exact &= targets.callees.len() == 1;
+        targets
+    }
+
+    /// Translates a method of the language itself from the platform model, and
+    /// says whether nothing about the call is left open.
+    fn platform_call(
+        &mut self,
+        targets: &mut Targets,
+        name: Option<&str>,
+        external: Option<&External>,
+        args: &[Operand],
+        dst: Slot,
+    ) -> bool {
+        let Some(platform) = platform::embedded() else {
+            targets.open |= targets.unresolved || !targets.callbacks.is_empty();
+            return false;
+        };
+        let mut handled = false;
+        let callbacks = std::mem::take(&mut targets.callbacks);
+        let methods: BTreeSet<&str> = callbacks
+            .iter()
+            .map(|(_, method)| method.as_str())
+            .collect();
+        for method in methods {
+            let functions: Vec<&str> = callbacks
+                .iter()
+                .filter(|(_, by)| by == method)
+                .map(|(function, _)| function.as_str())
+                .collect();
+            match modelled(platform, method) {
+                Some(model) => {
+                    // A function written at the call is the only one it runs.
+                    let known = |call: &Invocation| match args.get(call.param + 1) {
+                        Some(Operand::Slot(slot)) => self.closures.contains(slot),
+                        _ => true,
+                    };
+                    if model.calls.iter().all(known) {
+                        targets.unresolved = false;
+                    }
+                    self.apply(model, &functions, args, dst);
+                    handled = true;
+                }
+                None => targets.open = true,
+            }
+        }
+        targets.open |= std::mem::take(&mut targets.unresolved);
+        if handled {
+            return !targets.open && targets.callees.is_empty();
+        }
+        if !targets.callees.is_empty() {
+            return false;
+        }
+        let Some(model) = name.and_then(|name| modelled(platform, name)) else {
+            return false;
+        };
+        if !model.calls.is_empty() {
+            return false;
+        }
+        // A method found by its name alone is the platform's only on an object
+        // the program is seen to create.
+        let certain = match external {
+            Some(external) => external.certain,
+            None => args[0]
+                .slot()
+                .is_some_and(|receiver| self.collections.contains(&receiver)),
+        };
+        self.apply(model, &[], args, dst);
+        certain && !targets.open
+    }
+
+    /// Runs one platform method: its callbacks, stores and result.
+    fn apply(&mut self, model: &Method, callbacks: &[&str], args: &[Operand], dst: Slot) {
+        if model.allocate.is_some() {
+            self.push(StmtKind::Alloc { dst });
+            if model.allocate.as_deref() != Some("promise") {
+                self.collections.insert(dst);
+            }
+        }
+        let mut results = Vec::new();
+        for call in &model.calls {
+            let mut given = vec![NOTHING];
+            for argument in &call.args {
+                given.push(self.token(argument, args, &results, dst));
+            }
+            if let Some(first) = call.args_from {
+                given.extend(args.iter().skip(first + 1).copied());
+            }
+            let result = self.slot();
+            if matches!(model.operation, Some(Operation::Reduce)) {
+                // The accumulator starts as the seed, or as an element without
+                // one, and is then what the callback returned.
+                let seed = if args.len() > 2 { given[1] } else { given[2] };
+                let accumulator = self.slot();
+                self.copy(accumulator, seed);
+                self.copy(accumulator, Operand::Slot(result));
+                given[1] = Operand::Slot(accumulator);
+            }
+            // Only the callback in this position runs with these arguments, but
+            // the call graph does not say which one it is.
+            for callback in callbacks {
+                self.call(
+                    Some(result),
+                    vec![Callee::External((*callback).to_string())],
+                    Algorithm::Cha,
+                    given.clone(),
+                );
+            }
+            results.push(Operand::Slot(result));
+        }
+        let element = vec![Step::Deref, Step::Elem];
+        if let Some(from) = model.elements_from {
+            for value in args.iter().skip(from + 1) {
+                self.put(args[0], element.clone(), *value);
+            }
+        }
+        for store in &model.stores {
+            let value = self.token(&store.value, args, &results, dst);
+            let base = self.token(&store.base, args, &results, dst);
+            match store.field.as_str() {
+                "$elements" => self.put(base, element.clone(), value),
+                "$keys" => self.put(base, vec![Step::Deref, Step::Names], value),
+                "$fulfilled" => self.put(base, vec![Step::Settled], value),
+                "$rejected" if store.value.starts_with("$param") => {
+                    self.open_call(None, "a rejected promise", vec![NOTHING, value]);
+                }
+                "$rejected" => {}
+                name => {
+                    let field = self.key(name);
+                    self.put(base, vec![Step::Deref, field], value);
+                }
+            }
+        }
+        match model.operation {
+            Some(Operation::ArrayCopy) => {
+                let value = self.token("$this.$elements", args, &results, dst);
+                self.put(Operand::Slot(dst), element, value);
+            }
+            Some(Operation::Concat) => {
+                for value in args.iter().skip(1) {
+                    let part = self.element(*value);
+                    self.put(Operand::Slot(dst), element.clone(), *value);
+                    self.put(Operand::Slot(dst), element.clone(), part);
+                }
+            }
+            Some(Operation::PromiseAll) => {
+                let promise = self.element(args.get(1).copied().unwrap_or(NOTHING));
+                let value = self.part(promise, &PlaceProjection::AwaitResult);
+                let path = vec![Step::Settled, Step::Deref, Step::Elem];
+                self.put(Operand::Slot(dst), path, value);
+            }
+            Some(Operation::PromiseRace) => {
+                let promise = self.element(args.get(1).copied().unwrap_or(NOTHING));
+                let value = self.part(promise, &PlaceProjection::AwaitResult);
+                self.put(Operand::Slot(dst), vec![Step::Settled], value);
+            }
+            _ => {}
+        }
+        for value in &model.returns {
+            if value != "$result"
+                && let Operand::Slot(value) = self.token(value, args, &results, dst)
+            {
+                self.copy_maybe(dst, value);
+            }
+        }
+    }
+
+    fn element(&mut self, base: Operand) -> Operand {
+        self.part(
+            base,
+            &PlaceProjection::IndexUnknown {
+                evidence: ITERATED.to_string(),
+            },
+        )
+    }
+
+    /// A value of the platform model: `$this`, `$param0`, `$call0`, `$result`,
+    /// and what they hold.
+    fn token(&mut self, token: &str, args: &[Operand], calls: &[Operand], dst: Slot) -> Operand {
+        let mut parts = token.split('.');
+        let numbered =
+            |name: &str, prefix: &str| -> Option<usize> { name.strip_prefix(prefix)?.parse().ok() };
+        let mut value = match parts.next().unwrap_or_default() {
+            "$this" => args[0],
+            "$result" => Operand::Slot(dst),
+            "$open" => return self.outside(),
+            name => {
+                if let Some(at) = numbered(name, "$param") {
+                    args.get(at + 1).copied().unwrap_or(NOTHING)
+                } else if let Some(at) = numbered(name, "$call") {
+                    calls.get(at).copied().unwrap_or(NOTHING)
+                } else {
+                    NOTHING
+                }
+            }
+        };
+        for part in parts {
+            value = match part {
+                "$elements" => self.element(value),
+                "$fulfilled" => self.load(value, Step::Settled),
+                "$keys" => {
+                    let object = self.load(value, Step::Deref);
+                    self.load(object, Step::Names)
+                }
+                "$rejected" => return self.outside(),
+                name => self.property(value, name),
+            };
+        }
+        value
+    }
+}
+
+/// Whether a constructor of the platform gives an empty collection.
+fn creates_empty(name: Option<&str>) -> bool {
+    platform::embedded().is_some_and(|platform| {
+        platform.methods.iter().any(|method| {
+            method.allocate.as_deref() == Some("collection")
+                && method
+                    .names
+                    .iter()
+                    .any(|known| Some(known.as_str()) == name)
+        })
+    })
+}
+
+/// The platform model's method when its whole effect is translated.
+fn modelled<'p>(platform: &'p platform::Platform, name: &str) -> Option<&'p Method> {
+    let model = platform
+        .methods
+        .iter()
+        .find(|method| method.names.iter().any(|known| known == name))?;
+    let operation = matches!(
+        model.operation,
+        None | Some(
+            Operation::Reduce
+                | Operation::ArrayMutation
+                | Operation::ArrayCopy
+                | Operation::Concat
+                | Operation::PromiseAll
+                | Operation::PromiseRace
+        )
+    );
+    // The model leaves out what a callback gets or an object holds as text.
+    let calls = model.calls.iter().all(|call| {
+        call.args
+            .first()
+            .is_none_or(|first| first != "$prim" && first != "$open")
+    });
+    let stores = model.stores.iter().all(|store| store.value != "$prim");
+    (operation && calls && stores).then_some(model)
+}

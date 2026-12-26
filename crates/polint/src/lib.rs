@@ -48,6 +48,8 @@ pub(crate) mod diagnostics;
 #[path = "../../polint-eval/src/harness/mod.rs"]
 pub(crate) mod eval;
 #[cfg(feature = "engine")]
+pub(crate) mod flow_models;
+#[cfg(feature = "engine")]
 pub(crate) mod flow_queries;
 #[cfg(feature = "engine")]
 pub(crate) mod frontend;

@@ -167,7 +167,7 @@ fn go_forbidden_data_flows(
             spec = spec.sanitizer(barrier);
         }
     }
-    let answer = crate::flow_queries::flows(db, &spec);
+    let answer = crate::flow_queries::go_flows(db, &spec);
     let mut results = Vec::new();
     for flow in &answer.flows {
         let precision = match flow.precision {
