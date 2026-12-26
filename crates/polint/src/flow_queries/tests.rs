@@ -417,7 +417,7 @@ fn a_value_that_leaves_is_reported_once_for_each_outside_function_of_a_body() {
     let text = format!(
         "import {{ send, store }} from \"some-package\";\n{HEAD}\
          export function run() {{\n  const x = input();\n  \
-         send(x);\n  send(x);\n  store(x);\n  exec(x + send(x));\n}}\n"
+         send(x);\n  send(x);\n  store(x);\n  exec(x + send(x));\n  return x;\n}}\n"
     );
     let answer = ask(
         &[("app.ts".to_string(), text)],
@@ -438,15 +438,17 @@ fn a_value_that_leaves_is_reported_once_for_each_outside_function_of_a_body() {
         places
     };
     let place = |name: &str, line| (format!("some-package#{name}"), line);
+    let returned = (String::new(), 11);
     assert_eq!(
         places(&answer.unknowns),
-        [place("send", 7), place("store", 9)]
+        [returned.clone(), place("send", 7), place("store", 9)]
     );
     // A flow names every place it passes.
     let unknowns = &answer.flows[0].unknowns;
     assert_eq!(
         places(unknowns),
         [
+            returned,
             place("send", 7),
             place("send", 8),
             place("send", 10),

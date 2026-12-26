@@ -1849,10 +1849,12 @@ impl<'p> Solver<'p> {
         let mut start = self.frames[frame].start.clone();
         start.sort_by_key(|(_, _, depth)| *depth);
         let unknowns = self.frames[frame].unknowns.clone();
+        let leaves = self.frames[frame].leaves.clone();
         let tracing = std::mem::replace(&mut self.tracing, true);
         let traced = self.new_frame(function);
         self.traced_tops.insert(frame, traced);
         self.frames[traced].unknowns = unknowns;
+        self.frames[traced].leaves = leaves;
         let mut index = 0;
         while index < start.len() {
             let depth = start[index].2;
@@ -1882,13 +1884,13 @@ impl<'p> Solver<'p> {
             return Some(*traced);
         }
         let fact = self.entry_fact(key.0, key.1)?;
-        let unknowns = self.frames[self.summaries.get(&key)?.frame]
-            .unknowns
-            .clone();
+        let computed = &self.frames[self.summaries.get(&key)?.frame];
+        let (unknowns, leaves) = (computed.unknowns.clone(), computed.leaves.clone());
         let tracing = std::mem::replace(&mut self.tracing, true);
         let traced = self.new_frame(key.0);
         self.traced_summaries.insert(key, traced);
         self.frames[traced].unknowns = unknowns;
+        self.frames[traced].leaves = leaves;
         self.frames[traced].facts.insert(fact);
         if let Some(origins) = self.frames[traced].origins.as_mut() {
             origins.insert(fact, (Origin::Entry, 0));
