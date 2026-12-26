@@ -222,6 +222,10 @@ impl Solve<'_> {
             self.iterator_receivers(&own, base);
             self.edge(open, dst);
             let (file, values) = self.vars[dst].expect("iterator read");
+            #[cfg(test)]
+            if work::afresh() {
+                yielded.clear();
+            }
             let own = match yielded.entry((own.iterators, own.next)) {
                 Entry::Occupied(fields) => Rc::clone(fields.get()),
                 Entry::Vacant(entry) => {

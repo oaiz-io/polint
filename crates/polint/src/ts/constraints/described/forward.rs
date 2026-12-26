@@ -475,6 +475,11 @@ impl Solve<'_> {
                 }
                 continue;
             }
+            #[cfg(test)]
+            if super::work::afresh() {
+                of_one.clear();
+                of_all.clear();
+            }
             tokens.sort_unstable();
             tokens.dedup();
             let members = match of_all.entry((tokens, inherited)) {

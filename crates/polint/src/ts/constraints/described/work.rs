@@ -1,11 +1,12 @@
 //! Counts steps of the solve, so tests can bound how its work grows without
-//! measuring time.
+//! measuring time, and lets them solve without reusing any answer.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 thread_local! {
     static STEPS: RefCell<BTreeMap<&'static str, usize>> = const { RefCell::new(BTreeMap::new()) };
+    static AFRESH: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(super) fn count(what: &'static str, steps: usize) {
@@ -18,4 +19,17 @@ pub(super) fn steps(what: &'static str, run: impl FnOnce()) -> usize {
     STEPS.with_borrow_mut(BTreeMap::clear);
     run();
     STEPS.with_borrow(|counted| counted.get(what).copied().unwrap_or(0))
+}
+
+/// Whether the solve works out every answer again.
+pub(super) fn afresh() -> bool {
+    AFRESH.get()
+}
+
+#[cfg(feature = "lang-typescript")]
+pub(super) fn without_reuse<T>(run: impl FnOnce() -> T) -> T {
+    AFRESH.set(true);
+    let result = run();
+    AFRESH.set(false);
+    result
 }

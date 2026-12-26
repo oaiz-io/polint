@@ -86,6 +86,10 @@ impl Solve<'_> {
         // Most receivers share the very list, which is cheaper to compare.
         let mut by_list = HashMap::<*const Vec<Tok>, usize>::new();
         for (&receiver, found) in receivers.iter().zip(&found) {
+            #[cfg(test)]
+            if work::afresh() {
+                by_list.clear();
+            }
             let keyed = self
                 .keyed_sources
                 .get(&receiver)
@@ -173,6 +177,10 @@ impl Solve<'_> {
                 targets.keys().copied().collect()
             } else {
                 if std::mem::replace(&mut growth, self.growth) != self.growth {
+                    answered.clear();
+                }
+                #[cfg(test)]
+                if work::afresh() {
                     answered.clear();
                 }
                 let functions: Vec<_> = targets.iter().map(|(&f, &(.., this))| (f, this)).collect();

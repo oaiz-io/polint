@@ -212,6 +212,11 @@ impl Solve<'_> {
     /// By node: whether its value, or one read from it, can reach the callee
     /// of a modeled call.
     fn reaching_models(&self) -> Vec<bool> {
+        #[cfg(test)]
+        if work::afresh() {
+            let everywhere = |node| node != self.sink && node != self.export;
+            return (0..self.sets.len()).map(everywhere).collect();
+        }
         let mut before = vec![Vec::new(); self.sets.len()];
         let mut pending = Vec::new();
         for (node, calls) in self.calls_by_callee.iter().enumerate() {

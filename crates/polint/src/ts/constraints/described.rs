@@ -2870,6 +2870,10 @@ impl<'a> Solve<'a> {
         let mut given = HashSet::new();
         for holder in holder_order {
             let instances = &inheritors[&holder];
+            #[cfg(test)]
+            if work::afresh() {
+                given.clear();
+            }
             let next = lists.len();
             let list = *lists.entry(instances).or_insert(next);
             for at in 0..self.slots_of[holder as usize].len() {
@@ -4793,6 +4797,13 @@ impl<'a> Solve<'a> {
             {
                 self.note_moved(linked, &mut moved);
             }
+            #[cfg(test)]
+            if work::afresh() {
+                moved.fill(false);
+                for &node in &self.array_mutations {
+                    self.note_moved(node, &mut moved);
+                }
+            }
             if self.numeric[field]
                 && let Some(entries) = maps.get(&token)
             {
@@ -5971,25 +5982,47 @@ export function read(key) {{
     }
 
     /// Solves `once`, followed by `each` for each of `n` copies, where `@` is
-    /// the number of the copy.
+    /// the number of the copy, and hands the settled solve to `then`.
     #[cfg(feature = "lang-typescript")]
-    fn solve_copies(once: &str, each: &str, n: usize) {
+    fn solve_copies<T>(
+        once: &str,
+        each: &str,
+        n: usize,
+        then: impl FnOnce(Solve<'_>, effects::Projections) -> T,
+    ) -> T {
         let copies: String = (0..n).map(|i| each.replace('@', &i.to_string())).collect();
         let flows = lowered(format!("{once}\n{copies}"));
         let files = [&flows];
         let mut solve = Solve::new(&files, &[]);
         solve.seed(|_, _| true, |_, _| None);
         solve.run();
-        solve.settle_and_bound_calls();
+        let projections = solve.settle_and_bound_calls();
+        then(solve, projections)
+    }
+
+    /// Checks that reusing an answer changes none, in a program of `n` copies.
+    #[cfg(feature = "lang-typescript")]
+    fn assert_same_without_reuse(once: &str, each: &str, n: usize) {
+        let solved = || {
+            solve_copies(once, each, n, |mut solve, projections| {
+                let described = solve.finalize_descriptions(projections);
+                let sets = solve.sets.iter().map(|set| set.iter().collect());
+                (sets.collect::<Vec<Vec<Tok>>>(), described)
+            })
+        };
+        let reused = solved();
+        let afresh = work::without_reuse(solved);
+        assert!(reused == afresh, "{once}\n{each}");
     }
 
     /// Checks that four times as many copies take about four times as many
     /// steps. Steps for each pair of copies would be 16 times as many.
     #[cfg(feature = "lang-typescript")]
     fn assert_linear(what: &'static str, once: &str, each: &str) {
-        let steps = |n| work::steps(what, || solve_copies(once, each, n));
+        let steps = |n| work::steps(what, || solve_copies(once, each, n, |_, _| ()));
         let (few, many) = (steps(50), steps(200));
         assert!(many <= 5 * few, "{what}: {few} steps, then {many}");
+        assert_same_without_reuse(once, each, 5);
     }
 
     /// Every read of the table holds all n functions, but none of them
@@ -6032,7 +6065,7 @@ export function read(key) {{
     fn calls_on_the_same_receivers_are_answered_once() {
         assert_linear(
             "receivers of calls",
-            &format!("{POOL} put([() => 0]);"),
+            MIXED_POOL,
             "const o@ = { m() { return this; } }; put(o@); put(put(o@).m());\n",
         );
     }
@@ -6060,4 +6093,56 @@ export function read(key) {{
     /// Whatever is put into the pool can come out of it at every call.
     #[cfg(feature = "lang-typescript")]
     const POOL: &str = "const pool = []; const put = (o) => { pool.push(o); return pool[0]; };";
+
+    /// The same with an array in it, so that a read with an unknown key can
+    /// select any member of the others.
+    #[cfg(feature = "lang-typescript")]
+    const MIXED_POOL: &str =
+        "const pool = []; const put = (o) => { pool.push(o); return pool[0]; }; put([() => 0]);";
+
+    /// In these programs a value that answers a question arrives after the
+    /// question was asked for the first time.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn values_that_arrive_late_change_a_reused_answer() {
+        for (once, each) in [
+            // An object gets another member through a read that listed it.
+            (
+                MIXED_POOL,
+                "const o@ = {}; put(o@); put({ h: () => o@ }); const w@ = (k) => { put(0)[k]().late = () => () => @; }; w@('h'); const r@ = (k) => put(0)[k](); r@('late')();\n",
+            ),
+            // What one mixed read finds is read again.
+            (
+                "const call = (x, k) => x[k](); call([() => 0], 0); const use = (x, k) => x[k](); use([() => [() => 1]], 0);",
+                "call(use({ m: () => ({ w: () => @ }) }, 'm'), 'w');\n",
+            ),
+            // The element read is the array whose elements move.
+            (
+                POOL,
+                "const l@ = [[() => 0, () => @]]; l@[0].reverse(); l@[0][0](); put(l@)[0].reverse(); put({ 0: l@[0] })[0][0]();\n",
+            ),
+            // A method takes a receiver that calls it on the next one.
+            (
+                POOL,
+                "class C@ { m(x) { return x.m(this); } n() { return put(this).n(); } } put(new C@()); put(0).m(put(new C@())).n();\n",
+            ),
+            // An iterator is installed by a computed store, and yields itself.
+            (
+                POOL,
+                "const o@ = {}; put(o@)[Symbol.iterator] = function* () { yield this; yield () => @; }; for (const x of put(o@)) { x(); put(x); }\n",
+            ),
+            // Outside code holds the receivers and gets more from each call.
+            (
+                "export class Base { run() { return this.next(); } next() { return this; } }",
+                "export class C@ extends Base { next() { this.run = () => @; return super.next(); } }\nexport const f@ = (x) => x.next(new C@());\n",
+            ),
+            // An imported name comes out of a bound member.
+            (
+                MIXED_POOL,
+                "import { save as s@ } from 'pkg'; put([() => s@]); put({ m: () => s@.bind(null, @) }); const r@ = (k) => put(0)[k]()(@); r@('m');\n",
+            ),
+        ] {
+            assert_same_without_reuse(once, each, 5);
+        }
+    }
 }
