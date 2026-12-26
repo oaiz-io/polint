@@ -814,6 +814,8 @@ struct Solve<'a> {
     snapshot_objects: Vec<bool>,
     /// The fields [`CALLEE_ELEMENTS`] and `$elements`.
     callee_elements: usize,
+    /// The field that marks an array, `$array`.
+    array_marker: usize,
     dynamic_value: usize,
     keyed: usize,
     /// Computed stores have no named field in the projected graph. Keep
@@ -977,6 +979,7 @@ impl<'a> Solve<'a> {
             snapshot: 0,
             snapshot_objects: Vec::new(),
             callee_elements: 0,
+            array_marker: 0,
             dynamic_value: 0,
             keyed: 0,
             keyed_sources: HashMap::new(),
@@ -1026,6 +1029,7 @@ impl<'a> Solve<'a> {
         solve.copied = solve.field(COPIED_FROM);
         solve.snapshot = solve.field(SNAPSHOT_SOURCE);
         solve.callee_elements = solve.field(CALLEE_ELEMENTS);
+        solve.array_marker = solve.field("$array");
         solve.dynamic_value = solve.field(DYNAMIC_VALUE);
         solve.keyed = solve.field(super::KEYED_MEMBER);
         solve.enumerated_value = solve.field(super::ENUMERATED_VALUE);
@@ -3481,10 +3485,7 @@ impl<'a> Solve<'a> {
                 }
             }
         }
-        for (array, dst) in computed_arrays {
-            let inherited = !self.enumerated.contains(&dst);
-            self.link_array_members(array, dst, maps, array_reads.contains(&dst), inherited);
-        }
+        self.link_member_reads(computed_arrays, maps, &array_reads);
         for (list, dst, kind) in applied {
             if self.sets[list].multiple_receivers() && self.sets[list].contains(UNKNOWN) {
                 continue;
@@ -4218,9 +4219,7 @@ impl<'a> Solve<'a> {
     }
 
     fn is_array(&self, token: Tok) -> bool {
-        self.fields
-            .get("$array")
-            .is_some_and(|&id| self.stored.contains(&(token, id)))
+        self.stored.contains(&(token, self.array_marker))
     }
 
     fn has_builtin(&self, token: Tok, field: usize) -> bool {
@@ -5977,6 +5976,17 @@ export function read(key) {{
             "names kept",
             POOL,
             "import { a@ } from 'pkg'; const r@ = put(a@); put(r@); r@();\n",
+        );
+    }
+
+    /// One read per copy, and each sees the objects of all copies.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn reads_of_the_same_objects_list_their_members_once() {
+        assert_linear(
+            "lists of members",
+            &format!("{POOL} const list = [() => 0]; put(list);"),
+            "const o@ = {}; o@.m@ = () => o@; put(o@); const r@ = (k) => put(list)[k](); r@('m@');\n",
         );
     }
 
