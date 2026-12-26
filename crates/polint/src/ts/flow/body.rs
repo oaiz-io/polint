@@ -905,8 +905,8 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             }
             if uses_arguments {
                 let array = self.array();
-                for slot in self.out.params[1..].to_vec() {
-                    self.put_element(array, slot);
+                for at in 1..self.out.params.len() {
+                    self.put_element(array, self.out.params[at]);
                 }
                 self.arguments = Some(array);
             }

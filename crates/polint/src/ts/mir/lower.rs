@@ -5086,6 +5086,7 @@ impl<'source> FunctionLowering<'source> {
 
     /// Simple destinations evaluate their reference before selecting the
     /// value. Nested patterns instead consume the value after defaulting.
+    #[expect(clippy::too_many_arguments, reason = "the lowering's shared outputs")]
     fn lower_assignment_element(
         &mut self,
         interner: &crate::internal_core::StableKeyInterner,
