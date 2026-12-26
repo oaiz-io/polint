@@ -97,6 +97,7 @@ pub(crate) fn lower_ts_program_value_flows(
         field_sources: BTreeMap::new(),
         literal_methods: BTreeMap::new(),
         data_literals: BTreeSet::new(),
+        reducer_copies: true,
         spreads: BTreeMap::new(),
         intrinsics: BTreeMap::new(),
         intrinsic_fields: BTreeSet::new(),
@@ -256,6 +257,9 @@ struct Lowerer<'s> {
     literal_methods: BTreeMap<FlowVar, BTreeSet<Box<str>>>,
     /// Fresh literal temporaries with a complete list of own data keys.
     data_literals: BTreeSet<FlowVar>,
+    /// Whether the callback of the reduction being lowered may copy its
+    /// inputs into an object. It may when its body is not at hand.
+    reducer_copies: bool,
     spreads: BTreeMap<FlowVar, Vec<SpreadSnapshot>>,
     intrinsics: BTreeMap<FlowVar, Intrinsic>,
     intrinsic_fields: BTreeSet<Box<str>>,

@@ -246,7 +246,7 @@ pub(crate) const COPIED_FROM: &str = "$copied";
 
 /// A spread or object rest copies own enumerable values into a fresh
 /// object. It cannot inherit methods or accessors from the source.
-pub(super) const SNAPSHOT_SOURCE: &str = "$snapshot";
+pub(in crate::ts::constraints) const SNAPSHOT_SOURCE: &str = "$snapshot";
 
 /// The field that marks an object the package writes in a way the rows
 /// cannot name (a computed key, a source of unknown shape, an accessor, a
@@ -839,6 +839,8 @@ struct Solve<'a> {
     array_mutations: BTreeSet<usize>,
     array_resizes: BTreeSet<usize>,
     computed_stores: BTreeSet<usize>,
+    /// Values the package may write through an alias the rows lost.
+    lost_aliases: Vec<usize>,
     /// Values supplied by an outside caller, import or unknown call.
     outside_inputs: Vec<usize>,
     /// Functions with a node that `new` may invoke.
@@ -993,6 +995,7 @@ impl<'a> Solve<'a> {
             array_mutations: BTreeSet::new(),
             array_resizes: BTreeSet::new(),
             computed_stores: BTreeSet::new(),
+            lost_aliases: Vec::new(),
             outside_inputs: Vec::new(),
             constructible: HashSet::new(),
             construct_only: HashSet::new(),
@@ -1654,6 +1657,10 @@ impl<'a> Solve<'a> {
                         self.computed_stores.insert(node);
                     }
                     super::Rewrite::Consumer => self.consumed.push(node),
+                    super::Rewrite::LostAlias => {
+                        self.lost_aliases.push(node);
+                        continue;
+                    }
                     super::Rewrite::Object => {}
                 }
                 // The store holds nothing: it marks the objects it reaches.
@@ -3123,10 +3130,12 @@ impl<'a> Solve<'a> {
         // that inherits or was copied from such an object, may find what the
         // package wrote there.
         let returned = self.returned_write_targets();
+        let mut rewrites = self.named_rewrites.clone();
+        self.mark_lost_aliases(&mut rewrites);
         for token in 0..self.tokens.len() {
             if !self.loads_of[token].is_empty()
                 && ((self.outside_writes(token as Tok) && returned.contains(&(token as Tok)))
-                    || self.reads_rewritten(token as Tok, &self.named_rewrites))
+                    || self.reads_rewritten(token as Tok, &rewrites))
             {
                 work.extend(&self.loads_of[token]);
             }
@@ -3148,6 +3157,43 @@ impl<'a> Solve<'a> {
             }
         }
         plain
+    }
+
+    /// Marks every object the package may write through an alias the rows
+    /// lost: the objects such an alias may be, and what their fields hold, at
+    /// any depth, since the write can go through a field (`a.sub.run = f`).
+    ///
+    /// A field can also come from a prototype or from the source of a copy.
+    /// That object is another one, which other objects share. It is not
+    /// written itself, so only the objects its fields hold are marked. The
+    /// methods found there stay as they are.
+    ///
+    /// This is for the claims alone. The rows do not show the write, so there
+    /// is no value to add to a field, only a field to claim less of.
+    fn mark_lost_aliases(&self, rewrites: &mut [bool]) {
+        let mut seen = HashSet::new();
+        // Each node with whether a link led to the objects it holds, and
+        // whether it is a field of such an object.
+        let mut pending: Vec<_> = self
+            .lost_aliases
+            .iter()
+            .map(|&node| (node, false, false))
+            .collect();
+        while let Some((node, linked, shared)) = pending.pop() {
+            for token in self.sets[node].iter().filter(|&token| token > PRIM) {
+                let method = shared && matches!(self.tokens[token as usize], Token::Function(..));
+                if method || !seen.insert((token, linked)) {
+                    continue;
+                }
+                rewrites[token as usize] |= !linked;
+                let links = [self.proto, self.copied, self.snapshot]
+                    .map(|link| self.slots.get(&(token, link)));
+                pending.extend(self.slots_of[token as usize].iter().map(|slot| {
+                    let link = links.contains(&Some(slot));
+                    (*slot, link, linked && !link)
+                }));
+            }
+        }
     }
 
     /// Whether the prototype chain of `token` reaches an object twice or runs
@@ -5746,6 +5792,143 @@ mod tests {
         assert_eq!(
             described.open_named.get(&1),
             Some(&BTreeSet::from([Token::Function(0, G)]))
+        );
+    }
+
+    /// Lowers `source` as the frontend does, so a test counts what the solve
+    /// makes of real rows.
+    #[cfg(feature = "lang-typescript")]
+    fn lowered(source: String) -> TsValueFlows {
+        use crate::analysis_api::SourceFile;
+        use crate::internal_core::{FileId, Language};
+
+        let file = SourceFile::new(
+            FileId::from_raw(0),
+            std::path::PathBuf::from("main.js"),
+            "main.js".into(),
+            Language::JavaScript,
+            source.into(),
+            "test".into(),
+        );
+        let flows = crate::ts::constraints::lower_ts_source_value_flows(&file);
+        assert!(flows.lowered);
+        flows
+    }
+
+    /// The size of every nonempty `$copied` slot.
+    #[cfg(feature = "lang-typescript")]
+    fn copied_sizes(solve: &Solve) -> Vec<usize> {
+        solve
+            .slots
+            .iter()
+            .filter(|((_, field), _)| *field == solve.copied)
+            .map(|(_, &slot)| solve.sets[slot].len())
+            .filter(|&len| len > 0)
+            .collect()
+    }
+
+    /// Counts work, not time. Were an input also a possible accumulator, each
+    /// of the n inputs would be a copy of all n: n + 1 targets and
+    /// (n + 1) * (n + 1) entries.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn seeded_reduce_copies_only_into_the_accumulator() {
+        let inputs = [100, 200, 400];
+        for reduction in [
+            "xs.reduce((a, x) => Object.assign(a, x), {});",
+            // The rows cannot say what a parameter holds.
+            "export function fold(seed) { return xs.reduce((a, x) => Object.assign(a, x), seed); }
+fold({});",
+        ] {
+            let work = inputs.map(|n| {
+                let flows = lowered(format!(
+                    "const xs = [{}];\n{reduction}",
+                    vec!["{}"; n].join(",")
+                ));
+                let files = [&flows];
+                let mut solve = Solve::new(&files, &[]);
+                solve.seed(|_, _| true, |_, _| None);
+                solve.run();
+                let sizes = copied_sizes(&solve);
+                (sizes.len(), sizes.iter().sum::<usize>())
+            });
+            // One target: the seed. It holds the inputs and the unknown value.
+            assert_eq!(
+                work,
+                inputs.map(|n| (1, n + 1)),
+                "{reduction}: (targets, entries)"
+            );
+        }
+    }
+
+    /// Each object is read for its own function and an unknown one. Were the
+    /// read to follow every copy made by the helper, each would find all n.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn a_merge_helper_does_not_mix_the_fields_of_its_targets() {
+        let targets = [100, 200, 400];
+        let work = targets.map(|n| {
+            let uses: String = (0..n)
+                .map(|i| {
+                    format!(
+                        "const o{i} = {{run: () => 0}}; merge(o{i}, {{run: () => {i}}}); o{i}.run();\n"
+                    )
+                })
+                .collect();
+            let flows = lowered(format!(
+                "function merge(a, b) {{ Object.assign(a, b); }}\n{uses}"
+            ));
+            let files = [&flows];
+            let mut solve = Solve::new(&files, &[]);
+            solve.seed(|_, _| true, |_, _| None);
+            solve.run();
+            flows
+                .calls
+                .iter()
+                .filter(|call| call.model.is_none() && call.arguments.is_empty())
+                .map(|call| solve.sets[solve.index[&(0, call.callee)]].len())
+                .sum::<usize>()
+        });
+        assert_eq!(work, targets.map(|n| 2 * n));
+    }
+
+    /// An input that became the accumulator would receive its pushes. A
+    /// collection with numeric elements then turns each computed read of the
+    /// inputs into a read of all their members.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn seeded_push_does_not_write_to_input_collections() {
+        let inputs = [100, 200, 400];
+        let work = inputs.map(|n| {
+            let objects: Vec<String> = (0..n).map(|i| format!("{{p{i}: {{}}}}")).collect();
+            let flows = lowered(format!(
+                "const xs = [new Map(), {}];
+xs.reduce((a, x) => {{ a.push(x); return a; }}, []);
+export function read(key) {{
+  for (const x of xs) {{ const v = x[key]; if (v) Object.assign(v, v); }}
+}}",
+                objects.join(", ")
+            ));
+            let files = [&flows];
+            let mut solve = Solve::new(&files, &[]);
+            solve.seed(|_, _| true, |_, _| None);
+            solve.run();
+            solve.settle_and_bound_calls();
+            let pushed_into = solve
+                .collections
+                .iter()
+                .filter(|&&token| solve.stored.contains(&(token, solve.numeric_elements)))
+                .count();
+            (
+                solve.collections.len(),
+                pushed_into,
+                copied_sizes(&solve).iter().sum::<usize>(),
+            )
+        });
+        assert_eq!(
+            work,
+            [(1, 0, 0); 3],
+            "(collections, collections pushed into, copied entries)"
         );
     }
 }

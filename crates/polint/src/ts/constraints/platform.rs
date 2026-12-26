@@ -243,7 +243,9 @@ fn parse(source: &str) -> Result<Platform, String> {
 #[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
 mod tests {
     use super::*;
-    use crate::analysis_neutral::calls::facts::CallPrecision;
+    use crate::analysis_kernel::KernelOutput;
+    use crate::analysis_neutral::calls::facts::{CallPrecision, CallTargetStatus, ClaimTier};
+    use crate::analysis_neutral::ids::CallSiteId;
 
     #[test]
     fn embedded_schema_is_valid() {
@@ -350,7 +352,8 @@ export function Forms(args) {
         );
     }
 
-    fn edges(source: &str, needle: &str) -> Vec<(String, CallPrecision)> {
+    /// Analyses `source` and finds the call written as `needle`.
+    fn analyse(source: &str, needle: &str) -> (KernelOutput, CallSiteId) {
         let repo = tempfile::tempdir().unwrap();
         std::fs::write(repo.path().join("main.js"), source).unwrap();
         let output =
@@ -364,12 +367,18 @@ export function Forms(args) {
             .find(|site| {
                 site.span.start_byte == start && site.span.end_byte == start + needle.len() as u32
             })
-            .unwrap_or_else(|| panic!("missing site {needle}"));
+            .unwrap_or_else(|| panic!("missing site {needle}"))
+            .id;
+        (output, site)
+    }
+
+    fn edges(source: &str, needle: &str) -> Vec<(String, CallPrecision)> {
+        let (output, site) = analyse(source, needle);
         output
             .db
             .refined_call_edges()
             .iter()
-            .filter(|edge| edge.site == site.id)
+            .filter(|edge| edge.site == site)
             .filter_map(|edge| {
                 let target = output
                     .db
@@ -496,6 +505,271 @@ export function Forms(args) {
                 "{expression}"
             );
         }
+    }
+
+    const SEED_AND_INPUT: &str = "function seed() {}\nfunction input() {}\n";
+
+    /// The functions the call written as `needle` may reach.
+    fn reached(body: &str, needle: &str) -> BTreeSet<String> {
+        edges(&format!("{SEED_AND_INPUT}{body}"), needle)
+            .into_iter()
+            .map(|(target, _)| target)
+            .collect()
+    }
+
+    #[test]
+    fn seeded_reductions_do_not_return_arbitrary_inputs() {
+        let seed = BTreeSet::from(["function seed() {}".to_owned()]);
+        for (call, expected) in [
+            ("xs.reduce((a, x) => a, seed)()", &seed),
+            ("xs.reduceRight((a, x) => a, seed)()", &seed),
+            // An explicit undefined is a seed too.
+            ("xs.reduce((a, x) => a, undefined)()", &BTreeSet::new()),
+            // Arguments after the seed cannot replace it.
+            ("xs.reduce((a, x) => a, seed, ...xs)()", &seed),
+        ] {
+            assert_eq!(
+                &reached(&format!("const xs = [input];\n{call};"), call),
+                expected,
+                "{call}"
+            );
+        }
+        assert_eq!(
+            reached(
+                "const xs = [input];\nxs.reduce((a, x) => { a(); return a; }, seed);",
+                "a()"
+            ),
+            seed,
+            "the callback receives the seed as its accumulator"
+        );
+    }
+
+    #[test]
+    fn reductions_keep_possible_inputs() {
+        for (body, call) in [
+            // The first input is the first accumulator.
+            ("", "xs.reduce((a, x) => a)()"),
+            // An empty spread can leave the seed out.
+            ("const none = [];", "xs.reduce(...none, (a, x) => a)()"),
+            ("const none = [];", "xs.reduce((a, x) => a, ...none)()"),
+            // The callback returns its input.
+            ("", "xs.reduce((a, x) => x, seed)()"),
+            // The seed is an input.
+            ("", "xs.reduce((a, x) => a, xs[0])()"),
+        ] {
+            let found = reached(&format!("const xs = [input];\n{body}\n{call};"), call);
+            assert!(found.contains("function input() {}"), "{call}");
+        }
+        let replaced = "const xs = [input];
+xs.reduce = function (f, a) { return f(this[0], a); };
+xs.reduce((a, x) => { a(); return a; }, seed);";
+        assert!(
+            reached(replaced, "a()").contains("function input() {}"),
+            "a replaced reduce calls the callback with an input"
+        );
+    }
+
+    #[test]
+    fn merging_reducers_name_what_the_inputs_hold() {
+        let inputs = "const xs = [{run: seed, sub: {go: seed}}];
+xs.push({run: input, sub: {go: input}});
+const merge = (a, x) => ({...a, ...x});
+function rest(...all) { return all.reduce((a, x) => ({...a, ...x}), {}); }";
+        for (merged, call) in [
+            // The model of a rest parameter makes this one heuristic.
+            ("rest({run: input}, {stop: seed})", "r.run()"),
+            ("xs.reduce((a, x) => ({...a, ...x}), {})", "r.run()"),
+            ("xs.reduce((a, x) => ({...x, ...a}), {})", "r.run()"),
+            ("xs.reduce((a, x) => ({...x, key: 1}), {})", "r.run()"),
+            ("xs.reduce((a, x) => ({run: seed, ...x}), {})", "r.run()"),
+            ("xs.reduce(merge, {})", "r.run()"),
+            ("xs['reduce'](merge, {})", "r.run()"),
+            (
+                "xs.reduce((a, x) => ({...a, sub: {...a.sub, ...x.sub}}), {})",
+                "r.sub.go()",
+            ),
+            // The seed holds the field itself.
+            (
+                "xs.reduce((a, x) => Object.assign(a, x), {run: seed})",
+                "r.run()",
+            ),
+            (
+                "xs.reduce((a, x) => { for (const k in x) a[k] = x[k]; return a; }, {})",
+                "r.run()",
+            ),
+            (
+                "xs.reduce((a, x) => { Object.keys(x).forEach((k) => { a[k] = x[k]; }); return a; }, {})",
+                "r.run()",
+            ),
+        ] {
+            let source = format!("{SEED_AND_INPUT}{inputs}\nconst r = {merged};\n{call};");
+            let tier = if merged.starts_with("rest(") {
+                ClaimTier::Apart
+            } else {
+                ClaimTier::Conservative
+            };
+            let found = edges(&source, call);
+            assert!(
+                found
+                    .iter()
+                    .any(|(target, precision)| target == "function input() {}"
+                        && precision.tier() == tier),
+                "{merged}"
+            );
+            assert!(
+                found
+                    .iter()
+                    .all(|(_, precision)| precision.tier() != ClaimTier::Exact),
+                "{merged}"
+            );
+        }
+    }
+
+    /// The accumulator can be an input the rows lost track of. The reducer
+    /// then writes that input, so what it held before is no exact target.
+    #[test]
+    fn a_write_through_a_lost_alias_leaves_no_exact_claim_on_an_input() {
+        let alias = "Array.prototype.slice.call(xs, 0)[0]";
+        for reduction in [
+            // The seed is an input.
+            format!("const start = {alias}; xs.reduce((a, x) => Object.assign(a, x), start);"),
+            "const start = xs.with(1, first)[0]; xs.reduce((a, x) => Object.assign(a, x), start);".into(),
+            "const start = Object.fromEntries([[0, first]])[0]; xs.reduce((a, x) => Object.assign(a, x), start);".into(),
+            format!("var start = {{}}; var start = {alias}; xs.reduce((a, x) => Object.assign(a, x), start);"),
+            // The callback returns an input.
+            format!("xs.reduce((a, x, i) => i === 0 ? {alias} : Object.assign(a, x), {{}});"),
+            format!("xs.reduce((a, x) => a ? Object.assign(a, x) : {alias}, null);"),
+            // Another method passes an input.
+            "function replace(key) { xs[key] = (f, a) => f(first, a); } replace('reduce');
+xs.reduce((a, x) => Object.assign(a, x), {run: input});".into(),
+        ] {
+            let source = format!(
+                "{SEED_AND_INPUT}const first = {{run: seed}};
+const xs = [first, {{run: input}}];
+{reduction}
+first.run();"
+            );
+            assert!(
+                edges(&source, "first.run()")
+                    .iter()
+                    .all(|(_, precision)| precision.tier() != ClaimTier::Exact),
+                "{reduction}"
+            );
+        }
+    }
+
+    /// The write can go through a field of the lost alias, to an object the
+    /// program also reads by its own name.
+    #[test]
+    fn a_write_below_a_lost_alias_leaves_no_exact_claim_on_what_an_input_holds() {
+        for write in [
+            "Object.assign(a.sub, x.sub);",
+            "for (const k in x.sub) a.sub[k] = x.sub[k];",
+        ] {
+            let source = format!(
+                "{SEED_AND_INPUT}const inner = {{run: seed}};
+const xs = [{{sub: inner}}, {{sub: {{run: input}}}}];
+const start = Array.prototype.slice.call(xs)[0];
+xs.reduce((a, x) => {{ {write} return a; }}, start);
+inner.run();"
+            );
+            assert_eq!(
+                edges(&source, "inner.run()")
+                    .into_iter()
+                    .map(|(target, precision)| (target, precision.tier()))
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from([("function seed() {}".to_owned(), ClaimTier::Conservative)]),
+                "{write}"
+            );
+        }
+    }
+
+    /// An input can have the field from a prototype or from an object it was
+    /// copied from, where the rows cannot name what was copied.
+    #[test]
+    fn a_write_below_a_lost_alias_leaves_no_exact_claim_on_an_inherited_or_copied_field() {
+        for input in [
+            "Object.create({sub: inner})",
+            "new Holder()",
+            "((o) => ({...o}))({sub: inner})",
+            "((o) => Object.assign({}, o))({sub: inner})",
+            "[{sub: inner}].map((o) => ({...o}))[0]",
+            "new Options({sub: inner})",
+        ] {
+            let source = format!(
+                "{SEED_AND_INPUT}const inner = {{run: seed}};
+function Holder() {{}}
+Holder.prototype.sub = inner;
+class Options {{ constructor(o) {{ Object.assign(this, o); }} }}
+const xs = [{input}, {{sub: {{run: input}}}}];
+const start = Array.prototype.slice.call(xs)[0];
+xs.reduce((a, x) => {{ Object.assign(a.sub, x.sub); return a; }}, start);
+inner.run();"
+            );
+            let found = edges(&source, "inner.run()");
+            assert!(!found.is_empty(), "{input}");
+            for (_, precision) in found {
+                assert_eq!(precision.tier(), ClaimTier::Conservative, "{input}");
+            }
+        }
+    }
+
+    /// The instances of a class share its methods. A reduction over them does
+    /// not write the class.
+    #[test]
+    fn a_reduction_over_instances_keeps_the_exact_claims_on_their_class() {
+        let source = format!(
+            "{SEED_AND_INPUT}class Item {{ run() {{ return seed(); }} }}
+const xs = [new Item(), new Item()];
+xs.reduce((a, x) => a, 0);
+new Item().run();"
+        );
+        let found = edges(&source, "new Item().run()");
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1.tier(), ClaimTier::Exact);
+    }
+
+    /// The mark on the inputs weakens claims only. Marked as rewritten, an
+    /// array would lose the positions of its elements.
+    #[test]
+    fn a_reduction_does_not_mix_the_positions_of_its_input_arrays() {
+        let found = reached(
+            "const pair = [seed, input];
+const xs = [pair];
+xs.reduce((a, x) => a, {});
+pair[0]();",
+            "pair[0]()",
+        );
+        assert_eq!(found, BTreeSet::from(["function seed() {}".to_owned()]));
+    }
+
+    /// The model cannot see that a computed store replaced `reduce`, so the
+    /// call in the callback may have a target it does not name.
+    #[test]
+    fn a_computed_override_of_reduce_leaves_the_accumulator_open() {
+        let source = format!(
+            "{SEED_AND_INPUT}function replace(xs, key) {{ xs[key] = (f, a) => f(xs[0], a); }}
+const xs = [input];
+replace(xs, 'reduce');
+xs.reduce((a, x) => {{ a(); return a; }}, seed);"
+        );
+        let (output, site) = analyse(&source, "a()");
+        let rows: Vec<_> = output
+            .db
+            .refined_call_edges()
+            .iter()
+            .filter(|edge| edge.site == site)
+            .collect();
+        assert!(
+            rows.iter()
+                .any(|edge| edge.status == CallTargetStatus::Unresolved),
+            "the call stays open"
+        );
+        assert!(
+            rows.iter()
+                .all(|edge| edge.precision.tier() != ClaimTier::Exact),
+            "the call has no exact target"
+        );
     }
 
     #[test]
