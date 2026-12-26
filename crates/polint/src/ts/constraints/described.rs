@@ -3163,28 +3163,35 @@ impl<'a> Solve<'a> {
     /// lost: the objects such an alias may be, and what their fields hold, at
     /// any depth, since the write can go through a field (`a.sub.run = f`).
     ///
-    /// The links to a prototype and to the sources of a copy are left out.
-    /// The object at their end is another one, which other objects share, and
-    /// [`Self::reads_rewritten`] follows them from the object that is read.
+    /// A field can also come from a prototype or from the source of a copy.
+    /// That object is another one, which other objects share. It is not
+    /// written itself, so only the objects its fields hold are marked. The
+    /// methods found there stay as they are.
     ///
     /// This is for the claims alone. The rows do not show the write, so there
     /// is no value to add to a field, only a field to claim less of.
     fn mark_lost_aliases(&self, rewrites: &mut [bool]) {
         let mut seen = HashSet::new();
-        let mut pending = self.lost_aliases.clone();
-        while let Some(node) = pending.pop() {
+        // Each node with whether a link led to the objects it holds, and
+        // whether it is a field of such an object.
+        let mut pending: Vec<_> = self
+            .lost_aliases
+            .iter()
+            .map(|&node| (node, false, false))
+            .collect();
+        while let Some((node, linked, shared)) = pending.pop() {
             for token in self.sets[node].iter().filter(|&token| token > PRIM) {
-                if !seen.insert(token) {
+                let method = shared && matches!(self.tokens[token as usize], Token::Function(..));
+                if method || !seen.insert((token, linked)) {
                     continue;
                 }
-                rewrites[token as usize] = true;
+                rewrites[token as usize] |= !linked;
                 let links = [self.proto, self.copied, self.snapshot]
                     .map(|link| self.slots.get(&(token, link)));
-                pending.extend(
-                    self.slots_of[token as usize]
-                        .iter()
-                        .filter(|&slot| !links.contains(&Some(slot))),
-                );
+                pending.extend(self.slots_of[token as usize].iter().map(|slot| {
+                    let link = links.contains(&Some(slot));
+                    (*slot, link, linked && !link)
+                }));
             }
         }
     }

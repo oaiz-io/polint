@@ -684,6 +684,56 @@ inner.run();"
         }
     }
 
+    /// An input can have the field from a prototype or from an object it was
+    /// copied from, where the rows cannot name what was copied.
+    #[test]
+    fn a_write_below_a_lost_alias_leaves_no_exact_claim_on_an_inherited_or_copied_field() {
+        for input in [
+            "Object.create({sub: inner})",
+            "new Holder()",
+            "((o) => ({...o}))({sub: inner})",
+            "((o) => Object.assign({}, o))({sub: inner})",
+            "[{sub: inner}].map((o) => ({...o}))[0]",
+            "new Options({sub: inner})",
+        ] {
+            let source = format!(
+                "{SEED_AND_INPUT}const inner = {{run: seed}};
+function Holder() {{}}
+Holder.prototype.sub = inner;
+class Options {{ constructor(o) {{ Object.assign(this, o); }} }}
+const xs = [{input}, {{sub: {{run: input}}}}];
+const start = Array.prototype.slice.call(xs)[0];
+xs.reduce((a, x) => {{ Object.assign(a.sub, x.sub); return a; }}, start);
+inner.run();"
+            );
+            let found = edges(&source, "inner.run()");
+            assert!(
+                !found.is_empty()
+                    && found
+                        .iter()
+                        .all(|(_, precision)| precision.tier() == ClaimTier::Conservative),
+                "{input}: {found:?}"
+            );
+        }
+    }
+
+    /// The instances of a class share its methods. A reduction over them does
+    /// not write the class.
+    #[test]
+    fn a_reduction_over_instances_keeps_the_exact_claims_on_their_class() {
+        let source = format!(
+            "{SEED_AND_INPUT}class Item {{ run() {{ return seed(); }} }}
+const xs = [new Item(), new Item()];
+xs.reduce((a, x) => a, 0);
+new Item().run();"
+        );
+        let found = edges(&source, "new Item().run()");
+        assert!(
+            found.len() == 1 && found[0].1.tier() == ClaimTier::Exact,
+            "{found:?}"
+        );
+    }
+
     /// The mark on the inputs weakens claims only. Marked as rewritten, an
     /// array would lose the positions of its elements.
     #[test]
