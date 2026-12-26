@@ -386,7 +386,7 @@ fn a_long_chain_of_calls_is_followed_down_and_up() {
         FlowSource::call_result("input"),
         FlowSink::model("exec"),
     );
-    assert_eq!(summary(&answer), "exact", "{:?}", answer.unknowns);
+    assert_eq!(summary(&answer), "exact");
 }
 
 #[test]
