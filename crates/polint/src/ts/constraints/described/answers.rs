@@ -51,8 +51,9 @@ impl<Q: Eq + Hash, A> Answers<Q, A> {
     }
 
     pub(super) fn forget(&mut self) {
+        // Clearing would keep, and walk, all the space of a large table.
+        self.held = HashMap::new();
         self.size = 0;
-        self.held.clear();
     }
 }
 
