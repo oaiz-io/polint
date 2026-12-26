@@ -707,13 +707,10 @@ xs.reduce((a, x) => {{ Object.assign(a.sub, x.sub); return a; }}, start);
 inner.run();"
             );
             let found = edges(&source, "inner.run()");
-            assert!(
-                !found.is_empty()
-                    && found
-                        .iter()
-                        .all(|(_, precision)| precision.tier() == ClaimTier::Conservative),
-                "{input}: {found:?}"
-            );
+            assert!(!found.is_empty(), "{input}");
+            for (_, precision) in found {
+                assert_eq!(precision.tier(), ClaimTier::Conservative, "{input}");
+            }
         }
     }
 
@@ -728,10 +725,8 @@ xs.reduce((a, x) => a, 0);
 new Item().run();"
         );
         let found = edges(&source, "new Item().run()");
-        assert!(
-            found.len() == 1 && found[0].1.tier() == ClaimTier::Exact,
-            "{found:?}"
-        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1.tier(), ClaimTier::Exact);
     }
 
     /// The mark on the inputs weakens claims only. Marked as rewritten, an
