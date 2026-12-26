@@ -862,7 +862,8 @@ impl TsMirLowering {
 struct TsFunctionCandidate<'ast> {
     name: String,
     span: oxc_span::Span,
-    parameters: Vec<String>,
+    /// Each named parameter with its position.
+    parameters: Vec<(u32, String)>,
     /// The parameter list, whose defaults and destructuring keys run on entry.
     formals: Option<&'ast FormalParameters<'ast>>,
     body: CandidateBody<'ast>,
@@ -908,7 +909,7 @@ fn closure_capture_names(
             {
                 names.extend(identifier_tokens(body_source));
             }
-            for parameter in &function.parameters {
+            for (_, parameter) in &function.parameters {
                 names.remove(parameter);
             }
             (
@@ -1822,17 +1823,19 @@ fn type_shape_for_ts_expression(expression: &Expression<'_>) -> TypeShape {
     }
 }
 
-fn parameter_names(parameters: &FormalParameters<'_>) -> Vec<String> {
+/// Each named parameter with its position. A destructured parameter has no name
+/// but still takes a position.
+fn parameter_names(parameters: &FormalParameters<'_>) -> Vec<(u32, String)> {
     let mut names = Vec::new();
-    for parameter in &parameters.items {
+    for (position, parameter) in parameters.items.iter().enumerate() {
         if let Some(name) = binding_identifier_name(&parameter.pattern) {
-            names.push(name);
+            names.push((position as u32, name));
         }
     }
     if let Some(rest) = &parameters.rest
         && let Some(name) = binding_identifier_name(&rest.rest.argument)
     {
-        names.push(name);
+        names.push((parameters.items.len() as u32, name));
     }
     names
 }
@@ -2085,11 +2088,11 @@ impl<'source> FunctionLowering<'source> {
         }
     }
 
-    fn lower_parameters(&mut self, names: &[String], places: &mut PlaceTableBuilder) {
-        for (index, name) in names.iter().enumerate() {
+    fn lower_parameters(&mut self, names: &[(u32, String)], places: &mut PlaceTableBuilder) {
+        for (index, name) in names {
             let root = PlaceRoot::Parameter {
                 function: self.function,
-                index: index as u32,
+                index: *index,
                 name: Some(name.clone()),
             };
             self.parameters.insert(name.clone(), root.clone());
@@ -6002,6 +6005,29 @@ function outer(seed) {
             4,
             "every callable retains its return operation"
         );
+    }
+
+    #[test]
+    fn a_destructured_parameter_takes_a_position() {
+        let (output, _) = lower(
+            "src/params.ts",
+            "export function f({ a }, b, [c], ...rest) { return b + rest; }\n",
+        );
+        let mut positions = output
+            .places
+            .iter()
+            .filter_map(|place| match &place.root {
+                PlaceRoot::Parameter {
+                    index,
+                    name: Some(name),
+                    ..
+                } => Some((*index, name.as_str())),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        positions.sort_unstable();
+        positions.dedup();
+        assert_eq!(positions, vec![(1, "b"), (3, "rest")]);
     }
 
     #[test]
