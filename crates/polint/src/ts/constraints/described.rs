@@ -6021,18 +6021,19 @@ export function read(key) {{
     fn assert_linear(what: &'static str, once: &str, each: &str) {
         let steps = |n| work::steps(what, || solve_copies(once, each, n, |_, _| ()));
         let (few, many) = (steps(50), steps(200));
+        assert!(few > 0, "{what}: nothing was counted");
         assert!(many <= 5 * few, "{what}: {few} steps, then {many}");
         assert_same_without_reuse(once, each, 5);
     }
 
-    /// Every read of the table holds all n functions, but none of them
+    /// Every read of the table holds all n functions, but only one read
     /// reaches a call the platform model describes.
     #[cfg(feature = "lang-typescript")]
     #[test]
     fn members_of_a_table_are_passed_on_only_towards_modeled_calls() {
         assert_linear(
             "values towards modeled calls",
-            "const t = {}, pass = (x) => x;",
+            "const t = {}, pass = (x) => x; ((k) => { const x = t[k]; x.call(null); })('m0');",
             "t.m@ = () => @; const r@ = (k) => { const x = t[k]; return pass(x); }; r@('m@');\n",
         );
     }
@@ -6058,6 +6059,31 @@ export function read(key) {{
             &format!("{POOL} const list = [() => 0]; put(list);"),
             "const o@ = {}; o@.m@ = () => o@; put(o@); const r@ = (k) => put(list)[k](); r@('m@');\n",
         );
+    }
+
+    /// Every object inherits the members of all copies. Kept for each object,
+    /// the lists would hold every pair of object and member at once.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn inherited_members_are_not_kept_for_each_receiver() {
+        let run = "const run = (o, k) => o[k](); run([() => 0], 0);";
+        for (once, each) in [
+            (
+                format!("const p = {{}}; {run}"),
+                "p.m@ = () => @; run(Object.create(p), 'm@');\n",
+            ),
+            (
+                format!("class C {{}} {run}"),
+                "C.prototype.m@ = () => @; run(new C(), 'm@');\n",
+            ),
+            // Two reads, one of which sees another object as well.
+            (
+                format!("const p = {{}}; {run} const more = (o, k) => o[k](); more([() => 1], 0);"),
+                "p.m@ = () => @; const o@ = Object.create(p); run(o@, 'm@'); more(o@, 'm@');\n",
+            ),
+        ] {
+            assert_linear("members kept", &once, each);
+        }
     }
 
     #[cfg(feature = "lang-typescript")]

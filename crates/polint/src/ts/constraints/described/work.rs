@@ -13,6 +13,15 @@ pub(super) fn count(what: &'static str, steps: usize) {
     STEPS.with_borrow_mut(|counted| *counted.entry(what).or_default() += steps);
 }
 
+/// Notes that `entries` are kept at once. The steps counted as `what` are the
+/// most there ever were.
+pub(super) fn keep(what: &'static str, entries: usize) {
+    STEPS.with_borrow_mut(|counted| {
+        let most = counted.entry(what).or_default();
+        *most = entries.max(*most);
+    });
+}
+
 /// The steps counted as `what` while `run` runs.
 #[cfg(feature = "lang-typescript")]
 pub(super) fn steps(what: &'static str, run: impl FnOnce()) -> usize {
