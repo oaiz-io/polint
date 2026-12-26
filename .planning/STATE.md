@@ -45,7 +45,7 @@ See: `.planning/PROJECT.md` (updated 2026-07-10)
 Phase: 65
 Plan: 02 (R2 only)
 Status: R1 and R2 complete and code-review clean; broader Phase 65 remains open for R3-R6
-Last activity: 2026-11-16 - Validated quick task 261116-bgb review fixes for PR #138; commits blocked by Git metadata permissions
+Last activity: 2026-12-26 - Completed quick task 261226-ndp: Leave research out of the source archive so the GitHub Action downloads faster
 
 ### Active Milestone Phase Progress
 
@@ -63,6 +63,7 @@ Quick task **261116-bgb** fixes all three PR #138 review findings on `perf/js-ca
 
 | # | Description | Date | Commit | Directory |
 |---|-------------|------|--------|-----------|
+| 261226-ndp | Leave `research/` out of GitHub's source archive so the GitHub Action downloads faster; archive 108.9 → 9.5 MB, no other file changed | 2026-12-26 | 4dcf49c3 | [261226-ndp-leave-research-out-of-the-source-archive](./quick/261226-ndp-leave-research-out-of-the-source-archive/) |
 | 261214-g9f | Share validated Go and TS/JS syntax across Git worktrees with automatic soft retention; verify concurrent reads, crash recovery and 75-checkout rotation | 2026-12-14 | pending | [261214-g9f-share-validated-syntax-across-git-worktr](./quick/261214-g9f-share-validated-syntax-across-git-worktr/) |
 | 261201-cls | Class and prototype method calls without types: outside-constructed instances in the value-flow describe solve (`this` of escaped methods, parameter receivers), open sites named with their candidates as conservative edges; commander exact + conservative 26.7% → 94.0%, pooled no-types 67.9% → 75.0%, exact tier and its precision unchanged, 0 observed edges lost on any package, plan or tier | 2026-12-01 | 21f6094d | [261201-cls-class-method-calls](./quick/261201-cls-class-method-calls/) |
 | 261128-s13 | Remaining speed fixes from the #156 investigation (7–13) with byte-identical results: value-flow solve over numbered tokens with change-driven prototype lookups, export-summary worklist, object-model rows built once, evidence digest payloads in reused buffers, symbol-graph key reads under an interner view, indexed MIR place and module-function lookups, streamed bench dump; instructions −1.5% to −16.7% on commander, async, pako, axios and zod (base and refined), peak RSS −50% on async base, all 247 bench dumps byte-identical | 2026-11-28 | 39a1ab31 | [261128-s13-speed-fixes-7-13](./quick/261128-s13-speed-fixes-7-13/) |
