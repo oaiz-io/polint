@@ -266,7 +266,9 @@ pub enum FlowUnknown {
     NoProgram,
     /// A tracked value went where the analysed code does not show what happens
     /// to it: into a function without a body or a model, or out of a function
-    /// that code outside the program can call. TypeScript and JavaScript only.
+    /// that code outside the program can call. An answer has the first place for
+    /// each `function` and `callee`, a flow every place in the functions it
+    /// passes. TypeScript and JavaScript only.
     LeavesProgram {
         /// The function the value leaves.
         function: String,
@@ -322,8 +324,9 @@ pub struct Flow {
     pub source: FlowStep,
     /// The sink: the call (or return) the tracked value reaches.
     pub sink: FlowStep,
-    /// The call argument the value reaches the sink as (a method's receiver is
-    /// 0), or none when the sink is a return.
+    /// The call argument the value reaches the sink as, counted from 0 as
+    /// written (a method's receiver is 0 and its first argument 1), or none
+    /// when the sink is a return.
     pub sink_argument: Option<usize>,
     /// The places the value passes, source first and sink last.
     pub steps: Vec<FlowStep>,

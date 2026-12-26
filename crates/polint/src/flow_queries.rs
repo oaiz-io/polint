@@ -173,6 +173,7 @@ fn solve(
         summaries = output.summaries_computed,
         recomputed = output.summaries_recomputed,
         steps = output.steps,
+        exits_read = output.exits_read,
         "data-flow question answered"
     );
     output
@@ -295,13 +296,27 @@ fn sdk_flow(program: &FlowProgram, files: &BTreeMap<&str, FileId>, flow: &solver
 }
 
 /// Whether a flow's sink is a call on an object: a method, and not a function
-/// that a module or a global only names.
+/// that a module or a global only names, nor `new`, whose object is its result.
 fn has_receiver(program: &FlowProgram, flow: &solver::Flow) -> bool {
-    let function = program.function(flow.sink_function);
-    function.stmts.iter().any(|stmt| {
-        stmt.pos == flow.sink_pos
-            && matches!(&stmt.kind, StmtKind::Call { args, builtin: None, .. }
-                if matches!(args.first(), Some(Operand::Slot(_))))
+    let stmts = &program.function(flow.sink_function).stmts;
+    stmts.iter().any(|stmt| {
+        let StmtKind::Call {
+            dst,
+            args,
+            builtin: None,
+            ..
+        } = &stmt.kind
+        else {
+            return false;
+        };
+        let Some(object @ Operand::Slot(_)) = args.first() else {
+            return false;
+        };
+        let created = stmts.iter().any(|stmt| {
+            matches!(&stmt.kind, StmtKind::Copy { dst: made, src }
+                if Some(*made) == *dst && src == object)
+        });
+        stmt.pos == flow.sink_pos && !created
     })
 }
 

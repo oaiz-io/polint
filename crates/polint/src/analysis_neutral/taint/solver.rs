@@ -191,9 +191,11 @@ pub(crate) struct Query {
     pub(crate) sanitizers: Vec<Matcher>,
     /// Field steps an access path keeps.
     pub(crate) k: usize,
-    /// The most calls a flow returns up through from its source.
+    /// The most calls a flow returns up through from its source, in a program
+    /// that is not strict.
     pub(crate) max_return_depth: usize,
-    /// The most nested callee summaries one summary may wait on.
+    /// The most nested callee summaries one summary may wait on. A strict
+    /// program's summary below that is computed later, and its callers again.
     pub(crate) max_call_depth: usize,
     /// Facts a unit (package) may process before its bodies stop.
     pub(crate) unit_budget: u64,
@@ -352,17 +354,28 @@ struct Frame {
     /// A top frame's starting facts with their origins and the return depth
     /// they arrived at.
     start: Vec<(Fact, Origin, u32)>,
+    /// Where facts leave the body, a callee's writes of globals not included.
     exits: BTreeSet<Exit>,
-    /// A global a callee wrote, with the fact passed to that callee and the call.
-    global_writes: Vec<(Exit, Fact, u32)>,
+    /// The summaries its calls entered, each once, with the fact first passed.
+    /// A global they write reaches the global's users without passing here.
+    entered: Vec<(SummaryKey, Fact)>,
+    entered_keys: FxHashSet<SummaryKey>,
+    /// The globals a callee wrote, with the fact passed to that callee.
+    global_writes: FxHashMap<Exit, Fact>,
     hits: Vec<Hit>,
     nested: Vec<Nested>,
     unknowns: BTreeSet<Unknown>,
+    /// Where the body hands a fact to code the program does not show: the line,
+    /// and the call or none for a return.
+    leaves: BTreeSet<(u32, Option<u32>)>,
 }
 
 struct Summary {
     frame: usize,
+    /// What its callers get: every exit but the writes of globals.
     exits: BTreeSet<Exit>,
+    /// The globals its own body writes.
+    globals: BTreeSet<Exit>,
     done: bool,
     /// Whether a summary read it before its first computation finished (a
     /// recursive cycle), so that reader saw only part of it.
@@ -491,6 +504,8 @@ pub(crate) struct QueryOutput {
     pub(crate) summaries_recomputed: usize,
     /// Facts processed.
     pub(crate) steps: u64,
+    /// Exits of summaries read at calls.
+    pub(crate) exits_read: u64,
 }
 
 /// A fact followed back to where it began: its source (none when it entered a
@@ -518,6 +533,7 @@ pub(crate) struct Solver<'p> {
     exhausted: Vec<bool>,
     deadline_passed: bool,
     steps: u64,
+    exits_read: u64,
     stack: Vec<SummaryKey>,
     recompute: VecDeque<SummaryKey>,
     queued: FxHashSet<SummaryKey>,
@@ -534,6 +550,8 @@ pub(crate) struct Solver<'p> {
     traced_tops: FxHashMap<usize, usize>,
     traced_summaries: FxHashMap<SummaryKey, usize>,
     exit_precisions: FxHashMap<(SummaryKey, Exit), Precision>,
+    /// The summaries whose writes of globals a top frame has collected.
+    collected: FxHashSet<SummaryKey>,
     /// The batch of starting facts a traced top frame is closing.
     batch: u32,
 }
@@ -556,6 +574,7 @@ impl<'p> Solver<'p> {
             exhausted: vec![false; index.units.len()],
             deadline_passed: false,
             steps: 0,
+            exits_read: 0,
             stack: Vec::new(),
             recompute: VecDeque::new(),
             queued: FxHashSet::default(),
@@ -568,6 +587,7 @@ impl<'p> Solver<'p> {
             traced_tops: FxHashMap::default(),
             traced_summaries: FxHashMap::default(),
             exit_precisions: FxHashMap::default(),
+            collected: FxHashSet::default(),
             batch: 0,
         };
         solver.matches = solver.match_calls(models);
@@ -697,24 +717,23 @@ impl<'p> Solver<'p> {
         while let Some((frame, facts, depth)) = pending.pop_front() {
             self.close(frame, facts, true);
             self.settle();
-            if depth >= self.query.max_return_depth {
-                let function = self.frames[frame].function;
-                if self.program.strict && !self.frames[frame].exits.is_empty() {
-                    let name = self.program.function(function).name.clone();
-                    self.frames[frame].unknowns.insert(Unknown::CallDepth(name));
-                }
+            self.collect_global_writes(frame);
+            // What a strict program returns is followed to its end: a body gets a
+            // fact once, so this stops.
+            if depth >= self.query.max_return_depth && !self.program.strict {
                 continue;
             }
             // Taint leaving a top body returns to every call of it, and taint in
             // a global reaches every body that uses the global.
-            let exits = self.frames[frame].exits.iter().copied().collect::<Vec<_>>();
+            let mut exits = self.frames[frame].exits.clone();
+            exits.extend(self.frames[frame].global_writes.keys().copied());
             let function = self.frames[frame].function;
             for exit in exits {
                 if !returned.insert((frame, exit)) {
                     continue;
                 }
-                if let Some(unknown) = self.leaving(frame, exit) {
-                    self.frames[frame].unknowns.insert(unknown);
+                if let Some(line) = self.leaving(frame, exit) {
+                    self.frames[frame].leaves.insert((line, None));
                 }
                 let mut targets: BTreeMap<FnId, Vec<(Fact, Origin)>> = BTreeMap::new();
                 if let Exit::Global(global, path) = exit {
@@ -772,11 +791,10 @@ impl<'p> Solver<'p> {
             summaries_computed: self.summaries_computed,
             summaries_recomputed: self.summaries_recomputed,
             steps: self.steps,
+            exits_read: self.exits_read,
             ..QueryOutput::default()
         };
-        for frame in &self.frames {
-            output.unknowns.extend(frame.unknowns.iter().cloned());
-        }
+        output.unknowns = first_places(self.unknowns(0..self.frames.len()));
         for (unit, exhausted) in self.exhausted.iter().enumerate() {
             if *exhausted {
                 output
@@ -792,6 +810,26 @@ impl<'p> Solver<'p> {
             .flows
             .sort_by(|left, right| flow_order(left).cmp(&flow_order(right)));
         output
+    }
+
+    /// Adds to a top frame the globals written below its calls, in the
+    /// summaries no top frame entered before. A summary is final once its cycle
+    /// has settled, and an earlier top frame has given its globals to their users.
+    fn collect_global_writes(&mut self, frame: usize) {
+        for (key, fact) in std::mem::take(&mut self.frames[frame].entered) {
+            let mut work = vec![key];
+            while let Some(key) = work.pop() {
+                if !self.collected.insert(key) {
+                    continue;
+                }
+                let summary = &self.summaries[&key];
+                let (written, below) = (summary.globals.clone(), summary.frame);
+                work.extend(self.frames[below].entered.iter().map(|(key, _)| *key));
+                for exit in written {
+                    self.frames[frame].global_writes.entry(exit).or_insert(fact);
+                }
+            }
+        }
     }
 
     /// Computes, in `order`, every body's summary for each of its parameters as
@@ -837,8 +875,8 @@ impl<'p> Solver<'p> {
         precomputed
     }
 
-    /// The unknown of a top frame's exit to a caller the program does not show.
-    fn leaving(&self, frame: usize, exit: Exit) -> Option<Unknown> {
+    /// The line where a top frame's exit goes to a caller the program does not show.
+    fn leaving(&self, frame: usize, exit: Exit) -> Option<u32> {
         let id = self.frames[frame].function;
         let function = self.program.function(id);
         if !self.program.strict || !self.called_from_outside(id) {
@@ -870,11 +908,28 @@ impl<'p> Solver<'p> {
         let stmt = returned
             .and_then(|stmt| function.stmts.get(stmt as usize))
             .or_else(|| function.stmts.first());
-        Some(Unknown::LeavesProgram {
-            function: function.name.clone(),
-            line: stmt.map_or(0, |stmt| stmt.pos.line),
-            callee: None,
-        })
+        Some(stmt.map_or(0, |stmt| stmt.pos.line))
+    }
+
+    /// The unknowns of some frames.
+    fn unknowns(&self, frames: impl IntoIterator<Item = usize>) -> BTreeSet<Unknown> {
+        let mut unknowns = BTreeSet::new();
+        for frame in frames {
+            let frame = &self.frames[frame];
+            unknowns.extend(frame.unknowns.iter().cloned());
+            let function = self.program.function(frame.function);
+            unknowns.extend(
+                frame
+                    .leaves
+                    .iter()
+                    .map(|(line, call)| Unknown::LeavesProgram {
+                        function: function.name.clone(),
+                        line: *line,
+                        callee: call.and_then(|call| outside_callee(function, call)),
+                    }),
+            );
+        }
+        unknowns
     }
 
     /// Whether code the program does not show may call a body.
@@ -1484,18 +1539,8 @@ impl<'p> Solver<'p> {
         let own_result = program.strict && known;
         let arrives = known || matched.is_some_and(|matched| !matched.sinks.is_empty());
         if program.strict && external && propagators.is_empty() && !arrives {
-            let callee = callees
-                .iter()
-                .find_map(|callee| match callee {
-                    Callee::External(name) => Some(name.clone()),
-                    Callee::Body(_) => None,
-                })
-                .or_else(|| interface.clone());
-            self.frames[frame].unknowns.insert(Unknown::LeavesProgram {
-                function: function.name.clone(),
-                line: function.stmts[stmt as usize].pos.line,
-                callee,
-            });
+            let line = function.stmts[stmt as usize].pos.line;
+            self.frames[frame].leaves.insert((line, Some(stmt)));
         }
         for callee in callees {
             let Callee::Body(target) = callee else {
@@ -1533,13 +1578,12 @@ impl<'p> Solver<'p> {
                         heuristic: false,
                     });
                 }
+                let key = (*target, entry);
+                if self.frames[frame].entered_keys.insert(key) {
+                    self.frames[frame].entered.push((key, fact));
+                }
+                self.exits_read += exits.len() as u64;
                 for exit in exits {
-                    if let Exit::Global(..) = exit {
-                        if self.frames[frame].exits.insert(exit) {
-                            self.frames[frame].global_writes.push((exit, fact, stmt));
-                        }
-                        continue;
-                    }
                     for out in self.exit_into_caller(function_id, stmt, *target, exit) {
                         derived.push((out, Origin::CallReturn { from: fact, stmt }));
                     }
@@ -1645,7 +1689,8 @@ impl<'p> Solver<'p> {
         if self.tracing {
             return None;
         }
-        if self.stack.len() >= self.query.max_call_depth {
+        let too_deep = self.stack.len() >= self.query.max_call_depth;
+        if too_deep && !self.program.strict {
             if let Some(asking_frame) = asking_frame {
                 let name = self.program.function(target).name.clone();
                 self.frames[asking_frame]
@@ -1660,11 +1705,21 @@ impl<'p> Solver<'p> {
             Summary {
                 frame,
                 exits: BTreeSet::new(),
+                globals: BTreeSet::new(),
                 done: false,
                 read_partial: false,
                 dependents: asking.into_iter().collect(),
             },
         );
+        if too_deep {
+            // The caller reads it as part of a cycle, and is computed again.
+            self.summaries
+                .entry(key)
+                .and_modify(|it| it.read_partial = true);
+            self.queued.insert(key);
+            self.recompute.push_back(key);
+            return Some(Vec::new());
+        }
         self.compute(key);
         if self.stack.is_empty() {
             self.settle();
@@ -1706,8 +1761,12 @@ impl<'p> Solver<'p> {
         }
         let exits = std::mem::take(&mut self.frames[frame].exits);
         self.frames[frame].facts = FxHashSet::default();
-        self.frames[frame].global_writes = Vec::new();
+        self.frames[frame].entered_keys = FxHashSet::default();
+        let (globals, exits): (BTreeSet<_>, BTreeSet<_>) = exits
+            .into_iter()
+            .partition(|exit| matches!(exit, Exit::Global(..)));
         let summary = self.summaries.get_mut(&key).expect("summary exists");
+        summary.globals = globals;
         let first = !summary.done;
         summary.done = true;
         let changed = summary.exits != exits;
@@ -1993,10 +2052,7 @@ impl<'p> Solver<'p> {
                 precision = precision.max(Precision::Conservative);
             }
         }
-        let mut unknowns = BTreeSet::new();
-        for frame in origin.frames.iter().chain([&hit_frame]) {
-            unknowns.extend(self.frames[*frame].unknowns.iter().cloned());
-        }
+        let unknowns = self.unknowns(origin.frames.iter().copied().chain([hit_frame]));
         Some(Flow {
             source: self.query.sources[source].clone(),
             source_function: origin.function,
@@ -2264,13 +2320,7 @@ impl<'p> Solver<'p> {
                 // A body can use the global a callee wrote: its own slot then
                 // has the taint from the global, not the other way round.
                 .filter(|fact| !self.program.strict || self.holds(frame, *fact))
-                .or_else(|| {
-                    self.frames[frame]
-                        .global_writes
-                        .iter()
-                        .find(|(written, _, _)| *written == exit)
-                        .map(|(_, fact, _)| *fact)
-                }),
+                .or_else(|| self.frames[frame].global_writes.get(&exit).copied()),
         }
     }
 
@@ -2298,6 +2348,41 @@ impl<'p> Solver<'p> {
 enum Parent {
     Top(usize),
     Summary(SummaryKey),
+}
+
+/// The name of the function without a body that a call can reach.
+fn outside_callee(function: &FlowFunction, call: u32) -> Option<String> {
+    let StmtKind::Call {
+        callees, interface, ..
+    } = &function.stmts[call as usize].kind
+    else {
+        return None;
+    };
+    let named = callees.iter().find_map(|callee| match callee {
+        Callee::External(name) => Some(name.clone()),
+        Callee::Body(_) => None,
+    });
+    named.or_else(|| interface.clone())
+}
+
+/// The unknowns with one place for each function and the outside function it
+/// calls. A model of that function settles its other places too.
+fn first_places(unknowns: BTreeSet<Unknown>) -> BTreeSet<Unknown> {
+    let mut seen = BTreeSet::new();
+    let mut first = BTreeSet::new();
+    // In order, so the first line of a function comes first.
+    for unknown in unknowns {
+        let new = match &unknown {
+            Unknown::LeavesProgram {
+                function, callee, ..
+            } => seen.insert((function.clone(), callee.clone())),
+            _ => true,
+        };
+        if new {
+            first.insert(unknown);
+        }
+    }
+    first
 }
 
 fn push_step(steps: &mut Vec<(FnId, Pos)>, step: (FnId, Pos)) {

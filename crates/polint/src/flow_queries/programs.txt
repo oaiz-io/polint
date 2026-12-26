@@ -371,7 +371,7 @@ export function a(){["x",input()].reduce((p,v)=>{exec(p); return p+v;},"");}
 export function a(){[input(),"x"].reduce((p,v)=>{exec(p); return v;});}
 === reduce seed | flow | conservative
 export function a(){["x"].reduce((p,v)=>{exec(p); return v;},input());}
-=== return depth | flow | none, open
+=== return depth | flow | exact
 function f0(){return input();} function f1(){return f0();} function f2(){return f1();} function f3(){return f2();} function f4(){return f3();} function f5(){return f4();} function f6(){return f5();} function f7(){return f6();} function f8(){return f7();} function f9(){return f8();} function f10(){return f9();} export function a(){exec(f10());}
 === set forEach | flow | conservative, open
 export function a(){const s=new Set<string>(); s.add(input()); s.forEach((v)=>exec(v));}

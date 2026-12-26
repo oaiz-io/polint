@@ -227,8 +227,9 @@ pub(crate) fn request_to_sql(ctx: &mut RuleCtx<'_>, flow: DataFlow<'_>) -> RuleR
 ### Answers
 
 A `Flow` has its `source` and `sink` (`FlowStep`: file, path, line, column,
-function), the `sink_argument` it reaches, its `steps` source to sink, its
-`precision` and its `unknowns`. `flow.diagnostic(rule_id, message)` reports at
+function), the `sink_argument` it reaches (the written position from 0; a
+method's receiver is 0 and moves the others up by one), its `steps` source to
+sink, its `precision` and its `unknowns`. `flow.diagnostic(rule_id, message)` reports at
 the sink with the path as structured evidence, one located step per edge, which
 SARIF output renders as a code flow.
 
@@ -333,7 +334,9 @@ TypeScript and JavaScript answers say which:
 
 - `LeavesProgram`: a tracked value entered a function without a body or a model,
   was thrown or yielded, or left a function that code outside the program can
-  call.
+  call. An answer names the first such place of each function and called
+  function, because a model of the called one settles all of them. The unknowns
+  of a flow name every place in the functions it passes.
 - `UnknownOrigin`: a sink of the question gets a value, and the program does not
   show where it comes from: a parameter of a function nothing in the program
   calls or that was handed to a library, the result of a function without a
@@ -356,6 +359,10 @@ no tracked value leaves the program. Test a rule on a flow you know.
 
 - The analysis does not enter packages. What goes into one without a model is
   `LeavesProgram`, and its result is assumed to hold what went in.
+- A sink is a function its model names. `fs-extra` is not `fs`: a path given to
+  it is no `file` sink until a `[[ts_flow_sink]]` table names its functions.
+- Taint is followed up through any number of callers, where Go stops after
+  eight.
 - Elements of an array are one place. So are all properties written with an
   unknown key.
 - `throw`, `yield`, `new Promise`, `.call`, `.apply` and `.bind` are reported, not

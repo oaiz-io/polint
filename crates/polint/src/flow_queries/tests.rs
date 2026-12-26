@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::time::Instant;
 
 use rayon::prelude::*;
 
@@ -7,7 +8,10 @@ use crate::analysis_plan::AnalysisPlan;
 use crate::cache::Cache;
 use crate::config::load_config;
 use crate::core::AnalysisDb;
-use crate::sdk::dataflow::{FlowAnswer, FlowPrecision, FlowSink, FlowSource, FlowSpec};
+use crate::flow_queries::{DEADLINE, ExternalModels, query, solve};
+use crate::sdk::dataflow::{
+    FlowAnswer, FlowPrecision, FlowSink, FlowSource, FlowSpec, FlowUnknown,
+};
 
 /// Small programs with what is true of them and what the analysis says:
 /// `=== name | truth | answer`, then the program, or `--- path` before each of
@@ -304,4 +308,149 @@ export function byGlobal() { new Store().find(process.argv[2]); }
         [3]
     );
     assert!(lines(FlowSource::named(["text"]), FlowSink::returned()).contains(&2));
+}
+
+/// Functions that call each other in one cycle, each writing a module variable
+/// of its own, like the cases of an interpreter.
+fn interpreter(cases: usize) -> Vec<(String, String)> {
+    let mut run = String::new();
+    let mut table = String::from("export function run(node: any, input: any): any {\n");
+    for case in 0..cases {
+        run.push_str(&format!("import {{ step{case} }} from \"./step{case}\";\n"));
+        table.push_str(&format!(
+            "  if (node.kind === {case}) return step{case}(node, input);\n"
+        ));
+    }
+    let mut files = vec![
+        ("run.ts".to_string(), format!("{run}{table}}}\n")),
+        (
+            "app.ts".to_string(),
+            format!(
+                "import {{ run }} from \"./run\";\n{HEAD}run(outside, {{ value: input() }});\n"
+            ),
+        ),
+    ];
+    for case in 0..cases {
+        files.push((
+            format!("step{case}.ts"),
+            format!(
+                "import {{ run }} from \"./run\";\nlet last: any;\n\
+                 export function step{case}(node: any, input: any): any {{\n  \
+                 last = input.value;\n  \
+                 return run(node.left, input) + run(node.right, input) + last;\n}}\n"
+            ),
+        ));
+    }
+    files
+}
+
+#[test]
+fn module_variables_a_cycle_writes_do_not_multiply_the_work() {
+    let work = |cases: usize| {
+        let root = tempfile::tempdir().expect("a directory");
+        let db = analyze(root.path(), &interpreter(cases));
+        let spec = FlowSpec::new()
+            .source(FlowSource::call_result("input"))
+            .sink(FlowSink::model("exec"));
+        let lowered = db.ts_flow_program();
+        let query = query(&spec, None, Instant::now() + DEADLINE);
+        let output = solve(
+            lowered.program(),
+            lowered.index(),
+            &ExternalModels::default(),
+            &query,
+        );
+        assert!(output.steps > cases as u64, "every case gets the value");
+        output.steps + output.exits_read
+    };
+    let (small, large) = (work(15), work(60));
+    assert!(large < 5 * small, "{small} for 15 cases, {large} for 60");
+}
+
+#[test]
+fn a_long_chain_of_calls_is_followed_down_and_up() {
+    let links = 120;
+    let mut text = HEAD.to_string();
+    text.push_str("function down0(x: string) { exec(x); }\n");
+    text.push_str("function up0() { return input(); }\n");
+    for link in 1..=links {
+        let next = link - 1;
+        text.push_str(&format!(
+            "function down{link}(x: string) {{ down{next}(x); }}\n"
+        ));
+        text.push_str(&format!("function up{link}() {{ return up{next}(); }}\n"));
+    }
+    text.push_str(&format!("down{links}(up{links}());\n"));
+    let answer = ask(
+        &[("app.ts".to_string(), text)],
+        FlowSource::call_result("input"),
+        FlowSink::model("exec"),
+    );
+    assert_eq!(summary(&answer), "exact", "{:?}", answer.unknowns);
+}
+
+#[test]
+fn the_sink_argument_is_the_written_position() {
+    for (call, position) in [
+        ("exec(input())", 0),
+        ("new Function(input())", 0),
+        ("new Function(\"a\", input())", 1),
+        ("Function(\"a\", input())", 1),
+    ] {
+        let kind = if call.starts_with("exec") {
+            "exec"
+        } else {
+            "code"
+        };
+        let answer = ask(
+            &[("app.ts".to_string(), format!("{HEAD}{call};\n"))],
+            FlowSource::call_result("input"),
+            FlowSink::model(kind),
+        );
+        let arguments: Vec<_> = answer.flows.iter().map(|flow| flow.sink_argument).collect();
+        assert_eq!(arguments, [Some(position)], "{call}");
+    }
+}
+
+#[test]
+fn a_value_that_leaves_is_reported_once_for_each_outside_function_of_a_body() {
+    let text = format!(
+        "import {{ send, store }} from \"some-package\";\n{HEAD}\
+         export function run() {{\n  const x = input();\n  \
+         send(x);\n  send(x);\n  store(x);\n  exec(x + send(x));\n}}\n"
+    );
+    let answer = ask(
+        &[("app.ts".to_string(), text)],
+        FlowSource::call_result("input"),
+        FlowSink::model("exec"),
+    );
+    let places = |unknowns: &[FlowUnknown]| {
+        let mut places: Vec<_> = unknowns
+            .iter()
+            .filter_map(|unknown| match unknown {
+                FlowUnknown::LeavesProgram { line, callee, .. } => {
+                    Some((callee.clone().unwrap_or_default(), *line))
+                }
+                _ => None,
+            })
+            .collect();
+        places.sort();
+        places
+    };
+    let place = |name: &str, line| (format!("some-package#{name}"), line);
+    assert_eq!(
+        places(&answer.unknowns),
+        [place("send", 7), place("store", 9)]
+    );
+    // A flow names every place it passes.
+    let unknowns = &answer.flows[0].unknowns;
+    assert_eq!(
+        places(unknowns),
+        [
+            place("send", 7),
+            place("send", 8),
+            place("send", 10),
+            place("store", 9)
+        ]
+    );
 }
