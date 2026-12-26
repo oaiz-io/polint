@@ -15,7 +15,7 @@
 #   GITHUB_OUTPUT, GITHUB_STEP_SUMMARY, RUNNER_OS, RUNNER_ARCH
 #
 # Outputs:
-#   analysis-cache, analysis-digest
+#   analysis-cache, analysis-digest, analysis-marker-file
 #   build-cache, build-cache-skipped, env-digest, deps-digest
 #   rule-packages-file, extension-packages-file, rules-profile
 
@@ -63,6 +63,7 @@ finish() {
     if [[ "${analysis_cache}" == "true" ]]; then
         emit analysis-cache true
         emit analysis-digest "${analysis_digest}"
+        emit analysis-marker-file "${analysis_marker_file}"
     else
         emit analysis-cache false
     fi
@@ -71,8 +72,14 @@ finish() {
 
 analysis_cache=false
 analysis_digest=""
+analysis_marker_file=""
 
 # --- hashing ------------------------------------------------------------
+
+# Every digest starts with a version tag. `actions/cache` never overwrites a key,
+# so changing the tag is how stored entries that should not be exact matches any
+# more are retired. For the analysis and dependency digests this loses nothing
+# reusable: the fallback keys leave those digests out and still find the entries.
 
 if command -v sha256sum >/dev/null 2>&1; then
     hash_stdin() { sha256sum | cut -d ' ' -f 1; }
@@ -121,6 +128,17 @@ fi
 # need to exist for the cache steps to resolve them.
 mkdir -p "${default_cache_root}/analysis" "${default_cache_root}/layers" \
     "${default_cache_root}/derived" "${default_cache_root}/semantic-store" 2>/dev/null
+
+# The save step tells the files this run wrote from the ones the restore step
+# unpacked by comparing them with this marker. Restored files keep the time an
+# earlier run wrote them, so the marker has to exist before polint starts. It is
+# written rather than touched empty, so that using the action twice in one job
+# always moves it forward.
+state_dir="${POLINT_ACTION_STATE_DIR:-${RUNNER_TEMP:-}}"
+if [[ -n "${state_dir}" ]] && mkdir -p "${state_dir}/polint-action" 2>/dev/null; then
+    analysis_marker_file="${state_dir}/polint-action/analysis-marker"
+    printf 'started\n' > "${analysis_marker_file}" 2>/dev/null || analysis_marker_file=""
+fi
 
 # --- rule packages ------------------------------------------------------
 
@@ -249,7 +267,7 @@ hash_rust_sources() {
 
 analysis_digest="$(
     {
-        printf 'polint-analysis-inputs-v1\n'
+        printf 'polint-analysis-inputs-v2\n'
         for candidate in .polint.toml Cargo.lock rust-toolchain.toml; do
             printf '%s=%s\n' "${candidate}" "$(file_digest "${candidate}")"
         done
@@ -318,7 +336,6 @@ if [[ -z "${rule_paths}" && -z "${extension_paths}" ]]; then
     skip_build_cache "no repo-local rule package found"
 fi
 
-state_dir="${POLINT_ACTION_STATE_DIR:-${RUNNER_TEMP:-}}"
 if [[ -z "${state_dir}" ]] || ! mkdir -p "${state_dir}/polint-action" 2>/dev/null; then
     skip_build_cache "no writable state directory for the covered package list"
 fi
@@ -388,7 +405,7 @@ env_digest="$(
 # only the resolved package list: nothing else in it reaches the compiler.
 deps_digest="$(
     {
-        printf 'polint-rule-build-deps-v2\n'
+        printf 'polint-rule-build-deps-v3\n'
         for candidate in Cargo.toml Cargo.lock rust-toolchain.toml rust-toolchain .cargo/config.toml .cargo/config; do
             printf '%s=%s\n' "${candidate}" "$(file_digest "${candidate}")"
         done

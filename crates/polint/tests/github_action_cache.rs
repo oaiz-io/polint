@@ -1,6 +1,6 @@
 //! `action.yml` is the published CI contract for polint's cache layout.
 //!
-//! Three properties have to hold together, and none is visible from the Rust
+//! Four properties have to hold together, and none is visible from the Rust
 //! code alone:
 //!
 //! 1. The analysis-side cache directories (`analysis`, `layers`, `derived`,
@@ -12,9 +12,12 @@
 //!    compiler caches, restored under a key built from compiler inputs, and the
 //!    action removes every repo-local package's own output from them before
 //!    saving, so no restored entry can carry a rule-host binary at all.
-//! 3. A cache entry is only written after a run that finished. `actions/cache`
-//!    never overwrites an existing key, so a torn target directory saved once
-//!    is permanent for that key.
+//! 3. A build cache entry is only written after a run that finished.
+//!    `actions/cache` never overwrites an existing key, so a torn target
+//!    directory saved once is permanent for that key.
+//! 4. Neither entry is written by a run that had nothing to put in it. An empty
+//!    entry is just as permanent: every later run gets an exact hit that saves
+//!    no work, and an exact hit is never saved again.
 //!
 //! Mixing the two roles - caching compiler output under the analysis key,
 //! widening a restore-key fallback, saving after a failed build - is the failure
@@ -38,10 +41,12 @@ const BUILD_CACHE_DIRS: &[&str] = &["rules-target", "extensions-target"];
 
 const RESOLVE_SCRIPT: &str = "scripts/action/resolve-cache-inputs.sh";
 const PREPARE_SAVE_SCRIPT: &str = "scripts/action/prepare-build-cache-save.sh";
+const PREPARE_ANALYSIS_SAVE_SCRIPT: &str = "scripts/action/prepare-analysis-cache-save.sh";
 
 const RESOLVE_STEP: &str = "Resolve polint cache inputs";
 const ANALYSIS_RESTORE_STEP: &str = "Restore polint analysis cache";
 const ANALYSIS_SAVE_STEP: &str = "Save polint analysis cache";
+const PREPARE_ANALYSIS_SAVE_STEP: &str = "Prepare the polint analysis cache for saving";
 const BUILD_RESTORE_STEP: &str = "Restore polint rule-host build cache";
 const BUILD_SAVE_STEP: &str = "Save polint rule-host build cache";
 const PREPARE_SAVE_STEP: &str = "Prepare the polint rule-host build cache for saving";
@@ -309,6 +314,42 @@ fn the_analysis_cache_is_saved_even_when_the_run_failed() {
 }
 
 #[test]
+fn the_analysis_cache_is_saved_only_when_the_run_wrote_to_it() {
+    let action = action();
+    let steps = steps(&action);
+
+    let condition = text(step(steps, ANALYSIS_SAVE_STEP), "if");
+    assert!(
+        condition.contains("steps.analysis-save.outputs.save == 'true'"),
+        "a run that analyzed nothing must not claim the key: {condition}"
+    );
+
+    // The gate compares against a marker, which only separates this run's files
+    // from restored ones if it is written before the restore.
+    let resolve = step_index(steps, RESOLVE_STEP);
+    let restore = step_index(steps, ANALYSIS_RESTORE_STEP);
+    let run = step_index(steps, RUN_STEP);
+    let prepare = step_index(steps, PREPARE_ANALYSIS_SAVE_STEP);
+    let save = step_index(steps, ANALYSIS_SAVE_STEP);
+    assert!(
+        resolve < restore && restore < run && run < prepare && prepare < save,
+        "the gate must see everything the run wrote, and nothing the restore did"
+    );
+
+    let prepare = step(steps, PREPARE_ANALYSIS_SAVE_STEP);
+    assert_eq!(
+        prepare["env"]["POLINT_ACTION_ANALYSIS_MARKER_FILE"].as_str(),
+        Some("${{ steps.cache-inputs.outputs.analysis-marker-file }}"),
+        "the gate must compare against the marker the resolve step wrote"
+    );
+    let gate = text(prepare, "if");
+    assert!(
+        gate.contains("always()"),
+        "a run that failed after analyzing files still warms the next one: {gate}"
+    );
+}
+
+#[test]
 fn the_action_runs_the_checked_in_cache_scripts() {
     let action = action();
     let steps = steps(&action);
@@ -317,6 +358,7 @@ fn the_action_runs_the_checked_in_cache_scripts() {
     for (step_name, script) in [
         (RESOLVE_STEP, RESOLVE_SCRIPT),
         (PREPARE_SAVE_STEP, PREPARE_SAVE_SCRIPT),
+        (PREPARE_ANALYSIS_SAVE_STEP, PREPARE_ANALYSIS_SAVE_SCRIPT),
     ] {
         let name = script.rsplit('/').next().expect("script file name");
         let run = text(step(steps, step_name), "run");
@@ -338,6 +380,7 @@ mod scripts {
     use super::*;
     use std::collections::BTreeMap;
     use std::process::Command;
+    use std::time::Duration;
 
     struct Fixture {
         temp: tempfile::TempDir,
@@ -418,6 +461,64 @@ mod scripts {
                 String::from_utf8_lossy(&result.stderr)
             );
             parse_github_output(&fs::read_to_string(&output_file).expect("read outputs"))
+        }
+
+        /// Puts a file in the analysis cache, written `offset` seconds after the
+        /// marker the resolve step left. Files the restore step unpacks carry
+        /// the time an earlier run wrote them, so they have a negative offset.
+        fn write_artifact(&self, outputs: &BTreeMap<String, String>, relative: &str, offset: i64) {
+            let marker = outputs
+                .get("analysis-marker-file")
+                .expect("analysis-marker-file output");
+            let marker_time = fs::metadata(marker)
+                .and_then(|metadata| metadata.modified())
+                .expect("the resolve step should leave a marker file");
+            let distance = Duration::from_secs(offset.unsigned_abs());
+            let written = if offset < 0 {
+                marker_time - distance
+            } else {
+                marker_time + distance
+            };
+
+            let path = self.path().join(".polint/cache").join(relative);
+            write(&path, "artifact");
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(written))
+                .expect("date the artifact");
+        }
+
+        /// Whether the analysis cache would be saved after a run that left the
+        /// fixture as it is now.
+        fn saves_analysis_cache(&self, outputs: &BTreeMap<String, String>) -> bool {
+            let output_file = self.path().join("github-output");
+            write(&output_file, "");
+            let result = Command::new("bash")
+                .arg(repo_root().join(PREPARE_ANALYSIS_SAVE_SCRIPT))
+                .current_dir(self.path())
+                .env("GITHUB_OUTPUT", &output_file)
+                .env(
+                    "POLINT_ACTION_ANALYSIS_MARKER_FILE",
+                    outputs
+                        .get("analysis-marker-file")
+                        .map_or("", String::as_str),
+                )
+                .output()
+                .expect("run prepare-analysis-cache-save script");
+            assert!(
+                result.status.success(),
+                "the analysis save gate must never fail the job: {}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            let gate =
+                parse_github_output(&fs::read_to_string(&output_file).expect("read outputs"));
+            match gate.get("save").map(String::as_str) {
+                Some("true") => true,
+                Some("false") => false,
+                other => panic!("the gate must answer true or false, not {other:?}"),
+            }
         }
 
         fn rule_packages(&self, outputs: &BTreeMap<String, String>) -> Vec<String> {
@@ -510,7 +611,11 @@ mod scripts {
             );
         }
 
-        for script in [RESOLVE_SCRIPT, PREPARE_SAVE_SCRIPT] {
+        for script in [
+            RESOLVE_SCRIPT,
+            PREPARE_SAVE_SCRIPT,
+            PREPARE_ANALYSIS_SAVE_SCRIPT,
+        ] {
             let checked = Command::new("bash")
                 .arg("-n")
                 .arg(repo_root().join(script))
@@ -891,6 +996,41 @@ mod scripts {
     }
 
     #[test]
+    fn a_run_that_analyzed_nothing_saves_no_analysis_cache() {
+        let fixture = Fixture::new();
+        let outputs = fixture.resolve(&[]);
+
+        assert!(!fixture.saves_analysis_cache(&outputs));
+    }
+
+    #[test]
+    fn a_restored_fallback_alone_saves_no_analysis_cache() {
+        let fixture = Fixture::new();
+        let outputs = fixture.resolve(&[]);
+        fixture.write_artifact(&outputs, "analysis/restored", -3600);
+
+        assert!(
+            !fixture.saves_analysis_cache(&outputs),
+            "an older entry must not be copied to a new key by a run that added nothing"
+        );
+    }
+
+    #[test]
+    fn a_run_that_wrote_any_analysis_artifact_saves_the_analysis_cache() {
+        for dir in ANALYSIS_CACHE_DIRS {
+            let fixture = Fixture::new();
+            // Build caching is optional and must not decide this.
+            let outputs = fixture.resolve(&[("POLINT_ACTION_CACHE_RULE_BUILDS", "false")]);
+            fixture.write_artifact(&outputs, &format!("{dir}/nested/entry"), 1);
+
+            assert!(
+                fixture.saves_analysis_cache(&outputs),
+                "{dir} holds analysis artifacts worth saving"
+            );
+        }
+    }
+
+    #[test]
     fn repo_local_extension_packages_join_the_build_cache() {
         let fixture = Fixture::new();
         fixture.write_package(".polint/extensions/demo", "demo-extension");
@@ -922,6 +1062,8 @@ mod prune {
         std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string())
     }
 
+    const EXTENSION: &str = ".polint/extensions/demo";
+
     struct BuiltFixture {
         temp: tempfile::TempDir,
     }
@@ -931,6 +1073,14 @@ mod prune {
         /// the action saves. The dependency stands in for the `polint` library
         /// and its tree: the expensive half that pruning must keep.
         fn new() -> Self {
+            let fixture = Self::unbuilt();
+            fixture.build();
+            fixture
+        }
+
+        /// The same rule package in a checkout where nothing was compiled, with
+        /// the lockfile a repository commits next to it.
+        fn unbuilt() -> Self {
             let temp = tempfile::tempdir().expect("temp repo");
             let root = temp.path();
             write(
@@ -946,13 +1096,15 @@ mod prune {
                 "[package]\nname = \"repo-rules\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\nrule-support = { path = \"../../vendor/rule-support\" }\n\n[workspace]\n",
             );
             write(
+                &root.join(".polint/rules/Cargo.lock"),
+                "version = 4\n\n[[package]]\nname = \"repo-rules\"\nversion = \"0.1.0\"\ndependencies = [\n \"rule-support\",\n]\n\n[[package]]\nname = \"rule-support\"\nversion = \"0.1.0\"\n",
+            );
+            write(
                 &root.join(".polint/rules/src/main.rs"),
                 "fn main() { println!(\"{}\", rule_support::support()); }\n",
             );
 
-            let fixture = Self { temp };
-            fixture.build();
-            fixture
+            Self { temp }
         }
 
         fn path(&self) -> &Path {
@@ -964,21 +1116,36 @@ mod prune {
         }
 
         fn build(&self) {
+            self.build_package(".polint/rules", &["--release"], &self.target());
+        }
+
+        /// Adds an extension package and builds it the way the extension host
+        /// does: into its own target directory, on the dev profile.
+        fn build_extension(&self) {
+            write(
+                &self.path().join(EXTENSION).join("Cargo.toml"),
+                "[package]\nname = \"demo-extension\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+            );
+            write(
+                &self.path().join(EXTENSION).join("src/main.rs"),
+                "fn main() {}\n",
+            );
+            let target = self.path().join(".polint/cache/extensions-target");
+            self.build_package(EXTENSION, &[], &target);
+        }
+
+        fn build_package(&self, package: &str, profile: &[&str], target: &Path) {
             let built = Command::new(cargo())
-                .args([
-                    "build",
-                    "--release",
-                    "--offline",
-                    "--manifest-path",
-                    ".polint/rules/Cargo.toml",
-                ])
+                .args(["build", "--offline", "--manifest-path"])
+                .arg(format!("{package}/Cargo.toml"))
+                .args(profile)
                 .current_dir(self.path())
-                .env("CARGO_TARGET_DIR", self.target())
+                .env("CARGO_TARGET_DIR", target)
                 .output()
                 .expect("run cargo build");
             assert!(
                 built.status.success(),
-                "fixture rule package must build: {}",
+                "fixture package {package} must build: {}",
                 String::from_utf8_lossy(&built.stderr)
             );
         }
@@ -989,7 +1156,11 @@ mod prune {
             let packages = self.path().join("rule-packages");
             write(&packages, ".polint/rules\n");
             let extensions = self.path().join("extension-packages");
-            write(&extensions, "");
+            if self.path().join(EXTENSION).is_dir() {
+                write(&extensions, &format!("{EXTENSION}\n"));
+            } else {
+                write(&extensions, "");
+            }
 
             let result = Command::new("bash")
                 .arg(repo_root().join(PREPARE_SAVE_SCRIPT))
@@ -1125,6 +1296,69 @@ mod prune {
         assert!(
             !fixture.artifacts_matching("repo-rules").is_empty(),
             "a refused save should leave the working directory alone"
+        );
+    }
+
+    fn assert_not_saved_for_lack_of_a_build(outputs: &BTreeMap<String, String>) {
+        assert_eq!(
+            (
+                outputs.get("save").map(String::as_str),
+                outputs.get("save-skipped").map(String::as_str)
+            ),
+            (
+                Some("false"),
+                Some("this run compiled no rule or extension package")
+            )
+        );
+    }
+
+    /// `polint --version` exits 0 too.
+    #[test]
+    fn a_run_that_compiled_nothing_never_writes_a_cache_entry() {
+        let fixture = BuiltFixture::unbuilt();
+        assert_not_saved_for_lack_of_a_build(&fixture.prepare_save("0", ""));
+
+        // Cargo writes a missing lockfile when it builds, so there is none here.
+        fs::remove_file(fixture.path().join(".polint/rules/Cargo.lock")).expect("remove lockfile");
+        assert_not_saved_for_lack_of_a_build(&fixture.prepare_save("0", ""));
+    }
+
+    #[test]
+    fn a_host_copied_from_the_rule_host_store_is_not_a_build() {
+        let fixture = BuiltFixture::unbuilt();
+        let host = fixture.target().join("release/repo-rules");
+        write(&host, "a finished host, without its dependency builds");
+
+        assert_not_saved_for_lack_of_a_build(&fixture.prepare_save("0", ""));
+        assert!(
+            host.is_file(),
+            "a refused save should leave the working directory alone"
+        );
+    }
+
+    /// A fallback restore brings back dependency builds for another set of
+    /// manifests. Without a build to update them they say nothing about this one.
+    #[test]
+    fn restored_dependency_builds_alone_never_claim_a_new_key() {
+        let fixture = BuiltFixture::new();
+        let saved = fixture.prepare_save("0", "");
+        assert_eq!(saved.get("save").map(String::as_str), Some("true"));
+        assert!(!fixture.artifacts_matching("rule_support").is_empty());
+
+        assert_not_saved_for_lack_of_a_build(&fixture.prepare_save("0", ""));
+    }
+
+    #[test]
+    fn an_extension_build_is_enough_to_write_a_cache_entry() {
+        let fixture = BuiltFixture::unbuilt();
+        fixture.build_extension();
+
+        let outputs = fixture.prepare_save("0", "");
+
+        assert_eq!(
+            outputs.get("save").map(String::as_str),
+            Some("true"),
+            "extension packages compile their own dependencies: {outputs:?}"
         );
     }
 
