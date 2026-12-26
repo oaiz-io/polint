@@ -2864,10 +2864,12 @@ impl<'a> Solve<'a> {
         holder_order.sort_unstable();
         let mut grew = false;
         let mut methods = Vec::<(u32, FlowSpan)>::new();
-        // Many holders are inherited by the same instances. A method that
-        // received them once needs them from no other holder.
+        // Many holders are inherited by the same instances. A method that just
+        // received them needs them from no other holder. Only the last list of
+        // each method is kept: a field can hold any of many methods, and then
+        // every pair of method and list would be kept.
         let mut lists = HashMap::<&[Tok], usize>::new();
-        let mut given = HashSet::new();
+        let mut given = HashMap::new();
         for holder in holder_order {
             let instances = &inheritors[&holder];
             #[cfg(test)]
@@ -2901,12 +2903,15 @@ impl<'a> Solve<'a> {
                         continue;
                     };
                     // Only `this` outside code may bind: an escaped method's.
-                    if !self.sets[this].contains(UNKNOWN) || !given.insert((this, list)) {
+                    if !self.sets[this].contains(UNKNOWN) || given.insert(this, list) == Some(list)
+                    {
                         continue;
                     }
                     let growth = self.growth;
                     self.add_slice(this, instances);
                     grew |= self.growth != growth;
+                    #[cfg(test)]
+                    work::keep("lists given", given.len());
                 }
             }
         }
@@ -6001,13 +6006,16 @@ export function read(key) {{
     }
 
     /// Checks that reusing an answer changes none, in a program of `n` copies.
+    /// The rows of a package graph are made from the descriptions.
     #[cfg(feature = "lang-typescript")]
     fn assert_same_without_reuse(once: &str, each: &str, n: usize) {
         let solved = || {
             solve_copies(once, each, n, |mut solve, projections| {
-                let described = solve.finalize_descriptions(projections);
+                let mut links: Vec<_> = solve.edges.iter().copied().collect();
+                links.sort_unstable();
                 let sets = solve.sets.iter().map(|set| set.iter().collect());
-                (sets.collect::<Vec<Vec<Tok>>>(), described)
+                let sets = sets.collect::<Vec<Vec<Tok>>>();
+                (links, sets, solve.finalize_descriptions(projections))
             })
         };
         let reused = solved();
@@ -6065,7 +6073,7 @@ export function read(key) {{
     /// the lists would hold every pair of object and member at once.
     #[cfg(feature = "lang-typescript")]
     #[test]
-    fn inherited_members_are_not_kept_for_each_receiver() {
+    fn lists_of_members_are_not_kept_for_each_receiver() {
         let run = "const run = (o, k) => o[k](); run([() => 0], 0);";
         for (once, each) in [
             (
@@ -6081,9 +6089,47 @@ export function read(key) {{
                 format!("const p = {{}}; {run} const more = (o, k) => o[k](); more([() => 1], 0);"),
                 "p.m@ = () => @; const o@ = Object.create(p); run(o@, 'm@'); more(o@, 'm@');\n",
             ),
+            // The arrays inherit as well.
+            (
+                format!("const p = {{}}; {run}"),
+                "p.m@ = () => @; const a@ = [() => 0]; Object.setPrototypeOf(a@, p); run(a@, 'm@');\n",
+            ),
+            // Descriptor maps from outside, which supply nothing. Each read
+            // has an array of its own.
+            (
+                "const p = { run: () => 0 }, plugins = globalThis.plugins;".into(),
+                "Object.defineProperties(p, plugins.p@); const r@ = (c, k) => (c ? p : [() => 0])[k]();\n",
+            ),
         ] {
-            assert_linear("members kept", &once, each);
+            assert_linear("kept with lists of members", &once, each);
         }
+    }
+
+    /// An array leaves out its own numbered members, also when a copy leads
+    /// back to it. What it visits must not hide them from the next receiver.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn a_cycle_through_an_array_keeps_its_members_for_the_others() {
+        let run = "const copy = (x, y) => { Object.assign(x, y); }; copy(c, a);
+const run = (o, k) => { o[k](); }; run(a, 0); run(b, 0);";
+        for objects in [
+            "const a = [() => 0], c = {}, b = Object.create(c); Object.setPrototypeOf(a, c);",
+            "const a = [() => 0], b = {}, c = {}; Object.setPrototypeOf(a, c); Object.setPrototypeOf(b, c);",
+        ] {
+            assert_same_without_reuse(objects, run, 1);
+        }
+    }
+
+    /// Each object has a field that can hold any of n functions, and is the
+    /// only one to inherit from itself.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn a_method_keeps_only_the_last_receivers_it_was_given() {
+        assert_linear(
+            "lists given",
+            POOL,
+            "put(() => @); export const o@ = { cb: put(0) };\n",
+        );
     }
 
     #[cfg(feature = "lang-typescript")]

@@ -432,8 +432,13 @@ impl Solve<'_> {
         let every = include_alternatives
             || self.has_array_elements(token)
             || self.collections.contains(&token);
-        let (results, descriptors) =
-            self.members_of(&[token], maps, inherited, (!every).then_some(dst));
+        let (results, descriptors) = self.members_of(
+            token,
+            maps,
+            inherited,
+            (!every).then_some(dst),
+            &mut HashSet::new(),
+        );
         if !results.is_empty() || !descriptors.is_empty() {
             self.link_element_sources(dst, descriptors, results, None);
         }
@@ -465,104 +470,138 @@ impl Solve<'_> {
         }
         // Each list has a read that is linked to all of it, so the lists take
         // less memory than the links.
-        let mut listed = HashMap::<(Vec<Tok>, bool), Rc<Members>>::new();
+        let mut listed = HashMap::<(Vec<Tok>, bool), Option<Rc<Vec<usize>>>>::new();
         for dst in order {
-            let mut tokens = receivers.remove(&dst).unwrap_or_default();
+            let tokens = receivers.remove(&dst).unwrap_or_default();
             let inherited = !self.enumerated.contains(&dst);
-            if !alternatives.contains(&dst) {
-                // The members depend on what the read holds by then.
-                for token in tokens {
-                    self.link_array_members(token, dst, maps, false, inherited);
-                }
-                continue;
-            }
+            let every = alternatives.contains(&dst);
             #[cfg(test)]
-            if super::work::afresh() {
-                listed.clear();
-            }
-            tokens.sort_unstable();
-            tokens.dedup();
-            let members = match listed.entry((tokens, inherited)) {
-                Entry::Occupied(members) => Rc::clone(members.get()),
-                Entry::Vacant(entry) => {
-                    let members = self.members_of(&entry.key().0, maps, inherited, None);
-                    Rc::clone(entry.insert(Rc::new(members)))
+            let shared = every && !super::work::afresh();
+            #[cfg(not(test))]
+            let shared = every;
+            let sources = if shared {
+                let mut key = tokens.clone();
+                key.sort_unstable();
+                key.dedup();
+                match listed.entry((key, inherited)) {
+                    Entry::Occupied(sources) => sources.get().clone(),
+                    Entry::Vacant(entry) => {
+                        let sources = self.shared_members(&entry.key().0, maps, inherited);
+                        entry.insert(sources.map(Rc::new)).clone()
+                    }
                 }
+            } else {
+                None
             };
             #[cfg(test)]
             super::work::keep(
-                "members kept",
-                listed.values().map(|members| members.0.len()).sum(),
+                "kept with lists of members",
+                listed
+                    .iter()
+                    .map(|((receivers, _), sources)| {
+                        receivers.len() + sources.as_ref().map_or(0, |sources| sources.len())
+                    })
+                    .sum(),
             );
-            let (sources, descriptors) = &*members;
-            if !sources.is_empty() || !descriptors.is_empty() {
-                self.link_element_sources(dst, descriptors.clone(), sources.clone(), None);
+            if let Some(sources) = sources {
+                if !sources.is_empty() {
+                    self.link_element_sources(dst, Vec::new(), sources.to_vec(), None);
+                }
+                continue;
+            }
+            // Some members depend on what the read holds by then, or come from
+            // a descriptor map.
+            for token in tokens {
+                self.link_array_members(token, dst, maps, every, inherited);
             }
         }
     }
 
-    /// The members a read with an unknown key can select from `roots`, each
-    /// once. With `dst`, only those that share a function with it.
+    /// The members a read with an unknown key can select from any of
+    /// `receivers`, each once. None if a descriptor map supplies some: such
+    /// inputs can be many and supply nothing, so they are read for one
+    /// receiver at a time.
     ///
-    /// Many roots can inherit from the same objects. The walk visits such an
-    /// object once, since all it leads to is listed by then.
+    /// An object that several receivers inherit from is visited once. What an
+    /// array visits does not count for the others, since its own numbered
+    /// members are left out there.
+    fn shared_members(
+        &self,
+        receivers: &[Tok],
+        maps: &HashMap<Tok, Vec<usize>>,
+        inherited: bool,
+    ) -> Option<Vec<usize>> {
+        let mut all = Vec::new();
+        let mut known = HashSet::new();
+        let mut visited = HashSet::new();
+        for &receiver in receivers {
+            let mut visited_alone = HashSet::new();
+            let visited = if self.has_array_elements(receiver) {
+                &mut visited_alone
+            } else {
+                &mut visited
+            };
+            let (sources, descriptors) = self.members_of(receiver, maps, inherited, None, visited);
+            if !descriptors.is_empty() {
+                return None;
+            }
+            all.extend(sources.into_iter().filter(|&source| known.insert(source)));
+        }
+        Some(all)
+    }
+
+    /// The members a read with an unknown key can select from `root`, without
+    /// what it shares with the objects in `seen`. With `dst`, only those that
+    /// share a function with it.
     fn members_of(
         &self,
-        roots: &[Tok],
+        root: Tok,
         maps: &HashMap<Tok, Vec<usize>>,
         inherited: bool,
         dst: Option<usize>,
+        seen: &mut HashSet<(Tok, bool)>,
     ) -> Members {
+        #[cfg(test)]
+        super::work::count("lists of members", 1);
         let mut results = Vec::new();
         let mut descriptors = Vec::new();
-        let mut known = HashSet::new();
-        let mut seen = HashSet::new();
-        for &root in roots {
-            #[cfg(test)]
-            super::work::count("lists of members", 1);
-            // A computed read can also select a named property of another
-            // receiver. Keep its original variable and any bound arguments.
-            let array = self.has_array_elements(root);
-            let mut pending = vec![(root, inherited)];
-            while let Some((token, inherited)) = pending.pop() {
-                // The numbered members of an array are left out only where the
-                // array itself is read.
-                let array = array && token == root;
-                if token <= PRIM || !seen.insert((token, inherited, array)) {
+        // A computed read can also select a named property of another
+        // receiver. Keep its original variable and any bound arguments.
+        let array = self.has_array_elements(root);
+        let mut pending = vec![(root, inherited)];
+        while let Some((token, inherited)) = pending.pop() {
+            if token <= PRIM || !seen.insert((token, inherited)) {
+                continue;
+            }
+            results.extend(self.keyed_sources.get(&token).into_iter().flatten());
+            for &(field, source) in self.member_sources.get(&token).into_iter().flatten() {
+                if self.numeric[field] && token == root && array {
                     continue;
                 }
-                results.extend(self.keyed_sources.get(&token).into_iter().flatten());
-                for &(field, source) in self.member_sources.get(&token).into_iter().flatten() {
-                    if self.numeric[field] && array {
-                        continue;
-                    }
-                    if dst.is_none_or(|dst| {
-                        self.sets[source].iter().any(|id| {
-                            self.sets[dst].contains(id)
-                                && matches!(self.tokens[id as usize], super::Token::Function(..))
-                        })
-                    }) {
-                        results.push(source);
-                    }
-                }
-                descriptors.extend(maps.get(&token).into_iter().flatten());
-                for &slot in self.getter_slots.get(&token).into_iter().flatten() {
-                    results.extend(self.getter_results(slot));
-                }
-                // Object.assign and spreads can copy an enumerable property
-                // whose key was unavailable during lowering.
-                for link in [self.copied, self.snapshot] {
-                    if let Some(&slot) = self.slots.get(&(token, link)) {
-                        pending.extend(self.sets[slot].iter().map(|id| (id, false)));
-                    }
-                }
-                if inherited && let Some(&slot) = self.slots.get(&(token, self.proto)) {
-                    pending.extend(self.sets[slot].iter().map(|id| (id, true)));
+                if dst.is_none_or(|dst| {
+                    self.sets[source].iter().any(|id| {
+                        self.sets[dst].contains(id)
+                            && matches!(self.tokens[id as usize], super::Token::Function(..))
+                    })
+                }) {
+                    results.push(source);
                 }
             }
+            descriptors.extend(maps.get(&token).into_iter().flatten());
+            for &slot in self.getter_slots.get(&token).into_iter().flatten() {
+                results.extend(self.getter_results(slot));
+            }
+            // Object.assign and spreads can copy an enumerable property
+            // whose key was unavailable during lowering.
+            for link in [self.copied, self.snapshot] {
+                if let Some(&slot) = self.slots.get(&(token, link)) {
+                    pending.extend(self.sets[slot].iter().map(|id| (id, false)));
+                }
+            }
+            if inherited && let Some(&slot) = self.slots.get(&(token, self.proto)) {
+                pending.extend(self.sets[slot].iter().map(|id| (id, true)));
+            }
         }
-        results.retain(|&source| known.insert(source));
-        results.shrink_to_fit();
         (results, descriptors)
     }
 
