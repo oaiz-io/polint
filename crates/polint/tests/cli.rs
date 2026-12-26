@@ -11797,7 +11797,7 @@ loader = "node"
 
     #[cfg(feature = "lang-typescript")]
     #[test]
-    fn ts_flows_report_no_program_and_scope_the_dominance_budget_to_control_flow() {
+    fn ts_flows_report_a_value_that_leaves_and_scope_the_dominance_budget_to_control_flow() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
         write_file(
@@ -11854,7 +11854,8 @@ pub(crate) fn coverage(
         assert_eq!(reports.len(), 1, "{json:#?}");
         assert_eq!(
             reports[0]["message"],
-            "flows=0 complete=true unknowns=[] bounded=control_flow"
+            "flows=0 complete=false unknowns=[LeavesProgram { function: \"src/app.ts#run\", line: 1, callee: None }] bounded=control_flow",
+            "the result of `fetch` goes to a caller the program does not show"
         );
         assert!(
             diagnostics_for_rule(&json, "polint/resource-budget")

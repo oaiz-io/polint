@@ -349,7 +349,8 @@ fn flows_answer_both_languages_of_a_mixed_scan() {
         .map(|flow| (flow.sink.path.as_str(), flow.sink_argument))
         .collect::<Vec<_>>();
     assert_eq!(sinks, vec![("typed.go", Some(0)), ("app.js", Some(0))]);
-    assert!(answer.is_complete(), "{:?}", answer.unknowns);
+    assert_eq!(answer.unknowns, Vec::new());
+    assert!(answer.is_complete());
 }
 
 #[test]

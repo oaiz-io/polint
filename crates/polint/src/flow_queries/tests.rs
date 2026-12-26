@@ -111,8 +111,8 @@ fn every_program_gets_its_answer_and_no_flow_is_lost_in_silence() {
             };
             (summary != program.answer || !honest).then(|| {
                 format!(
-                    "{}: expected {}, got {summary}\n  flows {:?}\n  unknowns {:?}",
-                    program.name, program.answer, answer.flows, answer.unknowns
+                    "{}: expected {}, got {summary}",
+                    program.name, program.answer
                 )
             })
         })
@@ -152,7 +152,7 @@ fn lines_with_a_flow(lines: &[String], sink: FlowSink) -> Vec<usize> {
 #[test]
 fn every_built_in_sink_gets_each_of_its_arguments() {
     let root = tempfile::tempdir().expect("a directory");
-    let models = super::load_flow_models(root.path()).models;
+    let models = crate::ts::flow::load_flow_models(root.path()).models;
     let mut kinds: Vec<&str> = models.sinks.iter().map(|sink| sink.kind.as_str()).collect();
     kinds.dedup();
     assert_eq!(kinds, ["exec", "code", "file", "url", "log"]);
@@ -187,7 +187,7 @@ fn every_built_in_sink_gets_each_of_its_arguments() {
 #[test]
 fn every_built_in_function_keeps_or_drops_the_value_as_its_model_says() {
     let root = tempfile::tempdir().expect("a directory");
-    let models = super::load_flow_models(root.path()).models;
+    let models = crate::ts::flow::load_flow_models(root.path()).models;
     let mut lines = Vec::new();
     let mut keeps = Vec::new();
     let mut add = |target: &crate::analysis_neutral::taint::models::Target, kept: bool| {
@@ -222,7 +222,7 @@ fn every_built_in_function_keeps_or_drops_the_value_as_its_model_says() {
 #[test]
 fn every_built_in_source_is_recognised() {
     let root = tempfile::tempdir().expect("a directory");
-    let models = super::load_flow_models(root.path()).models;
+    let models = crate::ts::flow::load_flow_models(root.path()).models;
     let mut lines = vec![
         "import { exec } from \"child_process\"; import * as express from \"express\"; \
          import * as http from \"node:http\"; import * as process_ from \"node:process\";"

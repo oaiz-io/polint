@@ -9,8 +9,6 @@
 mod body;
 mod definitions;
 mod exposure;
-#[cfg(test)]
-mod tests;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
