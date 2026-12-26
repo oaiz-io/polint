@@ -20,6 +20,8 @@ mod iteration;
 mod packages;
 mod receivers;
 mod tables;
+#[cfg(test)]
+mod work;
 use packages::{Binding, Boundary, Forwarder};
 
 use super::PrototypeFamily;
@@ -5929,6 +5931,40 @@ export function read(key) {{
             work,
             [(1, 0, 0); 3],
             "(collections, collections pushed into, copied entries)"
+        );
+    }
+
+    /// Solves `once`, followed by `each` for each of `n` copies, where `@` is
+    /// the number of the copy.
+    #[cfg(feature = "lang-typescript")]
+    fn solve_copies(once: &str, each: &str, n: usize) {
+        let copies: String = (0..n).map(|i| each.replace('@', &i.to_string())).collect();
+        let flows = lowered(format!("{once}\n{copies}"));
+        let files = [&flows];
+        let mut solve = Solve::new(&files, &[]);
+        solve.seed(|_, _| true, |_, _| None);
+        solve.run();
+        solve.settle_and_bound_calls();
+    }
+
+    /// Checks that four times as many copies take about four times as many
+    /// steps. Steps for each pair of copies would be 16 times as many.
+    #[cfg(feature = "lang-typescript")]
+    fn assert_linear(what: &'static str, once: &str, each: &str) {
+        let steps = |n| work::steps(what, || solve_copies(once, each, n));
+        let (few, many) = (steps(50), steps(200));
+        assert!(many <= 5 * few, "{what}: {few} steps, then {many}");
+    }
+
+    /// Every read of the table holds all n functions, but none of them
+    /// reaches a call the platform model describes.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn members_of_a_table_are_passed_on_only_towards_modeled_calls() {
+        assert_linear(
+            "values towards modeled calls",
+            "const t = {}, pass = (x) => x;",
+            "t.m@ = () => @; const r@ = (k) => { const x = t[k]; return pass(x); }; r@('m@');\n",
         );
     }
 }

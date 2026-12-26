@@ -2,6 +2,48 @@
 
 use super::*;
 
+/// Values on their way from variable to variable. Each value passes a variable
+/// once, together with the others that wait there.
+struct Passing {
+    /// By node: whether it takes values at all.
+    takes: Vec<bool>,
+    /// The number of tokens of the program.
+    universe: usize,
+    reached: HashMap<usize, TokenSet>,
+    waiting: HashMap<usize, Vec<Tok>>,
+    queue: VecDeque<usize>,
+}
+
+impl Passing {
+    fn new(takes: Vec<bool>, universe: usize) -> Self {
+        Self {
+            takes,
+            universe,
+            reached: HashMap::new(),
+            waiting: HashMap::new(),
+            queue: VecDeque::new(),
+        }
+    }
+
+    fn pass(&mut self, node: usize, tokens: impl Iterator<Item = Tok>) {
+        if !self.takes[node] {
+            return;
+        }
+        let held = self.reached.entry(node).or_default();
+        let waiting = self.waiting.entry(node).or_default();
+        let idle = waiting.is_empty();
+        waiting.extend(tokens.filter(|&token| token > PRIM && held.insert(token, self.universe)));
+        if idle && !waiting.is_empty() {
+            self.queue.push_back(node);
+        }
+    }
+
+    fn next(&mut self) -> Option<(usize, Vec<Tok>)> {
+        let node = self.queue.pop_front()?;
+        Some((node, self.waiting.remove(&node).unwrap_or_default()))
+    }
+}
+
 impl Solve<'_> {
     /// Links each read with an unknown key to the own properties and elements
     /// of its receiver. The site stays open, since the key may name none.
@@ -122,31 +164,28 @@ impl Solve<'_> {
     /// such as `f.call(..)`, also when the table holds records that hold them,
     /// as in `t[k].go.call(..)`.
     fn invoke_members(&mut self, reads: &[usize]) {
-        let mut pending: Vec<(usize, Tok)> = reads
-            .iter()
-            .flat_map(|&dst| self.sets[dst].iter().map(move |token| (dst, token)))
-            .filter(|&(_, token)| token > PRIM)
-            .collect();
-        let mut seen = HashSet::new();
-        while let Some((node, token)) = pending.pop() {
-            if node == self.sink || node == self.export || !seen.insert((node, token)) {
-                continue;
+        let mut passing = Passing::new(self.reaching_models(), self.tokens.len());
+        for &dst in reads {
+            passing.pass(dst, self.sets[dst].iter());
+        }
+        while let Some((node, new)) = passing.next() {
+            #[cfg(test)]
+            work::count("values towards modeled calls", new.len());
+            for &dst in &self.successors[node] {
+                passing.pass(dst, new.iter().copied());
             }
-            pending.extend(self.successors[node].iter().map(|&dst| (dst, token)));
-            if !matches!(self.tokens[token as usize], Token::Function(..)) {
-                for load in &self.loads_by_base[node] {
-                    if self.internal[load.field] {
-                        continue;
-                    }
-                    let held = self.slots.get(&(token, load.field));
-                    pending.extend(
-                        held.into_iter()
-                            .flat_map(|&slot| self.sets[slot].iter())
-                            .filter(|&value| value > PRIM)
-                            .map(|value| (load.dst, value)),
-                    );
+            let (functions, objects): (Vec<Tok>, Vec<Tok>) = new
+                .into_iter()
+                .partition(|&token| matches!(self.tokens[token as usize], Token::Function(..)));
+            for load in &self.loads_by_base[node] {
+                if self.internal[load.field] {
+                    continue;
                 }
-                continue;
+                for &token in &objects {
+                    if let Some(&slot) = self.slots.get(&(token, load.field)) {
+                        passing.pass(load.dst, self.sets[slot].iter());
+                    }
+                }
             }
             for call in &self.calls_by_callee[node] {
                 let (file, index) = call.origin;
@@ -157,15 +196,48 @@ impl Solve<'_> {
                 let own = model
                     .strip_prefix("member:")
                     .and_then(|name| self.fields.get(format!("exact:{name}").as_str()));
-                if !own.is_some_and(|&field| self.stored.contains(&(token, field))) {
-                    self.descriptions[file]
-                        .model_targets
-                        .entry(index)
-                        .or_default()
-                        .insert(self.tokens[token as usize]);
+                for &token in &functions {
+                    if !own.is_some_and(|&field| self.stored.contains(&(token, field))) {
+                        self.descriptions[file]
+                            .model_targets
+                            .entry(index)
+                            .or_default()
+                            .insert(self.tokens[token as usize]);
+                    }
                 }
             }
         }
+    }
+
+    /// By node: whether its value, or one read from it, can reach the callee
+    /// of a modeled call.
+    fn reaching_models(&self) -> Vec<bool> {
+        let mut before = vec![Vec::new(); self.sets.len()];
+        let mut pending = Vec::new();
+        for (node, calls) in self.calls_by_callee.iter().enumerate() {
+            for &next in &self.successors[node] {
+                before[next].push(node);
+            }
+            for load in &self.loads_by_base[node] {
+                before[load.dst].push(node);
+            }
+            if calls.iter().any(|call| {
+                let (file, index) = call.origin;
+                self.files[file].calls[index].model.is_some()
+            }) {
+                pending.push(node);
+            }
+        }
+        let mut reaching = vec![false; self.sets.len()];
+        while let Some(node) = pending.pop() {
+            if node != self.sink
+                && node != self.export
+                && !std::mem::replace(&mut reaching[node], true)
+            {
+                pending.append(&mut before[node]);
+            }
+        }
+        reaching
     }
 
     fn unpositioned_calls(&mut self, found: Vec<usize>, untabled: &HashMap<usize, BTreeSet<Tok>>) {
