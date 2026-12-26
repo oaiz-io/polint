@@ -308,11 +308,12 @@ fn sdk_flow(program: &FlowProgram, files: &BTreeMap<&str, FileId>, flow: &solver
         source: step(flow.source_function, flow.source_pos),
         sink: step(flow.sink_function, flow.sink_pos),
         sink_argument: flow.sink_argument.map(usize::from),
-        // A body without a file is one the analysis added.
+        // A strict program's body without a file is one the analysis added. In
+        // Go it is a wrapper of the compiler, which the path names.
         steps: flow
             .steps
             .iter()
-            .filter(|(function, _)| !program.function(*function).file.is_empty())
+            .filter(|(id, _)| !program.strict || !program.function(*id).file.is_empty())
             .map(|(function, pos)| step(*function, *pos))
             .collect(),
         precision: match flow.precision {
