@@ -24,7 +24,7 @@ use crate::analysis_neutral::lowering_index::LoweringIndex;
 use crate::analysis_neutral::refined_calls::facts::RefinedCallEdgeFact;
 use crate::analysis_neutral::taint::index::ProgramIndex;
 use crate::analysis_neutral::taint::ir::{
-    Algorithm, CallMode, Callee, FlowProgram, FnId, Operand, Pos, Slot, Stmt, StmtKind, Sym,
+    Algorithm, CallMode, Callee, FlowProgram, FnId, Operand, Pos, Slot, Step, Stmt, StmtKind, Sym,
 };
 use crate::internal_core::{FileId, FunctionId};
 use crate::ts::PARSER_RECOVERY_CONSTRUCT;
@@ -86,14 +86,13 @@ struct Lowering<'db> {
     /// The names a file declares at module level or exports, and the types.
     declared: HashSet<(FileId, &'db str)>,
     exported: HashMap<&'db str, BTreeSet<&'db str>>,
-    /// The cells that hold a file's exports object or its default export, and
-    /// the reads of one. A cell no file writes says nothing about the export.
-    exports: HashSet<String>,
+    /// Reads of what another file exports, with the cell.
     loaded: Vec<(FnId, Slot, String)>,
     handlers: HashMap<FunctionId, Handler>,
     accessors: Accessors,
     reads: Vec<PropertyRead>,
     writes: Vec<PropertyWrite>,
+    lengths: Vec<(FnId, Length)>,
     /// Properties some statement assigns, so a read may see the new value.
     assigned: BTreeSet<Sym>,
     /// Each class's methods, by the class's name.
@@ -140,6 +139,9 @@ struct PropertyRead {
     dst: Slot,
     field: Option<Sym>,
 }
+
+/// A read of `length`: the object, a slot for what it refers to, the result.
+type Length = (Operand, Slot, Slot, Pos);
 
 struct PropertyWrite {
     function: FnId,
@@ -331,12 +333,12 @@ impl<'db> Lowering<'db> {
             imports,
             declared,
             exported,
-            exports: HashSet::new(),
             loaded: Vec::new(),
             handlers,
             accessors: Accessors::default(),
             reads: Vec::new(),
             writes: Vec::new(),
+            lengths: Vec::new(),
             assigned: BTreeSet::new(),
             methods: BTreeMap::new(),
             unread: Vec::new(),
@@ -384,12 +386,8 @@ impl<'db> Lowering<'db> {
     }
 
     fn finish(mut self) -> TsFlowProgram {
-        for (function, slot, cell) in std::mem::take(&mut self.loaded) {
-            if !self.exports.contains(&cell) {
-                let function = &mut self.program.functions[function as usize];
-                function.unsure.outside.insert(slot);
-            }
-        }
+        self.mark_unwritten();
+        self.read_lengths();
         self.call_accessors();
         self.program.link();
         let index = ProgramIndex::new(&self.program);
@@ -400,6 +398,48 @@ impl<'db> Lowering<'db> {
             program: self.program,
             index,
             unread: self.unread,
+        }
+    }
+
+    /// `length` is a number, unless the program gives an object a property of
+    /// that name.
+    fn read_lengths(&mut self) {
+        let Some(length) = self.program.known_symbol("length") else {
+            return;
+        };
+        for (function, (base, object, dst, pos)) in std::mem::take(&mut self.lengths) {
+            let function = &mut self.program.functions[function as usize];
+            for (dst, base, step) in [
+                (object, base, Step::Deref),
+                (dst, Operand::Slot(object), Step::Field(length)),
+            ] {
+                let stmt = function.stmts.len() as u32;
+                function.unsure.may.insert(stmt);
+                let kind = StmtKind::Load { dst, base, step };
+                function.stmts.push(Stmt { kind, pos });
+            }
+        }
+    }
+
+    /// A cell no body writes says nothing about what the other file exports.
+    fn mark_unwritten(&mut self) {
+        let mut written = HashSet::new();
+        for function in &self.program.functions {
+            for stmt in &function.stmts {
+                if let StmtKind::Store {
+                    target: Operand::Slot(target),
+                    ..
+                } = &stmt.kind
+                {
+                    written.extend(function.globals.get(target).cloned());
+                }
+            }
+        }
+        for (function, slot, cell) in std::mem::take(&mut self.loaded) {
+            if !written.contains(&cell) {
+                let function = &mut self.program.functions[function as usize];
+                function.unsure.outside.insert(slot);
+            }
         }
     }
 

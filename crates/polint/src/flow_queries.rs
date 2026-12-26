@@ -108,6 +108,9 @@ fn ts_flows(db: &AnalysisDb, spec: &FlowSpec, answer: &mut FlowAnswer) {
         Unknown::UnitBudget(_) | Unknown::Deadline | Unknown::CallDepth(_) => {
             Some(sdk_unknown(cut))
         }
+        Unknown::UntrackedValue { construct, .. } if construct == solver::NO_PATH => {
+            Some(sdk_unknown(cut))
+        }
         _ => None,
     }));
     unknowns.extend(

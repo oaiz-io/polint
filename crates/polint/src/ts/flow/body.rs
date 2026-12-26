@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::definitions::{Blocks, Definitions, Reaching, Var};
-use super::{Import, Lowering, Module, PropertyRead, PropertyWrite};
+use super::{Import, Length, Lowering, Module, PropertyRead, PropertyWrite};
 use crate::analysis_api::SourceFile;
 use crate::analysis_neutral::calls::facts::{CallTargetStatus, ClaimTier};
 use crate::analysis_neutral::ids::{CallSiteId, MirOpId, PlaceId};
@@ -16,7 +16,6 @@ use crate::analysis_neutral::refined_calls::facts::RefinedCallEdgeFact;
 use crate::analysis_neutral::taint::ir::{
     Algorithm, CallMode, Callee, FlowFunction, Operand, Pos, Slot, Step, Stmt, StmtKind,
 };
-use crate::analysis_neutral::taint::solver::OWN_PROPERTY;
 use crate::internal_core::{FileId, Span};
 use crate::ts::constraints::platform::{self, Invocation, Method, Operation};
 use crate::ts::mir::{
@@ -39,6 +38,9 @@ const OPAQUE_CONSTRUCTS: &[&str] = &[
     "unresolved break",
     "unresolved continue",
 ];
+
+/// Its attributes and children go to a component, and it can hold them.
+const JSX: &str = "jsx";
 
 /// The most arguments a spread argument stands for.
 const SPREAD_POSITIONS: usize = 8;
@@ -71,13 +73,13 @@ struct File<'a, 'db> {
     shapes: Vec<BodyShape>,
     names: Vec<String>,
     parents: Vec<Option<usize>>,
+    /// The module's own body: the one no other surrounds.
+    module: Option<usize>,
     declared: Vec<HashSet<&'a str>>,
     /// Variables another body also uses, and those another body writes. They
     /// live in a cell every body shares.
     captured: HashSet<(usize, String)>,
     shared: HashSet<(usize, String)>,
-    /// Variables that only ever hold one function.
-    functions: HashSet<(usize, &'a str)>,
     /// The names the file imports, and the module-level names `require` gives
     /// their only value.
     imports: HashMap<&'a str, Import<'db>>,
@@ -178,12 +180,12 @@ impl<'a, 'db> File<'a, 'db> {
                 .map(|place| (place.id, place))
                 .collect(),
             parents: enclosing(&shapes),
+            module: shapes.iter().position(|shape| shape.scope == (0, u32::MAX)),
             declared: vec![HashSet::new(); bodies.len()],
             shapes,
             names,
             captured: HashSet::new(),
             shared: HashSet::new(),
-            functions: HashSet::new(),
             imports: HashMap::new(),
             required: HashMap::new(),
             calls: HashMap::new(),
@@ -192,6 +194,10 @@ impl<'a, 'db> File<'a, 'db> {
             opaque: vec![BTreeSet::new(); bodies.len()],
         };
         for row in &mir.output.unsupported {
+            if let (JSX, Some(body)) = (row.construct.as_str(), row.body) {
+                let construct = (row.span.start_line, JSX.to_string());
+                file.opaque[body.0 as usize].insert(construct);
+            }
             if OPAQUE_CONSTRUCTS.contains(&row.construct.as_str()) {
                 // Code run from text sees the names of every function around it.
                 let mut at = row.body.map(|body| body.0 as usize);
@@ -222,13 +228,6 @@ impl<'a, 'db> File<'a, 'db> {
         file.declare(bodies);
         file.capture(lowering);
         file
-    }
-
-    /// The module's body: the one no other surrounds.
-    fn module(&self) -> Option<usize> {
-        self.shapes
-            .iter()
-            .position(|shape| shape.scope == (0, u32::MAX))
     }
 
     fn declare(&mut self, bodies: &[MirBody]) {
@@ -311,7 +310,7 @@ impl<'a, 'db> File<'a, 'db> {
             }
         }
         // Another file reads an export at any time.
-        if let Some(module) = self.module() {
+        if let Some(module) = self.module {
             for name in &self.declared[module] {
                 let exported = lowering.exported.get(self.path);
                 if *name == "default" || exported.is_some_and(|names| names.contains(name)) {
@@ -319,43 +318,30 @@ impl<'a, 'db> File<'a, 'db> {
                 }
             }
         }
+        // A module-level name with one value, which is what `require` gave.
         let mut required = HashMap::new();
-        let mut writes: HashMap<(usize, &str), (usize, bool)> = HashMap::new();
+        let mut written_twice = HashSet::new();
         for operation in &self.mir.output.operations {
             if let MirOperationKind::Assign { place, value, .. } = &operation.kind
+                && Some(operation.body.0 as usize) == self.module
                 && let place = self.places[place]
                 && place.projections.is_empty()
                 && let Some((_, name)) = declared_name(&place.root)
+                && let import = self.required_value(lowering, value)
+                && required.insert(name, import).is_some()
             {
-                let function = matches!(value, MirValue::Closure { .. });
-                if Some(operation.body.0 as usize) == self.module()
-                    && let Some(import) = self.required_value(lowering, value)
-                {
-                    required.insert(name, import);
-                }
-                let (count, only_function) = writes
-                    .entry((operation.body.0 as usize, name))
-                    .or_insert((0, true));
-                *count += 1;
-                *only_function &= function;
+                written_twice.insert(name);
             }
         }
-        let module = self.module();
-        required.retain(|name, _| {
-            module.is_some_and(|module| {
-                writes
-                    .get(&(module, *name))
-                    .is_some_and(|(count, _)| *count == 1)
-                    && !shared.contains(&(module, (*name).to_string()))
-            })
-        });
-        self.required = required;
-        self.functions = writes
+        self.required = required
             .into_iter()
-            .filter(|((owner, name), (count, function))| {
-                *count == 1 && *function && !shared.contains(&(*owner, (*name).to_string()))
+            .filter(|(name, _)| {
+                let written_elsewhere = self
+                    .module
+                    .is_some_and(|module| shared.contains(&(module, (*name).to_string())));
+                !written_twice.contains(name) && !written_elsewhere
             })
-            .map(|(variable, _)| variable)
+            .filter_map(|(name, import)| Some((name, import?)))
             .collect();
         captured.extend(shared.iter().cloned());
         self.captured = captured;
@@ -405,7 +391,7 @@ impl<'a, 'db> File<'a, 'db> {
             return None;
         };
         let (callee, arguments) = self.calls.get(call)?;
-        let module = self.module()?;
+        let module = self.module?;
         let (module, false) = self.requested(lowering, module, callee, arguments)? else {
             return None;
         };
@@ -451,7 +437,7 @@ impl<'a, 'db> File<'a, 'db> {
     {
         match self.binding(body, name) {
             Binding::Import(import) => Some((import.module, import.name, true)),
-            Binding::Declared(owner) if Some(owner) == self.module() => {
+            Binding::Declared(owner) if Some(owner) == self.module => {
                 let (module, name) = self.required.get(name)?;
                 Some((*module, name, false))
             }
@@ -746,15 +732,14 @@ struct Body<'l, 'db, 'a> {
     blocks: Blocks,
     definitions: Definitions,
     cells: HashMap<String, Slot>,
-    /// Slots that hold an array or collection the program created, and slots
-    /// that hold one known function.
-    collections: HashSet<Slot>,
+    /// Slots that hold a function written in the body.
     closures: HashSet<Slot>,
     /// Reads of another file's exports, with their cells.
     loaded: Vec<(Slot, String)>,
     /// Property reads and writes, whose function id is known at the end.
     reads: Vec<PropertyRead>,
     writes: Vec<PropertyWrite>,
+    lengths: Vec<Length>,
     this: Slot,
     arguments: Option<Slot>,
     pos: Pos,
@@ -814,11 +799,11 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             blocks: Blocks::new(&terminators),
             definitions: Definitions::default(),
             cells: HashMap::new(),
-            collections: HashSet::new(),
             closures: HashSet::new(),
             loaded: Vec::new(),
             reads: Vec::new(),
             writes: Vec::new(),
+            lengths: Vec::new(),
             this: 0,
             arguments: None,
             pos: position(&body.span),
@@ -837,7 +822,8 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                     let slot = this.slot();
                     this.name(slot, &file.places[&place].root);
                     // Operation 0 of the first block is the body's entry.
-                    this.definitions.define(var, block, at + 1, slot);
+                    this.definitions
+                        .define(&this.blocks, var, block, at + 1, slot);
                     slots.insert(operation.id, slot);
                 }
             }
@@ -890,7 +876,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                     self.copy_maybe(held, slot);
                 }
                 let var = self.var(root);
-                self.definitions.define(var, 0, 0, held);
+                self.definitions.define(&self.blocks, var, 0, 0, held);
             }
         }
         self.out.param_types = vec![String::new()];
@@ -915,7 +901,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 self.name(array, root);
                 self.put_element(array, further);
                 let var = self.var(root);
-                self.definitions.define(var, 0, 0, array);
+                self.definitions.define(&self.blocks, var, 0, 0, array);
             }
             if uses_arguments {
                 let array = self.array();
@@ -1024,7 +1010,8 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             }
         }
         self.out.unsure.untracked = self.file.opaque[self.at].clone();
-        let opaque = !self.out.unsure.untracked.is_empty();
+        let opaque = |(_, construct): &(u32, String)| construct != JSX;
+        let opaque = self.out.unsure.untracked.iter().any(opaque);
         if opaque || self.file.shapes[self.at].generator {
             self.out.unsure.may = (0..self.out.stmts.len() as u32).collect();
         }
@@ -1032,6 +1019,9 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         self.lowering
             .loaded
             .extend(self.loaded.into_iter().map(|(slot, cell)| (id, slot, cell)));
+        self.lowering
+            .lengths
+            .extend(self.lengths.into_iter().map(|length| (id, length)));
         self.lowering
             .reads
             .extend(self.reads.into_iter().map(|read| PropertyRead {
@@ -1116,7 +1106,6 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
     fn array(&mut self) -> Slot {
         let array = self.slot();
         self.push(StmtKind::Alloc { dst: array });
-        self.collections.insert(array);
         array
     }
 
@@ -1215,11 +1204,17 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         self.cell(format!("{}.{name}", self.file.names[owner]))
     }
 
-    /// The cell of the file's own CommonJS exports object.
+    /// The cell of the file's own CommonJS exports object, which exists from
+    /// the start.
     fn own_exports(&mut self) -> Slot {
         let name = format!("{}#*", self.file.path);
-        self.lowering.exports.insert(name.clone());
-        self.cell(name)
+        let created = self.cells.contains_key(&name);
+        let cell = self.cell(name);
+        if !created {
+            let object = Operand::Slot(self.array());
+            self.put(Operand::Slot(cell), vec![Step::Deref], object);
+        }
+        cell
     }
 
     /// The value of a cell another scanned file writes, if it does.
@@ -1236,10 +1231,6 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
     fn share(&mut self, name: &str, value: Slot) {
         if self.file.captured.contains(&(self.at, name.to_string())) {
             let cell = self.variable_cell(self.at, name);
-            if name == "default" {
-                let name = self.out.globals[&cell].clone();
-                self.lowering.exports.insert(name);
-            }
             self.push(StmtKind::Store {
                 target: Operand::Slot(cell),
                 path: vec![Step::Deref],
@@ -1256,7 +1247,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             && let Some(path) = import.module.file
             && self.lowering.exported.contains_key(path)
         {
-            return self.loaded(format!("{path}#<module>.default"));
+            return self.declaration(path, "default");
         }
         let module = self.module(import.module, import.name == "*");
         if matches!(import.name, "*" | "default") {
@@ -1267,8 +1258,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
 
     /// The variable another scanned file declares.
     fn declaration(&mut self, path: &str, name: &str) -> Operand {
-        let cell = self.cell(format!("{path}#<module>.{name}"));
-        self.load(Operand::Slot(cell), Step::Deref)
+        self.loaded(format!("{path}#<module>.{name}"))
     }
 
     /// What loading a module gives: for a scanned file its CommonJS exports
@@ -1355,13 +1345,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             Binding::Declared(owner) => {
                 let name = if name == "super" { "this" } else { name };
                 let cell = self.variable_cell(owner, name);
-                let value = self.load(Operand::Slot(cell), Step::Deref);
-                if let Operand::Slot(value) = value
-                    && file.functions.contains(&(owner, name))
-                {
-                    self.closures.insert(value);
-                }
-                value
+                self.load(Operand::Slot(cell), Step::Deref)
             }
             Binding::Import(import) => self.import(import),
             Binding::Exports => {
@@ -1435,26 +1419,17 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         if base == NOTHING {
             return NOTHING;
         }
+        if matches!(projection, PlaceProjection::Property(name) if name == "length") {
+            let (object, dst) = (self.slot(), self.slot());
+            self.lengths.push((base, object, dst, self.pos));
+            return Operand::Slot(dst);
+        }
         let (step, certain) = self.step(projection);
         if step == Step::Settled {
             let dst = self.slot();
             self.push(StmtKind::Load { dst, base, step });
             // Awaiting anything but a promise gives the thing itself.
             self.copy(dst, base);
-            return Operand::Slot(dst);
-        }
-        if matches!(projection, PlaceProjection::Property(name) if name == "length") {
-            let dst = self.slot();
-            self.maybe(StmtKind::Call {
-                dst: Some(dst),
-                callees: Vec::new(),
-                algorithm: Algorithm::Static,
-                builtin: Some(OWN_PROPERTY.to_string()),
-                closure: None,
-                args: vec![base],
-                mode: CallMode::Call,
-                interface: Some("length".to_string()),
-            });
             return Operand::Slot(dst);
         }
         let object = self.load(base, Step::Deref);
@@ -1582,13 +1557,8 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         match value {
             MirValue::Place(place) => {
                 let src = self.read(*place);
-                if let Operand::Slot(src) = src {
-                    if self.collections.contains(&src) {
-                        self.collections.insert(dst);
-                    }
-                    if self.closures.contains(&src) {
-                        self.closures.insert(dst);
-                    }
+                if src.slot().is_some_and(|slot| self.closures.contains(&slot)) {
+                    self.closures.insert(dst);
                 }
                 self.copy(dst, src);
             }
@@ -1606,9 +1576,6 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             }
             MirValue::Aggregate { kind, fields } => {
                 self.push(StmtKind::Alloc { dst });
-                if *kind == MirAggregateKind::Array {
-                    self.collections.insert(dst);
-                }
                 for field in fields {
                     self.member(dst, *kind, field.name.as_deref(), &field.value);
                 }
@@ -1821,11 +1788,6 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 format!("{kind}:{}", external.name)
             })
             .or_else(|| method.map(|method| format!("member:{method}")));
-        if creates && args.len() == 1 && external.is_some() && creates_empty(model.as_deref()) {
-            self.push(StmtKind::Alloc { dst });
-            self.collections.insert(dst);
-            return;
-        }
         if self.platform_call(
             &mut targets,
             model.as_deref(),
@@ -2044,9 +2006,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         // the program is seen to create.
         let certain = match external {
             Some(external) => external.certain,
-            None => args[0]
-                .slot()
-                .is_some_and(|receiver| self.collections.contains(&receiver)),
+            None => false,
         };
         self.apply(model, &[], args, dst);
         certain && !targets.open
@@ -2056,9 +2016,6 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
     fn apply(&mut self, model: &Method, callbacks: &[&str], args: &[Operand], dst: Slot) {
         if model.allocate.is_some() {
             self.push(StmtKind::Alloc { dst });
-            if model.allocate.as_deref() != Some("promise") {
-                self.collections.insert(dst);
-            }
         }
         let mut results = Vec::new();
         for call in &model.calls {
@@ -2114,31 +2071,6 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 }
             }
         }
-        match model.operation {
-            Some(Operation::ArrayCopy) => {
-                let value = self.token("$this.$elements", args, &results, dst);
-                self.put(Operand::Slot(dst), element, value);
-            }
-            Some(Operation::Concat) => {
-                for value in args.iter().skip(1) {
-                    let part = self.element(*value);
-                    self.put(Operand::Slot(dst), element.clone(), *value);
-                    self.put(Operand::Slot(dst), element.clone(), part);
-                }
-            }
-            Some(Operation::PromiseAll) => {
-                let promise = self.element(args.get(1).copied().unwrap_or(NOTHING));
-                let value = self.part(promise, &PlaceProjection::AwaitResult);
-                let path = vec![Step::Settled, Step::Deref, Step::Elem];
-                self.put(Operand::Slot(dst), path, value);
-            }
-            Some(Operation::PromiseRace) => {
-                let promise = self.element(args.get(1).copied().unwrap_or(NOTHING));
-                let value = self.part(promise, &PlaceProjection::AwaitResult);
-                self.put(Operand::Slot(dst), vec![Step::Settled], value);
-            }
-            _ => {}
-        }
         for value in &model.returns {
             if value != "$result"
                 && let Operand::Slot(value) = self.token(value, args, &results, dst)
@@ -2193,19 +2125,6 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
     }
 }
 
-/// Whether a constructor of the platform gives an empty collection.
-fn creates_empty(name: Option<&str>) -> bool {
-    platform::embedded().is_some_and(|platform| {
-        platform.methods.iter().any(|method| {
-            method.allocate.as_deref() == Some("collection")
-                && method
-                    .names
-                    .iter()
-                    .any(|known| Some(known.as_str()) == name)
-        })
-    })
-}
-
 /// The platform model's method when its whole effect is translated.
 fn modelled<'p>(platform: &'p platform::Platform, name: &str) -> Option<&'p Method> {
     let model = platform
@@ -2214,14 +2133,7 @@ fn modelled<'p>(platform: &'p platform::Platform, name: &str) -> Option<&'p Meth
         .find(|method| method.names.iter().any(|known| known == name))?;
     let operation = matches!(
         model.operation,
-        None | Some(
-            Operation::Reduce
-                | Operation::ArrayMutation
-                | Operation::ArrayCopy
-                | Operation::Concat
-                | Operation::PromiseAll
-                | Operation::PromiseRace
-        )
+        None | Some(Operation::Reduce | Operation::ArrayMutation)
     );
     // The model leaves out what a callback gets or an object holds as text.
     let calls = model.calls.iter().all(|call| {

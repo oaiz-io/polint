@@ -5,10 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use oxc_ast::ast::{
-    ArrowFunctionExpression, CallExpression, Class, ClassElement, Expression, FormalParameters,
-    Function, IdentifierReference, ImportExpression, MethodDefinitionKind, NewExpression,
-    ObjectProperty, Program, PropertyKey, PropertyKind, Statement, TSType, TSTypeName,
-    TaggedTemplateExpression, VariableDeclaration,
+    ArrowFunctionExpression, AssignmentExpression, CallExpression, Class, ClassElement, Expression,
+    FormalParameters, Function, IdentifierReference, ImportExpression, MethodDefinitionKind,
+    NewExpression, ObjectProperty, Program, PropertyKey, PropertyKind, Statement, TSType,
+    TSTypeName, TaggedTemplateExpression, UpdateExpression, VariableDeclaration,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::ScopeFlags;
@@ -332,6 +332,25 @@ impl<'a> Visit<'a> for Reader<'_> {
         self.call(import.span);
         walk::walk_import_expression(self, import);
     }
+}
+
+/// Whether an expression assigns a variable while it is evaluated. A value read
+/// before it is then not what the variable holds afterwards.
+pub(super) fn assigns(expression: &Expression<'_>) -> bool {
+    struct Assigns(bool);
+    impl<'a> Visit<'a> for Assigns {
+        fn visit_function(&mut self, _: &Function<'a>, _: ScopeFlags) {}
+        fn visit_arrow_function_expression(&mut self, _: &ArrowFunctionExpression<'a>) {}
+        fn visit_assignment_expression(&mut self, _: &AssignmentExpression<'a>) {
+            self.0 = true;
+        }
+        fn visit_update_expression(&mut self, _: &UpdateExpression<'a>) {
+            self.0 = true;
+        }
+    }
+    let mut found = Assigns(false);
+    found.visit_expression(expression);
+    found.0
 }
 
 /// The names `var` declares anywhere in a function, which exist from its start.

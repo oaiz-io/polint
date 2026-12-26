@@ -284,9 +284,8 @@ type SummaryKey = (FnId, Entry);
 /// The most times one summary is recomputed in a query.
 const MAX_RECOMPUTES: u32 = 64;
 
-/// The builtin that reads the property its `interface` names, when the property
-/// itself is tracked and not only the whole value.
-pub(crate) const OWN_PROPERTY: &str = "own property";
+/// The construct of a sink that was reached by a path that cannot be rebuilt.
+pub(crate) const NO_PATH: &str = "a flow whose path is not known";
 
 /// Field steps a summary's entry path keeps.
 const MAX_ENTRY_FIELDS: usize = 1;
@@ -1428,18 +1427,6 @@ impl<'p> Solver<'p> {
                     Origin::Move { from: fact, stmt },
                 ));
             }
-            // The property the call names, unlike a load of it, is not part of
-            // a value that is tracked as a whole: text has a length of its own.
-            if builtin == OWN_PROPERTY
-                && let (Some(dst), Some(name)) = (dst, interface)
-                && let Some(field) = program.known_symbol(name)
-                && let Some(rest) = fact.path.strip(&[Step::Deref, Step::Field(field)])
-            {
-                derived.push((
-                    Fact::new(*dst, Path::limited(rest.iter().copied(), k)),
-                    Origin::Move { from: fact, stmt },
-                ));
-            }
             if builtin == "copy"
                 && position == Some(1)
                 && let Some(Operand::Slot(target)) = args.first()
@@ -1880,6 +1867,7 @@ impl<'p> Solver<'p> {
             }
         }
         let mut reported: BTreeSet<(FnId, u32, usize)> = BTreeSet::new();
+        let mut pathless = BTreeSet::new();
         for frame in top_frames.values().copied() {
             let function = self.frames[frame].function;
             for hit in self.frames[frame].hits.clone() {
@@ -1890,6 +1878,8 @@ impl<'p> Solver<'p> {
                 if let Some(flow) = self.top_flow(frame, hit) {
                     reported.insert(site);
                     output.flows.push(flow);
+                } else {
+                    pathless.insert(site);
                 }
             }
         }
@@ -1904,7 +1894,20 @@ impl<'p> Solver<'p> {
                 if let Some(flow) = self.summary_flow(key, hit, &entered) {
                     reported.insert(site);
                     output.flows.push(flow);
+                } else {
+                    pathless.insert(site);
                 }
+            }
+        }
+        // A strict program's sink that was reached is never left out in silence.
+        if self.program.strict {
+            for (function, stmt, _) in pathless.difference(&reported) {
+                let function = self.program.function(*function);
+                output.unknowns.insert(Unknown::UntrackedValue {
+                    function: function.name.clone(),
+                    line: function.stmts[*stmt as usize].pos.line,
+                    construct: NO_PATH.to_string(),
+                });
             }
         }
     }
@@ -2258,6 +2261,9 @@ impl<'p> Solver<'p> {
                 .iter()
                 .position(|candidate| *candidate == Some(global))
                 .map(|slot| Fact::new(slot as Slot, path))
+                // A body can use the global a callee wrote: its own slot then
+                // has the taint from the global, not the other way round.
+                .filter(|fact| !self.program.strict || self.holds(frame, *fact))
                 .or_else(|| {
                     self.frames[frame]
                         .global_writes

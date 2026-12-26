@@ -174,7 +174,7 @@ export function a(){[input()].some((v)=>{exec(v);return true;});}
 export function a(){const r=[input()].reduce((p,v)=>p+v,""); exec(r);}
 === callback: flatMap | flow | conservative
 export function a(){const r=[input()].flatMap((v)=>[v]); exec(r[0]);}
-=== callback: named | flow | conservative
+=== callback: named | flow | conservative, open
 function f(v:string){exec(v);} export function a(){[input()].forEach(f);}
 === callback: index | no flow | none
 export function a(){[input()].forEach((v,i)=>{exec("x"+i);});}
@@ -186,7 +186,7 @@ async function g(){return input();} export function a(){g().then((v)=>v+"x").the
 async function g(){return input();} export async function a(){const x=await g().then((v)=>v+"x"); exec(x);}
 === callback: resolve then | flow | conservative
 export function a(){Promise.resolve(input()).then((v)=>{exec(v);});}
-=== callback: Promise.all | may flow | conservative
+=== callback: Promise.all | may flow | conservative, open
 async function g(){return input();} export async function a(){const [x]=await Promise.all([g()]); exec(x);}
 === callback: catch | may flow | none, open
 async function g(){throw input();} export function a(){g().catch((e)=>{exec(e);});}
@@ -294,9 +294,9 @@ export function a(){let s=input(); s+="x"; exec(s);}
 export function a(){const s="a" /* c */ + input(); exec(s);}
 === exported var | flow | conservative
 export let saved=""; export function a(){saved=input();} export function b(){exec(saved);}
-=== enum value | no flow | none
+=== enum value | no flow | none, open
 enum E{A="ls"} export function a(){exec(E.A);}
-=== enum initializer | flow | conservative
+=== enum initializer | flow | none, open
 const enum X{} enum E{A=input() as any} export function a(){exec(E.A as any);}
 === object rest | flow | conservative
 export function a(){const {x,...r}={x:"",c:input()}; exec(r.c);}
@@ -646,9 +646,9 @@ export function a(){let o:any; try{o=JSON.parse(input());}catch(e){return;} exec
 import {readFile} from "fs/promises"; async function g(){return input();} export function a(){return g().then(x=>x.trim()).then(y=>exec(y)).catch(()=>{});}
 === await in loop | flow | conservative, open
 async function g(x:string){return x;} export async function a(){const out=[]; for(const x of [input()]) out.push(await g(x)); exec(out[0]);}
-=== await all map | flow | conservative
+=== await all map | flow | conservative, open
 async function g(x:string){return x+"!";} export async function a(){const r=await Promise.all([input()].map(g)); exec(r[0]);}
-=== await all map arrow | flow | conservative
+=== await all map arrow | flow | conservative, open
 async function g(x:string){return x+"!";} export async function a(){const r=await Promise.all([input()].map(async(x)=>{const y=await g(x); return {y};})); exec(r[0].y);}
 === allSettled | may flow | conservative, open
 async function g(x:string){return x;} export async function a(){const r:any=await Promise.allSettled([g(input())]); exec(r[0].value);}
@@ -930,3 +930,19 @@ import {clean} from "some-package"; async function w(s:string){return clean(s);}
 async function w(s:string){return s;} export async function a(){exec(await w(input()));}
 === parameter written back | flow | conservative
 function w(o:any,s:string){o.c=s;} export function a(){const o:any={}; w(o,input()); exec(o.c);}
+=== kept compound | no flow | none
+export function a(){let s="x"; s+=(s=input(),"y"); exec(s);}
+=== kept argument | flow | exact
+function r(p:string,q:string){exec(p);} export function a(){let x=input(); r(x,x="ls");}
+=== kept operand | flow | exact
+export function a(){let x=input(); exec(x+(x="ls"));}
+=== kept array | flow | conservative
+export function a(){let x=input(); const [p]=[x,x="ls"]; exec(p);}
+=== kept template | flow | exact
+export function a(){let x=input(); exec(`${x} ${x="ls"}`);}
+=== kept constant | no flow | none
+function r(p:string,q:string){exec(p);} export function a(){let x="ls"; r(x,x=input());}
+=== callback writes outer | flow | conservative
+export function a(){const x=[input()]; let s="x"; x.forEach((v)=>{s=v;}); exec(s);}
+=== helper writes module variable | flow | conservative
+let s="x"; function put(v:string){s=v;} export function a(){put(input()); exec(s);}

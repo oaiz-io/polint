@@ -360,6 +360,9 @@ no tracked value leaves the program. Test a rule on a flow you know.
   unknown key.
 - `throw`, `yield`, `new Promise`, `.call`, `.apply` and `.bind` are reported, not
   followed.
+- `length` is a number, unless the program writes a property of that name.
+  An `enum` member is a value of unknown origin.
+- A function that holds a tracked value and JSX is an `UntrackedValue`.
 - A function the program exports and also calls counts as called only there. A
   scan of a library therefore misses what its users pass.
 - `untracked(FlowValueKind::Number)` and the other kinds have no effect: there are

@@ -5,7 +5,7 @@
 //! copies each of them; it is made when a use first asks for it, so a body with
 //! many joins pays only for the variables that change across them.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::analysis_neutral::mir_body::{JumpKind, MirBlock, MirTerminatorKind};
 use crate::analysis_neutral::taint::ir::Slot;
@@ -263,6 +263,7 @@ fn successors(
     }
 }
 
+/// An assignment: its block, its operation there, and the slot it fills.
 #[derive(Clone, Copy, Debug)]
 struct Definition {
     block: usize,
@@ -288,19 +289,34 @@ struct Join {
 /// Every assignment of every variable of a body.
 #[derive(Default)]
 pub(super) struct Definitions {
-    vars: Vec<Vec<Definition>>,
+    /// A variable's only assignment, or none for one with several.
+    only: HashMap<Var, Option<Definition>>,
+    /// The assignments of each variable in each run, by position there: the
+    /// block's, then the operation's.
+    in_run: HashMap<(Var, usize), BTreeMap<(usize, usize), Slot>>,
     joins: HashMap<(Var, usize), Slot>,
     pending: Vec<Join>,
 }
 
 impl Definitions {
-    /// Records that `var` gets `slot` at operation `at` of `block`. Operations
-    /// are recorded in block and operation order.
-    pub(super) fn define(&mut self, var: Var, block: usize, at: usize, slot: Slot) {
-        if self.vars.len() <= var {
-            self.vars.resize_with(var + 1, Vec::new);
-        }
-        self.vars[var].push(Definition { block, at, slot });
+    /// Records that `var` gets `slot` at operation `at` of `block`.
+    pub(super) fn define(
+        &mut self,
+        blocks: &Blocks,
+        var: Var,
+        block: usize,
+        at: usize,
+        slot: Slot,
+    ) {
+        self.only
+            .entry(var)
+            .and_modify(|only| *only = None)
+            .or_insert(Some(Definition { block, at, slot }));
+        let (run, position) = blocks.run[block];
+        self.in_run
+            .entry((var, run))
+            .or_default()
+            .insert((position, at), slot);
     }
 
     /// The slot holding `var` before operation `at` of `block`; `fresh` makes a
@@ -313,10 +329,10 @@ impl Definitions {
         at: usize,
         fresh: &mut impl FnMut() -> Slot,
     ) -> Reaching {
-        let Some(definitions) = self.vars.get(var).filter(|found| !found.is_empty()) else {
+        let Some(only) = self.only.get(&var) else {
             return Reaching::Undefined;
         };
-        if let [only] = definitions.as_slice()
+        if let Some(only) = only
             && (blocks.dominates(only.block, block) || (only.block == block && only.at < at))
         {
             return Reaching::Slot(only.slot);
@@ -324,15 +340,12 @@ impl Definitions {
         let (mut run, mut position) = blocks.run[block];
         let mut at = at;
         loop {
-            let last = definitions
-                .iter()
-                .filter(|definition| {
-                    let (other, there) = blocks.run[definition.block];
-                    other == run && (there < position || (there == position && definition.at < at))
-                })
-                .max_by_key(|definition| (blocks.run[definition.block].1, definition.at));
-            if let Some(last) = last {
-                return Reaching::Slot(last.slot);
+            let before = self
+                .in_run
+                .get(&(var, run))
+                .and_then(|definitions| definitions.range(..(position, at)).next_back());
+            if let Some((_, slot)) = before {
+                return Reaching::Slot(*slot);
             }
             let head = blocks.heads[run];
             if let Some(before) = blocks.only_before(head) {
