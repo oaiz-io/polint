@@ -136,12 +136,14 @@ fn every_program_gets_its_answer_and_no_flow_is_lost_in_silence() {
                 "no flow" => answer.flows.is_empty(),
                 truth => panic!("unknown truth `{truth}`"),
             };
-            let detail = answer.flows.first().map(detail);
-            let expected = program.detail.is_none() || program.detail == detail.as_deref();
+            let detail = answer.flows.first().map(detail).unwrap_or_default();
+            let expected = program.detail.is_none_or(|expected| expected == detail);
             (summary != program.answer || !honest || !expected).then(|| {
                 format!(
-                    "{}: expected {} {:?}, got {summary} {detail:?}",
-                    program.name, program.answer, program.detail
+                    "{}: expected {} {}, got {summary} {detail}",
+                    program.name,
+                    program.answer,
+                    program.detail.unwrap_or_default()
                 )
             })
         })
@@ -708,7 +710,7 @@ fn only_a_strict_programs_added_bodies_are_left_out_of_a_path() {
         program.strict = strict;
         for file in ["app.go", ""] {
             program.add(FlowFunction {
-                name: format!("body in {file:?}"),
+                name: format!("body of {file}"),
                 file: file.to_string(),
                 ..FlowFunction::default()
             });
