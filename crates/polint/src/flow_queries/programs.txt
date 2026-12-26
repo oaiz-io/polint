@@ -272,7 +272,7 @@ class A{#c:string; constructor(c:string){this.#c=c;} get c(){return this.#c;}} e
 class A{_c=""; set c(v:string){this._c=v+"x";} run(){exec(this._c);}} export function a(){const x=new A(); x.c=input(); x.run();}
 === computed key object | flow | conservative
 export function a(k:string){const o:any={[k]:{a:input()}}; exec(o.x.a);}
-=== key name for in | flow | conservative
+=== computed key: name for in | flow | conservative
 export function a(){const o:any={}; o[input()]=1; for(const k in o) exec(k);}
 === map alias write | flow | conservative
 export function a(id:string){const m:any={}; const s:any={}; m[id]=s; m[id].c=input(); exec(s.c);}
@@ -1108,7 +1108,7 @@ const k = "title"; const o: any = { get [k]() { return input(); } }; const a = o
 === getter: two classes | flow | conservative, open | argument 0, line 4 into the caller
 class A { get title() { return input(); } } class B { get title() { return "ls"; } }
 exec(new A().title);
-=== setter shared | flow | conservative
+=== setter: shared | flow | conservative
 let held: any; class A { set title(v: any) { held = v; } } class B { set title(v: any) {} }
 new A().title = input(); exec(held);
 === getter: spread | flow | conservative, open
@@ -1155,3 +1155,33 @@ exec(job.name);
 === flow into spread arguments | flow | conservative | argument 0
 const all: any[] = [input()];
 (exec as any)(...all);
+=== computed key: stored by name | flow | none, open
+const o: any = {}, b: any = {}, k = "item"; function fill(t: any, v: any) { t.item = v; }
+fill(b, o); b[k].x = input(); exec(o.x);
+=== computed key: stored by key | flow | none, open
+const o: any = {}, b: any = {}, k = "item"; function fill(t: any, v: any) { t[k] = v; }
+fill(b, o); b.item.x = input(); exec(o.x);
+=== computed key: stored by constructor | flow | none, open
+class Box { item: any; constructor(v: any) { this.item = v; } }
+const o: any = {}, k = "item"; const b: any = new Box(o); b[k].x = input(); exec(o.x);
+=== computed key: constructor computed | flow | none, open
+class Box { [k: string]: any; constructor(name: string, v: any) { this[name] = v; } }
+const o: any = {}; const b: any = new Box("item", o); b.item.x = input(); exec(o.x);
+=== computed key: other name | no flow | none
+const o: any = {}, b: any = { other: {} }; function fill(t: any, v: any) { t.item = v; }
+fill(b, o); b.other.x = input(); exec(o.x);
+=== setter: then edit | flow | none, open
+function auth(r: any, u: any) { r.user = u; } function edit(r: any) { r.user.cmd = input(); }
+const u: any = {}, r: any = {}; auth(r, u); edit(r); exec(u.cmd);
+=== setter: then method | flow | none, open
+class Node1 { parent: any; up() { this.parent.cmd = input(); } }
+function link(c: any, p: any) { c.parent = p; }
+const p: any = {}, c = new Node1(); link(c, p); c.up(); exec(p.cmd);
+=== setter: element | flow | none, open
+function add(r: any, u: any) { r.list.push(u); } function edit(r: any) { r.list[0].cmd = input(); }
+const u: any = {}, r: any = { list: [] }; add(r, u); edit(r); exec(u.cmd);
+=== read: through map | flow | conservative
+function get(o: any) { return o; } const p = get({ x: input() }); exec([p].map((x: any) => x)[0].x);
+=== read: message | no flow | none
+function names(list: any[]) { return list.map((one) => one.name).join(", "); }
+const given: any = { v: input() }; const text = `known: ${names([{ name: "a" }])}`; exec(text);

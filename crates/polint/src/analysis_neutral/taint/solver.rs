@@ -609,6 +609,8 @@ pub(crate) struct Solver<'p> {
     parts_used: FxHashMap<Shared, PartsUsed>,
     /// The facts on globals that every user of the global has.
     delivered: FxHashSet<(u32, Path)>,
+    /// Source facts of which it is only possible that the query means them.
+    possible: FxHashSet<(FnId, Fact)>,
     /// Where each body first mentions its slots.
     mentions: FxHashMap<FnId, FxHashMap<Slot, Pos>>,
 }
@@ -655,8 +657,9 @@ impl PartsUsed {
     }
 }
 
-/// A fact to close over, and whether a callee wrote it below the slot.
-type Arrival = (Fact, bool);
+/// A fact to close over, and the line of the call whose callee wrote it below
+/// the slot.
+type Arrival = (Fact, Option<u32>);
 
 impl<'p> Solver<'p> {
     pub(crate) fn new(
@@ -693,6 +696,7 @@ impl<'p> Solver<'p> {
             batch: 0,
             parts_used: FxHashMap::default(),
             delivered: FxHashSet::default(),
+            possible: FxHashSet::default(),
             mentions: FxHashMap::default(),
         };
         solver.matches = solver.match_calls(models);
@@ -804,6 +808,7 @@ impl<'p> Solver<'p> {
     pub(crate) fn run(mut self) -> QueryOutput {
         let mut top_frames: BTreeMap<FnId, usize> = BTreeMap::new();
         let mut pending: VecDeque<(usize, Vec<Arrival>, usize)> = VecDeque::new();
+        self.possible = self.possible_callbacks();
         for (function, facts) in self.seeds() {
             let frame = self.new_frame(function);
             top_frames.insert(function, frame);
@@ -814,7 +819,7 @@ impl<'p> Solver<'p> {
                         .start
                         .push((fact, Origin::Source(source), 0));
                     self.frames[frame].seeded.insert(fact);
-                    fresh.push((fact, false));
+                    fresh.push((fact, None));
                 }
             }
             pending.push_back((frame, fresh, 0));
@@ -875,13 +880,22 @@ impl<'p> Solver<'p> {
                             created
                         }
                     };
+                    let stmts = &self.program.function(target).stmts;
                     let mut fresh = Vec::new();
                     for (fact, origin) in facts {
                         if self.frames[target_frame].facts.insert(fact) {
                             self.frames[target_frame]
                                 .start
                                 .push((fact, origin, depth as u32 + 1));
-                            fresh.push((fact, matches!(exit, Exit::Param(..))));
+                            let written = match origin {
+                                Origin::ReturnedFrom {
+                                    exit: Exit::Param(..),
+                                    stmt,
+                                    ..
+                                } => Some(stmts[stmt as usize].pos.line),
+                                _ => None,
+                            };
+                            fresh.push((fact, written));
                         }
                     }
                     if !fresh.is_empty() {
@@ -1183,6 +1197,35 @@ impl<'p> Solver<'p> {
             facts.dedup_by_key(|(fact, _)| *fact);
         }
         seeds
+    }
+
+    /// The callback parameters of which it is only possible that the query's
+    /// function calls them: a spread can move the callback, the argument can
+    /// hold another one, or the call can be to another function.
+    fn possible_callbacks(&self) -> FxHashSet<(FnId, Fact)> {
+        let mut possible = FxHashSet::default();
+        let mut certain = FxHashSet::default();
+        for ((id, stmt), call) in &self.matches {
+            for source in &call.sources {
+                let SourceSpec::CallbackParameter { argument, .. } = &self.query.sources[*source]
+                else {
+                    continue;
+                };
+                let function = self.program.function(*id);
+                let position = argument.saturating_add(u16::from(self.program.strict));
+                let spread = function.call_shape(*stmt).spread;
+                let moved = spread.is_some_and(|first| position >= first);
+                let open = spread.is_none() && function.unsure.may.contains(stmt);
+                let facts = self.call_source_facts(*id, *stmt, *source);
+                if moved || open || facts.len() > 1 {
+                    possible.extend(facts);
+                } else {
+                    certain.extend(facts);
+                }
+            }
+        }
+        possible.retain(|fact| !certain.contains(fact));
+        possible
     }
 
     /// The facts a call-matched source seeds at one call.
@@ -1584,8 +1627,9 @@ impl<'p> Solver<'p> {
         // Written facts that another fact of the slot covers.
         let mut covered: FxHashMap<Fact, u32> = FxHashMap::default();
         for (fact, written) in &start {
-            if *written {
-                self.write_to_results(frame, function_id, *fact, None, 0);
+            if let Some(line) = *written {
+                self.write_to_results(frame, function_id, *fact, None, line);
+                self.write_below_arguments(frame, function_id, *fact, line);
             }
         }
         let mut work: VecDeque<Fact> = start.into_iter().map(|(fact, _)| fact).collect();
@@ -1752,11 +1796,6 @@ impl<'p> Solver<'p> {
             if Some(*stmt) == by || shape.translated {
                 continue;
             }
-            let line = if line == 0 {
-                function.stmts[*stmt as usize].pos.line
-            } else {
-                line
-            };
             let kept = callees.iter().any(|callee| {
                 let Callee::Body(target) = callee else {
                     return false;
@@ -1835,7 +1874,7 @@ impl<'p> Solver<'p> {
                 };
                 let callee = self.program.function(*target);
                 let mut parameters = function.parameters_of(*stmt, *position, callee);
-                parameters.any(|position| self.index.stored.contains(&(*target, position, at)))
+                parameters.any(|position| self.index.stores_at(*target, position, at))
             });
             if stored {
                 self.frames[frame].lose(SHARED_OBJECT, line);
@@ -2217,7 +2256,7 @@ impl<'p> Solver<'p> {
         {
             self.frames[frame].facts.insert(fact);
             self.stack.push(key);
-            self.close(frame, vec![(fact, false)], false);
+            self.close(frame, vec![(fact, None)], false);
             self.stack.pop();
         }
         let exits = std::mem::take(&mut self.frames[frame].exits);
@@ -2339,7 +2378,7 @@ impl<'p> Solver<'p> {
                     if let Some(origins) = self.frames[traced].origins.as_mut() {
                         origins.insert(fact, (origin, depth));
                     }
-                    facts.push((fact, false));
+                    facts.push((fact, None));
                 }
             }
             self.close(traced, facts, true);
@@ -2368,7 +2407,7 @@ impl<'p> Solver<'p> {
         if let Some(origins) = self.frames[traced].origins.as_mut() {
             origins.insert(fact, (Origin::Entry, 0));
         }
-        self.close(traced, vec![(fact, false)], false);
+        self.close(traced, vec![(fact, None)], false);
         self.tracing = tracing;
         Some(traced)
     }
@@ -2741,6 +2780,9 @@ impl<'p> Solver<'p> {
             return Precision::Exact;
         }
         let id = self.frames[frame].function;
+        if self.possible.contains(&(id, source)) {
+            return Precision::Conservative;
+        }
         let function = self.program.function(id);
         let results = &self.index.bodies[id as usize].results;
         match results[source.slot as usize].first() {

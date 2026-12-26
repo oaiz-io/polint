@@ -735,3 +735,69 @@ fn only_a_strict_programs_added_bodies_are_left_out_of_a_path() {
         assert_eq!(flow.steps.len(), steps, "strict: {strict}");
     }
 }
+
+#[test]
+fn a_callback_a_spread_can_move_is_only_a_possible_source() {
+    for (arguments, precision) in [
+        ("(a: any) => exec(a), 1", "exact"),
+        ("...[() => {}], (a: any) => exec(a)", "conservative, open"),
+        ("...outside, (a: any) => exec(a)", "conservative, open"),
+        ("(a: any) => exec(a), ...outside", "exact"),
+        (
+            "outside ? (a: any) => exec(a) : (b: any) => exec(b)",
+            "conservative",
+        ),
+    ] {
+        let answer = ask(
+            &[(
+                "app.ts".to_string(),
+                format!(
+                    "{HEAD}declare function load(done: any, more?: any): void;\nload({arguments});\n"
+                ),
+            )],
+            FlowSource::callback_parameter("load", 0, 0),
+            FlowSink::model("exec"),
+        );
+        assert_eq!(summary(&answer), precision, "{arguments}");
+    }
+}
+
+#[test]
+fn a_method_of_a_process_value_has_it_as_receiver() {
+    let ask = |text: &str, source: FlowSource, sink: &str| -> Vec<Option<usize>> {
+        let text = format!(
+            "import {{ argv, env }} from \"node:process\";\n\
+             import * as fs from \"node:fs\";\n{HEAD}{text}\n"
+        );
+        let answer = ask(
+            &[("app.ts".to_string(), text)],
+            source,
+            FlowSink::call(sink),
+        );
+        answer.flows.iter().map(|flow| flow.sink_argument).collect()
+    };
+    let process = || FlowSource::model("process_input");
+    for (text, sink) in [
+        ("process.argv.slice(2);", "slice"),
+        ("const given = process.argv; given.slice(2);", "slice"),
+        ("argv.slice(2);", "slice"),
+        ("process.env.NAME!.trim();", "trim"),
+        ("env.NAME!.trim();", "trim"),
+        ("process.env.Path!.trim();", "trim"),
+    ] {
+        assert_eq!(ask(text, process(), sink), [Some(0)], "{text}");
+    }
+    let given = || FlowSource::call_result("input");
+    for (text, sink, argument) in [
+        ("process.argv.slice(input() as any);", "slice", 1),
+        (
+            "const given = process.argv; given.slice(input() as any);",
+            "slice",
+            1,
+        ),
+        ("fs.promises.readFile(input());", "readFile", 0),
+        ("fs.readFile(input(), () => {});", "readFile", 0),
+    ] {
+        assert_eq!(ask(text, given(), sink), [Some(argument)], "{text}");
+    }
+}

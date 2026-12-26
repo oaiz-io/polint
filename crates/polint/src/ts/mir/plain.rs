@@ -5,7 +5,7 @@
 //! A name is plain when everything the file binds or assigns to that name is,
 //! whatever its scope.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use oxc_ast::ast::{
     AssignmentExpression, AssignmentOperator, AssignmentTarget, BindingPattern, CallExpression,
@@ -15,6 +15,7 @@ use oxc_ast::ast::{
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::ScopeFlags;
+use oxc_span::Span;
 
 use super::lower::call_site_for_span;
 use crate::analysis_neutral::ids::CallSiteId;
@@ -75,37 +76,38 @@ pub(super) fn plain_receivers(program: &Program<'_>, source: &str) -> BTreeSet<C
         source,
         bound: BTreeMap::new(),
         calls: Vec::new(),
+        results: HashMap::new(),
     };
     reader.visit_program(program);
     let Reader { bound, calls, .. } = reader;
-    let mut plain: BTreeSet<&str> = bound
-        .iter()
-        .filter(|(_, values)| values.iter().all(Option::is_some))
-        .map(|(name, _)| name.as_str())
-        .collect();
-    let holds = |needs: &BTreeSet<String>, plain: &BTreeSet<&str>| {
-        needs.iter().all(|name| plain.contains(name.as_str()))
-    };
-    loop {
-        let left: BTreeSet<&str> = plain
-            .iter()
-            .filter(|name| {
-                bound[**name]
-                    .iter()
-                    .flatten()
-                    .all(|needs| holds(needs, &plain))
-            })
-            .copied()
-            .collect();
-        if left.len() == plain.len() {
-            break;
+    // Who needs each name, and the names that can be any object.
+    let mut needed_by: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut work = Vec::new();
+    for (name, values) in &bound {
+        if values.iter().any(Option::is_none) {
+            work.push(name.as_str());
         }
-        plain = left;
+        for need in values.iter().flatten().flatten() {
+            needed_by.entry(need).or_default().push(name);
+            if !bound.contains_key(need) {
+                work.push(need);
+            }
+        }
+    }
+    let mut any = BTreeSet::new();
+    while let Some(name) = work.pop() {
+        if any.insert(name) {
+            work.extend(needed_by.get(name).into_iter().flatten());
+        }
     }
     calls
-        .into_iter()
-        .filter(|(_, needs)| holds(needs, &plain))
-        .map(|(site, _)| site)
+        .iter()
+        .filter(|(_, needs)| {
+            needs
+                .iter()
+                .all(|name| bound.contains_key(name) && !any.contains(name.as_str()))
+        })
+        .map(|(site, _)| *site)
         .collect()
 }
 
@@ -114,6 +116,8 @@ struct Reader<'s> {
     /// What the file gives each name.
     bound: BTreeMap<String, Vec<Needs>>,
     calls: Vec<(CallSiteId, BTreeSet<String>)>,
+    /// What each call's result needs, so that a chain of calls is read once.
+    results: HashMap<Span, Needs>,
 }
 
 impl Reader<'_> {
@@ -132,64 +136,74 @@ impl Reader<'_> {
     }
 }
 
-fn needs(expression: &Expression<'_>) -> Needs {
-    match expression.without_parentheses() {
-        Expression::StringLiteral(_)
-        | Expression::TemplateLiteral(_)
-        | Expression::RegExpLiteral(_)
-        | Expression::ArrayExpression(_)
-        | Expression::NumericLiteral(_)
-        | Expression::BooleanLiteral(_)
-        | Expression::BigIntLiteral(_)
-        | Expression::NullLiteral(_)
-        | Expression::BinaryExpression(_)
-        | Expression::UnaryExpression(_)
-        | Expression::UpdateExpression(_) => Some(BTreeSet::new()),
-        Expression::Identifier(name) if name.name == "undefined" => Some(BTreeSet::new()),
-        Expression::Identifier(name) => Some(BTreeSet::from([name.name.to_string()])),
-        Expression::TSAsExpression(cast) => {
-            plain_type(&cast.type_annotation).or_else(|| needs(&cast.expression))
+impl Reader<'_> {
+    fn needs(&mut self, expression: &Expression<'_>) -> Needs {
+        match expression.without_parentheses() {
+            Expression::StringLiteral(_)
+            | Expression::TemplateLiteral(_)
+            | Expression::RegExpLiteral(_)
+            | Expression::ArrayExpression(_)
+            | Expression::NumericLiteral(_)
+            | Expression::BooleanLiteral(_)
+            | Expression::BigIntLiteral(_)
+            | Expression::NullLiteral(_)
+            | Expression::BinaryExpression(_)
+            | Expression::UnaryExpression(_)
+            | Expression::UpdateExpression(_) => Some(BTreeSet::new()),
+            Expression::Identifier(name) if name.name == "undefined" => Some(BTreeSet::new()),
+            Expression::Identifier(name) => Some(BTreeSet::from([name.name.to_string()])),
+            Expression::TSAsExpression(cast) => {
+                plain_type(&cast.type_annotation).or_else(|| self.needs(&cast.expression))
+            }
+            Expression::TSTypeAssertion(cast) => {
+                plain_type(&cast.type_annotation).or_else(|| self.needs(&cast.expression))
+            }
+            Expression::TSNonNullExpression(inner) => self.needs(&inner.expression),
+            Expression::TSSatisfiesExpression(inner) => self.needs(&inner.expression),
+            Expression::LogicalExpression(logical) => {
+                both(self.needs(&logical.left), self.needs(&logical.right))
+            }
+            Expression::ConditionalExpression(choice) => both(
+                self.needs(&choice.consequent),
+                self.needs(&choice.alternate),
+            ),
+            Expression::CallExpression(call) => self.result_needs(call),
+            Expression::NewExpression(new) => match &new.callee {
+                Expression::Identifier(name) if PLAIN_FUNCTIONS.contains(&name.name.as_str()) => {
+                    Some(BTreeSet::new())
+                }
+                _ => None,
+            },
+            _ => None,
         }
-        Expression::TSTypeAssertion(cast) => {
-            plain_type(&cast.type_annotation).or_else(|| needs(&cast.expression))
+    }
+
+    fn result_needs(&mut self, call: &CallExpression<'_>) -> Needs {
+        if let Some(known) = self.results.get(&call.span) {
+            return known.clone();
         }
-        Expression::TSNonNullExpression(inner) => needs(&inner.expression),
-        Expression::TSSatisfiesExpression(inner) => needs(&inner.expression),
-        Expression::LogicalExpression(logical) => both(needs(&logical.left), needs(&logical.right)),
-        Expression::ConditionalExpression(choice) => {
-            both(needs(&choice.consequent), needs(&choice.alternate))
-        }
-        Expression::CallExpression(call) => result_needs(call),
-        Expression::NewExpression(new) => match &new.callee {
+        let needs = match call.callee.without_parentheses() {
             Expression::Identifier(name) if PLAIN_FUNCTIONS.contains(&name.name.as_str()) => {
                 Some(BTreeSet::new())
             }
+            Expression::StaticMemberExpression(member) => {
+                let method = member.property.name.as_str();
+                if let Expression::Identifier(object) = &member.object
+                    && PLAIN_MEMBERS
+                        .iter()
+                        .any(|(name, members)| object.name == *name && members.contains(&method))
+                {
+                    Some(BTreeSet::new())
+                } else if PLAIN_RESULTS.contains(&method) {
+                    self.needs(&member.object)
+                } else {
+                    None
+                }
+            }
             _ => None,
-        },
-        _ => None,
-    }
-}
-
-fn result_needs(call: &CallExpression<'_>) -> Needs {
-    match call.callee.without_parentheses() {
-        Expression::Identifier(name) if PLAIN_FUNCTIONS.contains(&name.name.as_str()) => {
-            Some(BTreeSet::new())
-        }
-        Expression::StaticMemberExpression(member) => {
-            let method = member.property.name.as_str();
-            if let Expression::Identifier(object) = &member.object
-                && PLAIN_MEMBERS
-                    .iter()
-                    .any(|(name, members)| object.name == *name && members.contains(&method))
-            {
-                return Some(BTreeSet::new());
-            }
-            if !PLAIN_RESULTS.contains(&method) {
-                return None;
-            }
-            needs(&member.object)
-        }
-        _ => None,
+        };
+        self.results.insert(call.span, needs.clone());
+        needs
     }
 }
 
@@ -236,7 +250,7 @@ fn plain_type(ty: &TSType<'_>) -> Needs {
 impl<'a> Visit<'a> for Reader<'_> {
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         if let Some(member) = call.callee.without_parentheses().as_member_expression()
-            && let Some(needs) = needs(member.object())
+            && let Some(needs) = self.needs(member.object())
         {
             let span = normalized_call_expression_span(self.source, call);
             self.calls.push((call_site_for_span(span), needs));
@@ -251,7 +265,7 @@ impl<'a> Visit<'a> for Reader<'_> {
             &declarator.init,
         ) {
             (Some(plain), _) => Some(plain),
-            (None, Some(value)) => needs(value),
+            (None, Some(value)) => self.needs(value),
             // Without a value the assignments say what it is.
             (None, None) => Some(BTreeSet::new()),
         };
@@ -285,7 +299,7 @@ impl<'a> Visit<'a> for Reader<'_> {
             AssignmentOperator::Assign
             | AssignmentOperator::LogicalOr
             | AssignmentOperator::LogicalAnd
-            | AssignmentOperator::LogicalNullish => needs(&assignment.right),
+            | AssignmentOperator::LogicalNullish => self.needs(&assignment.right),
             _ => Some(BTreeSet::new()),
         };
         self.assign(&assignment.left, value);
@@ -357,5 +371,45 @@ struct Assigned(Vec<String>);
 impl<'a> Visit<'a> for Assigned {
     fn visit_identifier_reference(&mut self, name: &oxc_ast::ast::IdentifierReference<'a>) {
         self.0.push(name.name.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::plain_receivers;
+    use crate::ts::parse::parse_ts_source;
+
+    fn plain(source: &str) -> usize {
+        let allocator = oxc_allocator::Allocator::default();
+        let parsed = parse_ts_source(&allocator, Path::new("app.ts"), source);
+        plain_receivers(parsed.program(), source).len()
+    }
+
+    #[test]
+    fn a_name_is_plain_when_all_it_is_given_is() {
+        assert_eq!(plain("const text = \"a\"; text.trim();"), 1);
+        assert_eq!(plain("let text = \"a\"; text = make(); text.trim();"), 0);
+        assert_eq!(
+            plain("function f(text: string) { text.trim().split(\",\").join(); }"),
+            3
+        );
+        assert_eq!(plain("function f(text) { text.trim(); }"), 0);
+        assert_eq!(plain("outside.trim();"), 0);
+    }
+
+    /// Each name needs the one before it. A pass that reads every name again for
+    /// each one it rules out would not end in reasonable time.
+    #[test]
+    fn a_long_chain_of_names_is_read_once() {
+        let names = 20_000;
+        let mut chain = String::new();
+        for name in 0..names {
+            chain.push_str(&format!("const x{} = x{name};\n", name + 1));
+        }
+        let last = format!("x{names}.trim();");
+        assert_eq!(plain(&format!("const x0 = \"a\";\n{chain}{last}")), 1);
+        assert_eq!(plain(&format!("function f(x0) {{\n{chain}{last}\n}}")), 0);
     }
 }

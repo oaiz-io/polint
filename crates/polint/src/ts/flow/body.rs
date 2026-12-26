@@ -48,6 +48,18 @@ const PROTOTYPE: &str = "__proto__";
 /// argument can be any of them.
 const PLATFORM_ARGUMENTS: usize = 8;
 
+/// Members of modules and globals that only group functions.
+const NAMESPACES: &[&str] = &[
+    "default",
+    "posix",
+    "promises",
+    "prototype",
+    "strict",
+    "subtle",
+    "types",
+    "win32",
+];
+
 /// What a name written in a body means there.
 enum Binding<'db> {
     /// A variable of this body or of one around it.
@@ -624,6 +636,37 @@ fn enclosing(shapes: &[BodyShape]) -> Vec<Option<usize>> {
         open.push(at);
     }
     parents
+}
+
+/// Whether a member is called on something that only groups functions, such as
+/// `fs.promises` or a class, and not on a value such as `process.argv`.
+fn is_namespace_member(place: &PlaceFact) -> bool {
+    let (PlaceRoot::Unknown { evidence: root }
+    | PlaceRoot::Global { name: root, .. }
+    | PlaceRoot::Local { name: root, .. }) = &place.root
+    else {
+        return false;
+    };
+    let mut holders = vec![root.as_str()];
+    let before = place
+        .projections
+        .split_last()
+        .map_or(&[][..], |(_, before)| before);
+    for projection in before {
+        let (PlaceProjection::Property(name) | PlaceProjection::IndexKnown(name)) = projection
+        else {
+            return false;
+        };
+        holders.push(name);
+    }
+    if holders.iter().any(|name| matches!(*name, "argv" | "env")) {
+        return false;
+    }
+    let holder = holders[holders.len() - 1];
+    // `Uri` and not `MAX_SIZE`.
+    let class = holder.starts_with(|first: char| first.is_uppercase())
+        && holder.contains(|letter: char| letter.is_lowercase());
+    class || NAMESPACES.contains(&holder) || (root == "globalThis" && holders.len() == 2)
 }
 
 fn declared_name(root: &PlaceRoot) -> Option<(crate::internal_core::FunctionId, &str)> {
@@ -1789,6 +1832,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         };
         let external = place.and_then(|place| file.external(self.at, place));
         let mut args = vec![self.receiver(place, external.is_some())];
+        let on_value = args[0] != NOTHING && !place.is_some_and(is_namespace_member);
         let mut spread = None;
         for argument in arguments {
             let value = self.read(*argument);
@@ -1825,6 +1869,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             external.as_ref(),
             &numbered,
             dst,
+            method != Some("map"),
         );
         let (receiver, guessed) = self.receiver_type(place);
         let label = |method: &str| format!("({receiver}).{method}");
@@ -1865,7 +1910,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         let unknown = name.is_some() && named && receiver == "?" && !plain;
         let shape = CallShape {
             spread,
-            bare: creates || external.is_some() || method.is_none(),
+            bare: creates || method.is_none() || (external.is_some() && !on_value),
             by_name: unknown,
             guessed,
             translated,
@@ -2026,6 +2071,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         external: Option<&External>,
         args: &[Operand],
         dst: Slot,
+        flat: bool,
     ) -> (bool, bool) {
         let Some(platform) = platform::embedded() else {
             targets.open |= targets.unresolved || !targets.callbacks.is_empty();
@@ -2053,7 +2099,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                     if model.calls.iter().all(known) {
                         targets.unresolved = false;
                     }
-                    self.apply(model, &functions, args, dst);
+                    self.apply(model, &functions, args, dst, flat);
                     handled = true;
                 }
                 None => targets.open = true,
@@ -2078,12 +2124,19 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             Some(external) => external.certain,
             None => false,
         };
-        self.apply(model, &[], args, dst);
+        self.apply(model, &[], args, dst, flat);
         (true, certain && !targets.open)
     }
 
     /// Runs one platform method: its callbacks, stores and result.
-    fn apply(&mut self, model: &Method, callbacks: &[&str], args: &[Operand], dst: Slot) {
+    fn apply(
+        &mut self,
+        model: &Method,
+        callbacks: &[&str],
+        args: &[Operand],
+        dst: Slot,
+        flat: bool,
+    ) {
         if model.allocate.is_some() {
             self.push(StmtKind::Alloc { dst });
         }
@@ -2125,6 +2178,11 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             }
         }
         for store in &model.stores {
+            // `map` and `flatMap` share a model. Only the second gives the
+            // elements of what its callback returned.
+            if store.value.starts_with("$call") && store.value.ends_with(".$elements") && !flat {
+                continue;
+            }
             let value = self.token(&store.value, args, &results, dst);
             let base = self.token(&store.base, args, &results, dst);
             match store.field.as_str() {

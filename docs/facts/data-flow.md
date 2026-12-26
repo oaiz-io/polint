@@ -318,7 +318,9 @@ What each precision means:
   and the sink gets the value itself, not an object or promise that holds it. No
   library function is passed: its result is a new value, which can leave out what
   went in (`basename(x + "/fixed")`, one field of `JSON.parse(x)`).
-- `Conservative`: the path also passes a property or element that was written, a
+- `Conservative`: the source is a parameter of a callback that is only possibly
+  the one asked for, because a spread can move it or the argument can hold
+  several; or the path also passes a property or element that was written, a
   captured or module variable, a callback, an unknown key, several callees, a
   library function, with or without a model, or an argument after or in a
   spread, which can be at any position from there on; or the value
@@ -383,9 +385,10 @@ no tracked value leaves the program. Test a rule on a flow you know.
   followed.
 - `length` is a number, unless the program writes a property of that name.
   An `enum` member is a value of unknown origin.
-- A write below an object that a third function stored there is neither followed
-  nor reported: `a.inner = b` in one function and `a.inner.name = x` in another,
-  read as `b.name`.
+- One case of such a write is neither followed nor reported: when the object got
+  its place through a variable that holds the outer one. With `held = a` in one
+  function and `held.inner = b` in another, `a.inner.name = x` says nothing about
+  `b.name`.
 - A getter counts as called by code outside the program too, which can list or
   copy an object's properties. What it returns is `LeavesProgram`.
 - A function the program exports and also calls counts as called only there. A

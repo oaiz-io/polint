@@ -460,7 +460,7 @@ pub(crate) struct ProgramIndex {
     /// For each body, the bodies that create a closure of it.
     pub(crate) creators: Vec<Vec<FnId>>,
     /// Where a strict program's bodies store an object below a parameter.
-    pub(crate) stored: FxHashSet<(FnId, u16, StoredAt)>,
+    stored: StoredPlaces,
     /// What a strict program's bodies return.
     pub(crate) returned_objects: Vec<Returned>,
 }
@@ -500,10 +500,13 @@ enum Storing {
     In(u16, Option<StoredAt>, FnId, u16),
 }
 
+/// The places below each parameter where a body stores an object.
+type StoredPlaces = FxHashMap<(FnId, u16), FxHashSet<StoredAt>>;
+
 /// Finds where bodies store objects: follows each parameter through copies and
 /// reads, and into the calls it is passed to.
-fn stored_places(program: &FlowProgram, bodies: &[BodyIndex]) -> FxHashSet<(FnId, u16, StoredAt)> {
-    let mut stored = FxHashSet::default();
+fn stored_places(program: &FlowProgram, bodies: &[BodyIndex]) -> StoredPlaces {
+    let mut stored = StoredPlaces::default();
     // For each parameter, the calls that pass one of their own on to it.
     type Passed = (FnId, u16, Option<StoredAt>);
     let mut waiting: FxHashMap<(FnId, u16), Vec<Passed>> = FxHashMap::default();
@@ -520,7 +523,7 @@ fn stored_places(program: &FlowProgram, bodies: &[BodyIndex]) -> FxHashSet<(FnId
         }
     }
     while let Some((id, parameter, at)) = work.pop() {
-        if stored.insert((id, parameter, at)) {
+        if stored.entry((id, parameter)).or_default().insert(at) {
             let callers = waiting.get(&(id, parameter)).into_iter().flatten();
             work.extend(
                 callers
@@ -532,6 +535,14 @@ fn stored_places(program: &FlowProgram, bodies: &[BodyIndex]) -> FxHashSet<(FnId
 }
 
 impl ProgramIndex {
+    /// Whether a strict program's body may store an object at a place below a
+    /// parameter. A name that is not known can be any other.
+    pub(crate) fn stores_at(&self, body: FnId, parameter: u16, at: StoredAt) -> bool {
+        self.stored.get(&(body, parameter)).is_some_and(|places| {
+            at == StoredAt::Element || places.contains(&at) || places.contains(&StoredAt::Element)
+        })
+    }
+
     pub(crate) fn new(program: &FlowProgram) -> ProgramIndex {
         let mut global_ids = BTreeMap::new();
         for function in &program.functions {
@@ -569,7 +580,7 @@ impl ProgramIndex {
                 .map(|function| unit_ids[&function.unit])
                 .collect(),
             units,
-            stored: FxHashSet::default(),
+            stored: StoredPlaces::default(),
             returned_objects: Vec::new(),
         };
         if program.strict {
