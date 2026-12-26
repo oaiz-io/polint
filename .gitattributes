@@ -14,6 +14,11 @@ action.yml text eol=lf
 *.sh text eol=lf
 *.awk text eol=lf
 
+# `uses: oaiz-io/polint@<ref>` downloads the repository as an archive on every
+# run. Without the papers in research/ it is 10 MB instead of 109 MB. Git
+# checkouts still include them.
+/research export-ignore
+
 # Construct cases are named by byte offset in their functions' keys and
 # recordings; a CRLF checkout would move every span.
 tests/js-analysis-bench/constructs/** text eol=lf
