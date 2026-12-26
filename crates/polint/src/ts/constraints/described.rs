@@ -5967,4 +5967,20 @@ export function read(key) {{
             "t.m@ = () => @; const r@ = (k) => { const x = t[k]; return pass(x); }; r@('m@');\n",
         );
     }
+
+    /// Every name reaches every variable the pool is read into. The walk
+    /// would keep an entry with the name for each such pair.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn names_of_imports_are_kept_once() {
+        assert_linear(
+            "names kept",
+            POOL,
+            "import { a@ } from 'pkg'; const r@ = put(a@); put(r@); r@();\n",
+        );
+    }
+
+    /// Whatever is put into the pool can come out of it at every call.
+    #[cfg(feature = "lang-typescript")]
+    const POOL: &str = "const pool = []; const put = (o) => { pool.push(o); return pool[0]; };";
 }
