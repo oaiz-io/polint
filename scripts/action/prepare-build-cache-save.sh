@@ -1,21 +1,25 @@
 #!/usr/bin/env bash
 # Decide whether the rule-host build cache may be saved, and prune it first.
 #
-# Two things have to be true before compiler output is allowed into a cache
+# Three things have to be true before compiler output is allowed into a cache
 # entry that later runs will restore:
 #
 #   1. The run that produced it finished. A failed or cancelled run can leave a
 #      torn target directory, and `actions/cache` never overwrites a key once it
 #      exists, so one bad save would be permanent for that key.
-#   2. Nothing built from repo-local rule sources is in it. Cargo's own
+#   2. The run compiled a covered package. One that did not, such as
+#      `polint --version`, has no dependency builds of its own to offer, and an
+#      entry without them is just as permanent: every later run would get an
+#      exact hit, compile everything anyway, and never save.
+#   3. Nothing built from repo-local rule sources is in it. Cargo's own
 #      fingerprints already refuse to reuse a unit whose sources moved, but the
 #      cache must not depend on that: removing the rule packages' own outputs
 #      and fingerprints before saving means every restore starts without a rule
 #      host and Cargo has to rebuild it from the sources in that checkout, while
 #      the dependency units - the expensive part - stay reusable.
 #
-# If either cannot be established, this reports `save=false`. Skipping a save
-# only costs the next run its speedup; it never blocks polint.
+# If any of them cannot be established, this reports `save=false`. Skipping a
+# save only costs the next run its speedup; it never blocks polint.
 #
 # Inputs (environment):
 #   POLINT_ACTION_EXIT_CODE               polint's exit code, empty if it never ran
@@ -117,6 +121,50 @@ leftovers_for() {
         \) -print 2>/dev/null
 }
 
+# Calls `$1 <package> <target directory> [cargo profile flags]` for every
+# covered package.
+for_each_package() {
+    local visit="$1" package
+    while IFS= read -r package; do
+        [[ -n "${package}" ]] || continue
+        "${visit}" "${package}" "${rules_target}" ${profile_args[@]+"${profile_args[@]}"}
+    done < <(cat "${POLINT_ACTION_RULE_PACKAGES_FILE:-/dev/null}" 2>/dev/null)
+
+    # The extension host runs `cargo run` without a profile flag, so its output is
+    # always the dev profile.
+    while IFS= read -r package; do
+        [[ -n "${package}" ]] || continue
+        "${visit}" "${package}" "${extensions_target}"
+    done < <(cat "${POLINT_ACTION_EXTENSION_PACKAGES_FILE:-/dev/null}" 2>/dev/null)
+}
+
+# 2. Did this run compile a covered package?
+#
+# Every entry is saved without output from the covered packages, so in a clean
+# checkout, output from one of them can only come from this run. The host binary
+# alone does not prove a build: polint also copies one to that path from its
+# machine-global store, and that brings no dependency builds along.
+compiled=false
+note_compiled() {
+    local target="$2" name path
+    # Without a lockfile the name cannot be resolved, but then Cargo has not
+    # built the package in this checkout either.
+    name="$(package_name_of "$1/Cargo.toml")" || return 0
+    while IFS= read -r path; do
+        case "${path##*/}" in
+            "${name}" | "${name}.exe") [[ -d "${path}" ]] || continue ;;
+        esac
+        compiled=true
+        return 0
+    done < <(leftovers_for "${target}" "${name}")
+}
+
+for_each_package note_compiled
+if [[ "${compiled}" != "true" ]]; then
+    skip_save "this run compiled no rule or extension package"
+fi
+
+# 3. Remove everything built from the covered packages.
 prune_package() {
     local package="$1" target="$2"
     shift 2
@@ -138,17 +186,7 @@ prune_package() {
     echo "pruned ${package} (${name}) from ${target}"
 }
 
-while IFS= read -r package; do
-    [[ -n "${package}" ]] || continue
-    prune_package "${package}" "${rules_target}" ${profile_args[@]+"${profile_args[@]}"}
-done < <(cat "${POLINT_ACTION_RULE_PACKAGES_FILE:-/dev/null}" 2>/dev/null)
-
-# The extension host runs `cargo run` without a profile flag, so its output is
-# always the dev profile.
-while IFS= read -r package; do
-    [[ -n "${package}" ]] || continue
-    prune_package "${package}" "${extensions_target}"
-done < <(cat "${POLINT_ACTION_EXTENSION_PACKAGES_FILE:-/dev/null}" 2>/dev/null)
+for_each_package prune_package
 
 # Incremental state only speeds up a later recompile of the same unit. The rule
 # packages are recompiled from scratch on every restore anyway, so carrying it

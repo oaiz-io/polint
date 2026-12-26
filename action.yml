@@ -273,8 +273,24 @@ runs:
           ${{ inputs.working-directory }}/.polint/cache/extensions-target
         key: ${{ steps.rule-build-restore.outputs.cache-primary-key }}
 
-    - name: Save polint analysis cache
+    - name: Prepare the polint analysis cache for saving
+      id: analysis-save
       if: ${{ always() && inputs.cache == 'true' && steps.cache-inputs.outputs.analysis-cache == 'true' && steps.cache-restore.outputs.cache-hit != 'true' }}
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        POLINT_ACTION_ANALYSIS_MARKER_FILE: ${{ steps.cache-inputs.outputs.analysis-marker-file }}
+        POLINT_ACTION_SCRIPT_DIR: ${{ github.action_path }}/scripts/action
+      run: |
+        set -uo pipefail
+
+        # Without a `save` output the entry is not saved, so a failure here only
+        # costs the next run its warm start.
+        bash "${POLINT_ACTION_SCRIPT_DIR}/prepare-analysis-cache-save.sh" \
+          || echo "::warning::polint analysis-cache preparation failed; the analysis cache is not saved this run."
+
+    - name: Save polint analysis cache
+      if: ${{ always() && inputs.cache == 'true' && steps.cache-inputs.outputs.analysis-cache == 'true' && steps.cache-restore.outputs.cache-hit != 'true' && steps.analysis-save.outputs.save == 'true' }}
       uses: actions/cache/save@v4
       with:
         path: |

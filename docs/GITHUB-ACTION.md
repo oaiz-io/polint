@@ -88,7 +88,9 @@ the current sources is a miss, and an artifact that cannot be decoded is
 evicted. A restored entry can only save recomputation of facts about files that
 are byte-identical to what is being analyzed now. That is also why this entry is
 saved even when the run reported findings or failed: a partial entry costs a
-miss, never a wrong answer.
+miss, never a wrong answer. Only a run that wrote nothing to these directories,
+such as `args: --version`, saves no entry: `actions/cache` never overwrites an
+existing key, so later runs would keep restoring the empty one.
 
 Repositories without repo-local rules still work; missing files simply do not
 contribute to the digest.
@@ -173,9 +175,14 @@ job would have paid anyway. Nothing else is recompiled.
 
 ### When a build cache entry is saved
 
-Two conditions, both necessary:
+Three conditions, all necessary:
 
 - **The exact key missed.** `actions/cache` never overwrites an existing key.
+- **The run compiled a rule or extension package.** Otherwise it has no
+  dependency builds to store. `args: --version` compiles nothing, and a rule host
+  from the [shared rule-host store](CACHE.md#shared-rule-host-store) arrives as a
+  finished binary. An entry saved without those builds would give every later run
+  an exact hit that still compiles everything.
 - **The run finished.** polint exits `0` when clean and `1` when it reports
   findings at or above the fail-on threshold; both mean the rule hosts built and
   ran. Any other exit code, or no exit code at all because the job was cancelled
@@ -186,6 +193,14 @@ Two conditions, both necessary:
 Pruning failures are treated the same way: if the action cannot prove it removed
 the rule package's output, it does not save. Skipping a save only costs the next
 run its speedup.
+
+### Running polint in other steps
+
+The action saves both entries right after it runs `args`, so it cannot save what
+a later step compiles or analyzes. A job that uses the action only to install
+polint, with `args: --version`, caches nothing and compiles its rule packages on
+every run. Let the action run `polint check`, and put other polint commands after
+it: they reuse the dependency builds it leaves in the working directory.
 
 ### When build caching is skipped entirely
 
