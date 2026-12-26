@@ -1669,16 +1669,16 @@ impl<'p> Solver<'p> {
                 self.call(frame, function_id, *stmt, None, fact, &mut derived);
             }
             for (fact, origin) in derived.drain(..) {
-                let known = strict && self.came_with(frame, fact);
+                // Before the fact is added, and the lookup only for a write.
+                let written = (strict && !self.tracing)
+                    .then(|| self.written(function_id, fact, origin))
+                    .flatten()
+                    .filter(|_| !self.came_with(frame, fact));
                 let added = self.add(frame, fact, origin);
                 if added {
                     work.push_back(fact);
                 }
-                if strict
-                    && !known
-                    && !self.tracing
-                    && let Some((line, stmt)) = self.written(function_id, fact, origin)
-                {
+                if let Some((line, stmt)) = written {
                     self.write_to_results(frame, function_id, fact, stmt, line);
                     self.write_below_arguments(frame, function_id, fact, line);
                     if added {
