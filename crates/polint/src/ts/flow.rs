@@ -475,10 +475,11 @@ fn named(
     accessors: &BTreeMap<Sym, Vec<String>>,
     field: Option<Sym>,
 ) -> impl Iterator<Item = &String> {
-    accessors
-        .iter()
-        .filter(move |(name, _)| field.is_none_or(|field| field == **name))
-        .flat_map(|(_, bodies)| bodies)
+    let names = match field {
+        Some(name) => accessors.range(name..=name),
+        None => accessors.range(..),
+    };
+    names.flat_map(|(_, bodies)| bodies)
 }
 
 fn accessor_call(accessor: &str, args: Vec<Operand>, dst: Option<Slot>) -> StmtKind {
