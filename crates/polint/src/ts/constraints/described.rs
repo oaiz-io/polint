@@ -696,6 +696,8 @@ struct Solve<'a> {
     queue: VecDeque<usize>,
     successors: Vec<Vec<usize>>,
     edges: HashSet<(usize, usize)>,
+    /// How often a set grew.
+    growth: usize,
     loads_by_base: Vec<Vec<Load>>,
     stores_by_base: Vec<Vec<Store>>,
     calls_by_callee: Vec<Vec<Call>>,
@@ -909,6 +911,7 @@ impl<'a> Solve<'a> {
             queue: VecDeque::new(),
             successors: Vec::new(),
             edges: HashSet::new(),
+            growth: 0,
             loads_by_base: Vec::new(),
             stores_by_base: Vec::new(),
             calls_by_callee: Vec::new(),
@@ -1227,6 +1230,7 @@ impl<'a> Solve<'a> {
 
     fn add(&mut self, node: usize, token: Tok) {
         if self.sets[node].insert(token, self.tokens.len()) {
+            self.growth += 1;
             if self.delta[node].is_empty() {
                 self.queue.push_back(node);
             }
@@ -1250,6 +1254,7 @@ impl<'a> Solve<'a> {
             }
         }
         if added {
+            self.growth += 1;
             if was_empty {
                 self.queue.push_back(node);
             }
@@ -1327,6 +1332,7 @@ impl<'a> Solve<'a> {
             }
         }
         if added {
+            self.growth += 1;
             if was_empty {
                 self.queue.push_back(dst);
             }
@@ -2858,8 +2864,14 @@ impl<'a> Solve<'a> {
         holder_order.sort_unstable();
         let mut grew = false;
         let mut methods = Vec::<(u32, FlowSpan)>::new();
+        // Many holders are inherited by the same instances. A method that
+        // received them once needs them from no other holder.
+        let mut lists = HashMap::<&[Tok], usize>::new();
+        let mut given = HashSet::new();
         for holder in holder_order {
             let instances = &inheritors[&holder];
+            let next = lists.len();
+            let list = *lists.entry(instances).or_insert(next);
             for at in 0..self.slots_of[holder as usize].len() {
                 let slot = self.slots_of[holder as usize][at];
                 if self.chain_link[slot] {
@@ -2885,12 +2897,12 @@ impl<'a> Solve<'a> {
                         continue;
                     };
                     // Only `this` outside code may bind: an escaped method's.
-                    if !self.sets[this].contains(UNKNOWN) {
+                    if !self.sets[this].contains(UNKNOWN) || !given.insert((this, list)) {
                         continue;
                     }
-                    for &instance in instances {
-                        grew |= self.receive(file, span, instance);
-                    }
+                    let growth = self.growth;
+                    self.add_slice(this, instances);
+                    grew |= self.growth != growth;
                 }
             }
         }
@@ -4218,6 +4230,15 @@ impl<'a> Solve<'a> {
                 .any(|&node| self.sets[node].contains(token))
     }
 
+    /// Notes the objects of `node`, whose elements an array method may move.
+    fn note_moved(&self, node: usize, moved: &mut [bool]) {
+        #[cfg(test)]
+        work::count("sets searched for moved elements", 1);
+        for token in self.sets[node].iter() {
+            moved[token as usize] = true;
+        }
+    }
+
     fn is_array(&self, token: Tok) -> bool {
         self.stored.contains(&(token, self.array_marker))
     }
@@ -4757,8 +4778,21 @@ impl<'a> Solve<'a> {
             .iter()
             .filter_map(|&(token, field, _)| (field == self.callee_elements).then_some(token))
             .collect::<HashSet<_>>();
+        let mut moved = vec![false; self.tokens.len()];
+        for &node in &self.array_mutations {
+            self.note_moved(node, &mut moved);
+        }
+        let mut noted = (self.growth, None);
         for index in 0..self.indexed_reads.len() {
             let (token, field, dst) = self.indexed_reads[index];
+            // The read before may have given such a method another receiver.
+            let before = std::mem::replace(&mut noted, (self.growth, Some(dst)));
+            if let (growth, Some(linked)) = before
+                && growth != self.growth
+                && self.array_mutations.contains(&linked)
+            {
+                self.note_moved(linked, &mut moved);
+            }
             if self.numeric[field]
                 && let Some(entries) = maps.get(&token)
             {
@@ -4776,7 +4810,10 @@ impl<'a> Solve<'a> {
             let array = self.has_array_elements(token);
             let collection = self.collections.contains(&token);
             let inserted = self.inserted.contains(&token);
-            let reordered = !array && self.numeric[field] && self.reordered_indices(token);
+            let reordered = !array
+                && self.numeric[field]
+                && self.rewritten_objects[token as usize]
+                && moved[token as usize];
             // A write to a[1] cannot supply a[0] just because both
             // assignments happened after the literal was allocated.
             // If all positions are known, a missing position is a hole,
@@ -5987,6 +6024,36 @@ export function read(key) {{
             "lists of members",
             &format!("{POOL} const list = [() => 0]; put(list);"),
             "const o@ = {}; o@.m@ = () => o@; put(o@); const r@ = (k) => put(list)[k](); r@('m@');\n",
+        );
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn calls_on_the_same_receivers_are_answered_once() {
+        assert_linear(
+            "receivers of calls",
+            &format!("{POOL} put([() => 0]);"),
+            "const o@ = { m() { return this; } }; put(o@); put(put(o@).m());\n",
+        );
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn loops_over_the_same_objects_read_their_iterators_once() {
+        assert_linear(
+            "iterator methods",
+            POOL,
+            "const o@ = { *[Symbol.iterator]() { yield o@; } }; put(o@); for (const x of put(o@)) x.go;\n",
+        );
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn indexed_reads_note_the_moved_elements_once() {
+        assert_linear(
+            "sets searched for moved elements",
+            "",
+            "const l@ = { 0: () => l@, length: 1 }; Array.prototype.reverse.call(l@); l@[0]();\n",
         );
     }
 
