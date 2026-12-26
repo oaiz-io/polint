@@ -1971,6 +1971,7 @@ impl AnalysisDb {
         self.ts_flow_models.as_deref()
     }
 
+    #[cfg(feature = "lang-typescript")]
     pub(crate) fn set_ts_flow_models(&mut self, models: crate::flow_models::FlowModels) {
         self.ts_flow_models = Some(Arc::new(models));
     }

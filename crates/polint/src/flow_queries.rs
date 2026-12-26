@@ -1,7 +1,9 @@
 //! Answers data-flow questions with the taint solver over each language's flow
 //! program and data-flow models.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(feature = "lang-typescript")]
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use crate::analysis_neutral::taint::ir::{FlowProgram, FnId, Operand, Pos, StmtKind, ValueKinds};
