@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use oxc_ast::ast::{
     AssignmentExpression, AssignmentOperator, AssignmentTarget, BindingPattern, CallExpression,
-    CatchParameter, Class, Declaration, Expression, ForInStatement, ForOfStatement,
-    ForStatementLeft, FormalParameters, Function, ImportDeclarationSpecifier, Program, TSType,
-    TSTypeName, TSTypeOperatorOperator, VariableDeclarator,
+    CatchParameter, Class, Declaration, Expression, ForOfStatement, ForStatementLeft,
+    FormalParameters, Function, ImportDeclarationSpecifier, Program, TSType, TSTypeName,
+    TSTypeOperatorOperator, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::ScopeFlags;
@@ -262,11 +262,6 @@ impl<'a> Visit<'a> for Reader<'_> {
     fn visit_for_of_statement(&mut self, statement: &ForOfStatement<'a>) {
         self.bind_loop(&statement.left);
         walk::walk_for_of_statement(self, statement);
-    }
-
-    fn visit_for_in_statement(&mut self, statement: &ForInStatement<'a>) {
-        // The names of properties are text.
-        walk::walk_for_in_statement(self, statement);
     }
 
     fn visit_formal_parameters(&mut self, parameters: &FormalParameters<'a>) {

@@ -301,7 +301,8 @@ const MAX_RECOMPUTES: u32 = 64;
 /// The construct of a sink that was reached by a path that cannot be rebuilt.
 pub(crate) const NO_PATH: &str = "a flow whose path is not known";
 
-/// The most covered facts of one body that are checked for a shared object.
+/// The most covered writes of one body that are checked for a shared object.
+/// Those beyond it are reported without a check.
 const MAX_COVERED: usize = 1024;
 
 /// Field steps a summary's entry path keeps.
@@ -331,18 +332,6 @@ enum Origin {
     ReturnedFrom { frame: usize, exit: Exit, stmt: u32 },
     /// A global another top frame wrote: that frame and the fact it wrote from.
     Global { frame: usize, fact: Fact },
-}
-
-impl Origin {
-    /// The call that gave a body the fact as its result.
-    fn call(&self) -> Option<u32> {
-        match self {
-            Origin::CallReturn { stmt, .. }
-            | Origin::External { stmt, .. }
-            | Origin::ReturnedFrom { stmt, .. } => Some(*stmt),
-            _ => None,
-        }
-    }
 }
 
 /// Where a sink was reached: the query's sink, the call (or return) and the
@@ -931,7 +920,6 @@ impl<'p> Solver<'p> {
     /// summaries no top frame entered before. A summary is final once its cycle
     /// has settled, and an earlier top frame has given its globals to their users.
     fn collect_global_writes(&mut self, frame: usize) {
-        // Only a strict program's frames keep what they entered.
         for (key, fact) in std::mem::take(&mut self.frames[frame].entered) {
             let mut work = vec![key];
             while let Some(key) = work.pop() {
@@ -1318,7 +1306,7 @@ impl<'p> Solver<'p> {
                             );
                         }
                     }
-                    _ => {}
+                    _ => all = false,
                 }
             }
             all &= work.len() > before;
@@ -1693,8 +1681,13 @@ impl<'p> Solver<'p> {
                 {
                     self.write_to_results(frame, function_id, fact, stmt, line);
                     self.write_below_arguments(frame, function_id, fact, line);
-                    if !added && covered.len() < MAX_COVERED {
+                    if added {
+                        continue;
+                    }
+                    if covered.len() < MAX_COVERED {
                         covered.entry(fact).or_insert(line);
+                    } else {
+                        self.frames[frame].lose(SHARED_OBJECT, line);
                     }
                 }
             }
@@ -2034,16 +2027,12 @@ impl<'p> Solver<'p> {
             let entries: Vec<Entry> = match (position, closure) {
                 (Some(position), _) => function
                     .parameters_of(stmt, position, program.function(*target))
-                    .map(|position| {
-                        let steps = fact.path.steps();
-                        Entry::Param(position, entry_path(steps))
-                    })
+                    .map(|position| Entry::Param(position, entry_path(fact.path.steps())))
                     .collect(),
                 (None, Some(_)) => match fact.path.steps().first() {
                     // Taint in this closure's bindings enters its free variable.
                     Some(Step::Capture(body, index)) if body == target => {
-                        let steps = &fact.path.steps()[1..];
-                        vec![Entry::Free(*index, entry_path(steps))]
+                        vec![Entry::Free(*index, entry_path(&fact.path.steps()[1..]))]
                     }
                     Some(_) => Vec::new(),
                     // The whole closure value is tainted: every binding is.
@@ -2199,19 +2188,17 @@ impl<'p> Solver<'p> {
         Some(self.summaries[&key].exits.iter().copied().collect())
     }
 
-    /// The facts a summary starts from: one, or one for each slot the body
-    /// returns.
-    fn entry_facts(&self, target: FnId, entry: Entry) -> Vec<Fact> {
+    fn entry_fact(&self, target: FnId, entry: Entry) -> Option<Fact> {
         let function = self.program.function(target);
-        let at = |slots: &[Slot], position: u16, path| {
-            let slot = slots.get(position as usize);
-            slot.map(|slot| Fact::new(*slot, path))
-                .into_iter()
-                .collect()
-        };
         match entry {
-            Entry::Param(position, path) => at(&function.params, position, path),
-            Entry::Free(position, path) => at(&function.free, position, path),
+            Entry::Param(position, path) => function
+                .params
+                .get(position as usize)
+                .map(|slot| Fact::new(*slot, path)),
+            Entry::Free(position, path) => function
+                .free
+                .get(position as usize)
+                .map(|slot| Fact::new(*slot, path)),
         }
     }
 
@@ -2225,13 +2212,12 @@ impl<'p> Solver<'p> {
             function: target,
             ..Frame::default()
         };
-        let mut facts = self.entry_facts(target, entry);
-        facts.retain(|fact| !(fact.path.is_empty() && self.untracked(target, fact.slot)));
-        if !facts.is_empty() {
-            self.frames[frame].facts.extend(&facts);
+        if let Some(fact) = self.entry_fact(target, entry)
+            && !(fact.path.is_empty() && self.untracked(target, fact.slot))
+        {
+            self.frames[frame].facts.insert(fact);
             self.stack.push(key);
-            let start = facts.into_iter().map(|fact| (fact, false)).collect();
-            self.close(frame, start, false);
+            self.close(frame, vec![(fact, false)], false);
             self.stack.pop();
         }
         let exits = std::mem::take(&mut self.frames[frame].exits);
@@ -2368,10 +2354,7 @@ impl<'p> Solver<'p> {
         if let Some(traced) = self.traced_summaries.get(&key) {
             return Some(*traced);
         }
-        let facts = self.entry_facts(key.0, key.1);
-        if facts.is_empty() {
-            return None;
-        }
+        let fact = self.entry_fact(key.0, key.1)?;
         let computed = &self.frames[self.summaries.get(&key)?.frame];
         let (unknowns, leaves) = (computed.unknowns.clone(), computed.leaves.clone());
         let lost = computed.lost.clone();
@@ -2381,12 +2364,11 @@ impl<'p> Solver<'p> {
         self.frames[traced].unknowns = unknowns;
         self.frames[traced].leaves = leaves;
         self.frames[traced].lost = lost;
-        self.frames[traced].facts.extend(&facts);
+        self.frames[traced].facts.insert(fact);
         if let Some(origins) = self.frames[traced].origins.as_mut() {
-            origins.extend(facts.iter().map(|fact| (*fact, (Origin::Entry, 0))));
+            origins.insert(fact, (Origin::Entry, 0));
         }
-        let start = facts.into_iter().map(|fact| (fact, false)).collect();
-        self.close(traced, start, false);
+        self.close(traced, vec![(fact, false)], false);
         self.tracing = tracing;
         Some(traced)
     }
