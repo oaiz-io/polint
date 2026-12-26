@@ -12,6 +12,7 @@ use std::rc::Rc;
 // the hasher does not change the answer.
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
+mod answers;
 mod bindings;
 pub(crate) mod bound_paths;
 mod effects;
@@ -6005,21 +6006,27 @@ export function read(key) {{
         then(solve, projections)
     }
 
+    /// What a solve hands on: its links, the values of every variable and the
+    /// descriptions, from which the rows of a package graph are made.
+    #[cfg(feature = "lang-typescript")]
+    type Solved = (Vec<(usize, usize)>, Vec<Vec<Tok>>, Vec<Described>);
+
+    #[cfg(feature = "lang-typescript")]
+    fn solved(once: &str, each: &str, n: usize) -> Solved {
+        solve_copies(once, each, n, |mut solve, projections| {
+            let mut links: Vec<_> = solve.edges.iter().copied().collect();
+            links.sort_unstable();
+            let sets = solve.sets.iter().map(|set| set.iter().collect());
+            let sets = sets.collect();
+            (links, sets, solve.finalize_descriptions(projections))
+        })
+    }
+
     /// Checks that reusing an answer changes none, in a program of `n` copies.
-    /// The rows of a package graph are made from the descriptions.
     #[cfg(feature = "lang-typescript")]
     fn assert_same_without_reuse(once: &str, each: &str, n: usize) {
-        let solved = || {
-            solve_copies(once, each, n, |mut solve, projections| {
-                let mut links: Vec<_> = solve.edges.iter().copied().collect();
-                links.sort_unstable();
-                let sets = solve.sets.iter().map(|set| set.iter().collect());
-                let sets = sets.collect::<Vec<Vec<Tok>>>();
-                (links, sets, solve.finalize_descriptions(projections))
-            })
-        };
-        let reused = solved();
-        let afresh = work::without_reuse(solved);
+        let reused = solved(once, each, n);
+        let afresh = work::without_reuse(|| solved(once, each, n));
         assert!(reused == afresh, "{once}\n{each}");
     }
 
@@ -6101,7 +6108,7 @@ export function read(key) {{
                 "Object.defineProperties(p, plugins.p@); const r@ = (c, k) => (c ? p : [() => 0])[k]();\n",
             ),
         ] {
-            assert_linear("kept with lists of members", &once, each);
+            assert_linear("entries of answers", &once, each);
         }
     }
 
@@ -6117,6 +6124,44 @@ const run = (o, k) => { o[k](); }; run(a, 0); run(b, 0);";
             "const a = [() => 0], b = {}, c = {}; Object.setPrototypeOf(a, c); Object.setPrototypeOf(b, c);",
         ] {
             assert_same_without_reuse(objects, run, 1);
+        }
+    }
+
+    /// The questions of one step differ and are long: together they have an
+    /// entry for each pair of copies. The first program adds few links.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn answers_never_outgrow_the_links_and_can_be_forgotten() {
+        for (once, each) in [
+            // Loops: any copied iterator, and one of their own.
+            (
+                "const iter = () => ({ next() { return { done: true }; } }); const wrap = (x) => ({ ...x });".into(),
+                "const a@ = { [Symbol.iterator]: iter };
+for (const x of { ...wrap(a@), [Symbol.iterator]: iter }) {}\n",
+            ),
+            // Reads: any object of the pool, or an array of their own.
+            (
+                POOL.to_owned(),
+                "put({}); const r@ = (c, k) => (c ? put(0) : [() => 0])[k](); r@(0, 'm');\n",
+            ),
+            // Calls: any function of the pool, in a field of their own.
+            (
+                format!("const o = {{}}, p = {{}}; {POOL}"),
+                "put(() => @); o.m@ = put(0); p.m@ = put(0); ((c) => (c ? o : p).m@())(@);\n",
+            ),
+        ] {
+            let mut links = 0;
+            let entries = work::steps("entries of answers", || {
+                links = solve_copies(&once, each, 100, |solve, _| solve.edges.len());
+            });
+            assert!(0 < entries && entries <= links, "{entries} of {links}: {each}");
+            let kept = solved(&once, each, 100);
+            let mut forgetting = None;
+            let times = work::steps("times answers were forgotten", || {
+                forgetting = Some(work::with_room(1000, || solved(&once, each, 100)));
+            });
+            assert!(times > 0, "{each}");
+            assert!(Some(kept) == forgetting, "{each}");
         }
     }
 

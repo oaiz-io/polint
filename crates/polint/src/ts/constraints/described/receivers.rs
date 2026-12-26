@@ -4,6 +4,7 @@
 //! object runs only the method its own lookup finds. Passing all of `x` to
 //! every method would make each of them call the others' members.
 
+use super::answers::Answers;
 use super::*;
 
 /// A direct member call and the functions that reached it.
@@ -150,7 +151,7 @@ impl Solve<'_> {
     pub(super) fn route_receivers(&mut self, settled: bool) {
         // Calls on the same receivers, for one field and with the same
         // functions, have one answer until any set grows.
-        let mut answered = HashMap::<_, BTreeSet<Tok>>::new();
+        let mut answered = Answers::<_, BTreeSet<Tok>>::new();
         let mut growth = self.growth;
         for at in 0..self.member_calls.len() {
             let MemberCall {
@@ -177,11 +178,7 @@ impl Solve<'_> {
                 targets.keys().copied().collect()
             } else {
                 if std::mem::replace(&mut growth, self.growth) != self.growth {
-                    answered.clear();
-                }
-                #[cfg(test)]
-                if work::afresh() {
-                    answered.clear();
+                    answered.forget();
                 }
                 let functions: Vec<_> = targets.iter().map(|(&f, &(.., this))| (f, this)).collect();
                 let question = (receivers.clone(), open, field, functions);
@@ -190,7 +187,8 @@ impl Solve<'_> {
                 } else {
                     let answer = self.route_call(&receivers, open, field, &targets);
                     if self.growth == growth {
-                        answered.insert(question, answer.clone());
+                        let size = receivers.len() + targets.len() + answer.len();
+                        answered.keep(question, answer.clone(), size, self.edges.len());
                     }
                     answer
                 }

@@ -2,11 +2,9 @@
 //! other functions. A stored argument list retains elements, but loses
 //! positions. Keep its effects separate from ordinary call targets.
 
-use std::collections::hash_map::Entry;
-
 use super::{
     BTreeSet, Call, Capture, HashMap, HashMapExt, HashSet, HashSetExt, Intrinsic, PRIM, Rc, Solve,
-    Tok, effects::Aliases,
+    Tok, answers::Answers, effects::Aliases,
 };
 
 /// The variables that hold the members of an object, and the descriptor maps
@@ -468,9 +466,7 @@ impl Solve<'_> {
                 })
                 .push(token);
         }
-        // Each list has a read that is linked to all of it, so the lists take
-        // less memory than the links.
-        let mut listed = HashMap::<(Vec<Tok>, bool), Option<Rc<Vec<usize>>>>::new();
+        let mut listed = Answers::<(Vec<Tok>, bool), Option<Rc<Vec<usize>>>>::new();
         for dst in order {
             let tokens = receivers.remove(&dst).unwrap_or_default();
             let inherited = !self.enumerated.contains(&dst);
@@ -483,26 +479,18 @@ impl Solve<'_> {
                 let mut key = tokens.clone();
                 key.sort_unstable();
                 key.dedup();
-                match listed.entry((key, inherited)) {
-                    Entry::Occupied(sources) => sources.get().clone(),
-                    Entry::Vacant(entry) => {
-                        let sources = self.shared_members(&entry.key().0, maps, inherited);
-                        entry.insert(sources.map(Rc::new)).clone()
-                    }
+                let key = (key, inherited);
+                if let Some(sources) = listed.get(&key) {
+                    sources.clone()
+                } else {
+                    let sources = self.shared_members(&key.0, maps, inherited).map(Rc::new);
+                    let size = key.0.len() + sources.as_ref().map_or(0, |sources| sources.len());
+                    listed.keep(key, sources.clone(), size, self.edges.len());
+                    sources
                 }
             } else {
                 None
             };
-            #[cfg(test)]
-            super::work::keep(
-                "kept with lists of members",
-                listed
-                    .iter()
-                    .map(|((receivers, _), sources)| {
-                        receivers.len() + sources.as_ref().map_or(0, |sources| sources.len())
-                    })
-                    .sum(),
-            );
             if let Some(sources) = sources {
                 if !sources.is_empty() {
                     self.link_element_sources(dst, Vec::new(), sources.to_vec(), None);

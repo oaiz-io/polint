@@ -1,8 +1,7 @@
 //! Iteration consults symbol methods and then reads the iterator's next
 //! result. Neither change affects an ordinary numeric property load.
 
-use std::collections::hash_map::Entry;
-
+use super::answers::Answers;
 use super::*;
 
 #[derive(Default)]
@@ -208,7 +207,7 @@ impl Solve<'_> {
         let common = self.yielded_fields(&shared.iterators, &shared.next);
         // Loops over the same objects have the same methods. The links made
         // below add nothing to what a method returns.
-        let mut yielded = HashMap::<_, Rc<BTreeSet<_>>>::new();
+        let mut yielded = Answers::<_, Rc<BTreeSet<_>>>::new();
         for index in 0..self.iteration_reads.len() {
             let (base, dst) = self.iteration_reads[index];
             let mut own = Methods::default();
@@ -222,17 +221,14 @@ impl Solve<'_> {
             self.iterator_receivers(&own, base);
             self.edge(open, dst);
             let (file, values) = self.vars[dst].expect("iterator read");
-            #[cfg(test)]
-            if work::afresh() {
-                yielded.clear();
-            }
-            let own = match yielded.entry((own.iterators, own.next)) {
-                Entry::Occupied(fields) => Rc::clone(fields.get()),
-                Entry::Vacant(entry) => {
-                    let (iterators, next) = entry.key();
-                    let fields = Rc::new(self.yielded_fields(iterators, next));
-                    Rc::clone(entry.insert(fields))
-                }
+            let methods = (own.iterators, own.next);
+            let own = if let Some(fields) = yielded.get(&methods) {
+                Rc::clone(fields)
+            } else {
+                let fields = Rc::new(self.yielded_fields(&methods.0, &methods.1));
+                let size = methods.0.len() + methods.1.len() + fields.len();
+                yielded.keep(methods, Rc::clone(&fields), size, self.edges.len());
+                fields
             };
             for &(token, slot, name) in common.iter().chain(&*own) {
                 self.edge(slot, dst);

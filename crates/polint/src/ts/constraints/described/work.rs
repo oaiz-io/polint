@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 thread_local! {
     static STEPS: RefCell<BTreeMap<&'static str, usize>> = const { RefCell::new(BTreeMap::new()) };
     static AFRESH: Cell<bool> = const { Cell::new(false) };
+    static ROOM: Cell<usize> = const { Cell::new(usize::MAX) };
 }
 
 pub(super) fn count(what: &'static str, steps: usize) {
@@ -40,5 +41,18 @@ pub(super) fn without_reuse<T>(run: impl FnOnce() -> T) -> T {
     AFRESH.set(true);
     let result = run();
     AFRESH.set(false);
+    result
+}
+
+/// The most entries kept answers may hold.
+pub(super) fn room() -> usize {
+    ROOM.get()
+}
+
+#[cfg(feature = "lang-typescript")]
+pub(super) fn with_room<T>(room: usize, run: impl FnOnce() -> T) -> T {
+    ROOM.set(room);
+    let result = run();
+    ROOM.set(usize::MAX);
     result
 }
