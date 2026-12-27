@@ -12,7 +12,7 @@ use sha2::{Digest as _, Sha256};
 use crate::analysis_neutral::taint::index::ProgramIndex;
 use crate::analysis_neutral::taint::ir::{
     Algorithm, CallMode, CallShape, Callee, ErrorResult, FlowFunction, FlowProgram, GIVEN, Operand,
-    Pos, Slot, Step, Stmt, StmtKind, Unsure,
+    Pos, RETURNED, Slot, Step, Stmt, StmtKind, Unsure,
 };
 
 /// A program's flow bodies, with the digest of the rows they were lowered from.
@@ -405,7 +405,7 @@ fn call_shapes(rows: &[GoFlowStmtFrame], stmts: &[Stmt]) -> BTreeMap<u32, CallSh
                 1 => Some(ErrorResult::Only),
                 at => Some(ErrorResult::At(at - 2)),
             },
-            given_to: library_call.filter(|_| row.builtin == GIVEN),
+            given_to: library_call.filter(|_| row.builtin == GIVEN || row.builtin == RETURNED),
             ..CallShape::default()
         };
         if shape != CallShape::default() {

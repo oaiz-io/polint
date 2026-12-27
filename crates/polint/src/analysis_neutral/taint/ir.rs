@@ -50,6 +50,9 @@ pub(crate) const GIVEN: &str = "given";
 /// all of the object for any part.
 pub(crate) const WHOLE: &str = "whole";
 
+/// Gives a library function what a function that it calls gave back to it.
+pub(crate) const RETURNED: &str = "returned";
+
 /// The function id a capture step names when the closure's body is unknown.
 pub(crate) const NO_BODY: FnId = FnId::MAX;
 
@@ -211,7 +214,7 @@ pub(crate) struct FlowFunction {
     pub(crate) globals: BTreeMap<Slot, String>,
     pub(crate) consts: Vec<String>,
     /// The kind of value each slot holds (`c` a context, `b` a boolean, `n` a
-    /// number, `s` text, `p` a list of pointers, `o` one that can only refer to an
+    /// number, `s` text, `p` a list of pointers, `l` another list, `o` one that can only refer to an
     /// object, never to a variable, `.` anything else); empty when every slot is
     /// `.`.
     pub(crate) classes: Vec<u8>,
@@ -280,7 +283,7 @@ pub(crate) struct CallShape {
     pub(crate) shares: bool,
     /// The error the call gives. Its text can quote whatever went in.
     pub(crate) error: Option<ErrorResult>,
-    /// For [`GIVEN`]: the call of the library function.
+    /// For [`GIVEN`] and [`RETURNED`]: the call of the library function.
     pub(crate) given_to: Option<u32>,
 }
 
@@ -337,6 +340,11 @@ impl FlowFunction {
             return true;
         };
         *field == UNUSED_NAME || self.has.get(&slot).is_none_or(|own| own.contains(field))
+    }
+
+    /// Whether a slot is a list, a map or a channel, whose elements can be replaced.
+    pub(crate) fn is_list(&self, slot: Slot) -> bool {
+        matches!(self.classes.get(slot as usize), Some(b'p' | b'l'))
     }
 
     /// Whether a slot is a list whose elements point to something.

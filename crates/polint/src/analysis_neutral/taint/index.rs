@@ -105,6 +105,8 @@ pub(crate) struct BodyIndex {
     pub(crate) param_of: Vec<Option<u16>>,
     pub(crate) free_of: Vec<Option<u16>>,
     pub(crate) global_of: Vec<Option<u32>>,
+    /// Whether the body makes the memory that a slot is the address of.
+    pub(crate) made: Vec<bool>,
     /// The closure statement that creates a closure value.
     pub(crate) closure_of: Vec<Option<u32>>,
     /// Field loads and field addresses, by field symbol: the slot holding the
@@ -128,6 +130,7 @@ impl BodyIndex {
             free_of: vec![None; slots],
             global_of: vec![None; slots],
             closure_of: vec![None; slots],
+            made: vec![false; slots],
             ..BodyIndex::default()
         };
         for (position, slot) in function.params.iter().enumerate() {
@@ -191,7 +194,7 @@ impl BodyIndex {
                         );
                     }
                 }
-                StmtKind::Alloc { .. } => {}
+                StmtKind::Alloc { dst } => index.made[*dst as usize] = true,
                 StmtKind::Closure {
                     dst,
                     function: closure,
@@ -429,11 +432,13 @@ impl BodyIndex {
         Some(stored)
     }
 
-    /// Where the body stores an object below one of its parameters.
+    /// Where the body stores an object below one of its parameters, or of the variables it
+    /// captured, which are counted after them.
     fn storing(&self, program: &FlowProgram, id: FnId) -> Vec<Storing> {
         let function = &program.functions[id as usize];
         let mut found = Vec::new();
-        for (parameter, slot) in function.params.iter().enumerate() {
+        let places = function.params.iter().chain(&function.free);
+        for (parameter, slot) in places.enumerate() {
             let parameter = parameter as u16;
             let mut seen = FxHashSet::default();
             let mut work = vec![(*slot, None)];
@@ -472,11 +477,11 @@ impl BodyIndex {
                     let edge = &self.edges[*edge as usize];
                     let steps = edge.dst_path.steps().iter();
                     let step = steps.copied().find(|step| *step != Step::Deref);
-                    if !function.unsure.text.contains(&edge.src)
-                        && let Some(step) = step
-                    {
-                        found.push(Storing::Here(parameter, at.unwrap_or(StoredAt::of(step))));
+                    if function.unsure.text.contains(&edge.src) || edge.dst_path.is_empty() {
+                        continue;
                     }
+                    let here = at.or(step.map(StoredAt::of)).unwrap_or(StoredAt::Whole);
+                    found.push(Storing::Here(parameter, here));
                 }
                 for (stmt, position) in &self.arg_uses[slot as usize] {
                     let StmtKind::Call { callees, .. } = &function.stmts[*stmt as usize].kind
@@ -537,6 +542,8 @@ pub(crate) struct ProgramIndex {
     pub(crate) unit_of: Vec<u32>,
     /// For each body, the bodies that create a closure of it.
     pub(crate) creators: Vec<Vec<FnId>>,
+    /// Where each body is made a closure of: (creator, statement).
+    pub(crate) creations: Vec<Vec<(FnId, u32)>>,
     /// The bodies that say what a library function's calls can come to, each with
     /// one of the functions it names.
     pub(crate) guesses: Vec<(FnId, FnId)>,
@@ -559,6 +566,8 @@ pub(crate) enum StoredAt {
     Field(Sym),
     /// An element, or a property whose name is not known.
     Element,
+    /// What a pointer refers to, all of it.
+    Whole,
 }
 
 impl StoredAt {
@@ -638,11 +647,26 @@ impl SharedObjects {
         self.returned[body as usize]
     }
 
+    /// Whether a body may itself store the closure that a path goes through below a
+    /// parameter, or below a captured variable, counted after the parameters.
+    pub(crate) fn stores_closure(&self, body: FnId, place: u16, path: &Path) -> bool {
+        let steps = path.steps().iter();
+        let mut outside = steps.take_while(|step| !matches!(step, Step::Capture(..)));
+        let step = outside.find(|step| **step != Step::Deref);
+        let at = step.map_or(StoredAt::Whole, |step| StoredAt::of(*step));
+        self.stored.get(&(body, place)).is_some_and(|places| {
+            places.contains(&at) || (step.is_some() && places.contains(&StoredAt::Element))
+        })
+    }
+
     /// Whether a body may store an object at a place below a parameter. A name
     /// that is not known can be any other.
     pub(crate) fn stores_at(&self, body: FnId, parameter: u16, at: StoredAt) -> bool {
         self.stored.get(&(body, parameter)).is_some_and(|places| {
-            at == StoredAt::Element || places.contains(&at) || places.contains(&StoredAt::Element)
+            let known = places.iter().any(|place| *place != StoredAt::Whole);
+            (at == StoredAt::Element && known)
+                || places.contains(&at)
+                || places.contains(&StoredAt::Element)
         })
     }
 }
@@ -677,6 +701,7 @@ impl ProgramIndex {
                 .collect(),
             callers: vec![Vec::new(); program.functions.len()],
             creators: vec![Vec::new(); program.functions.len()],
+            creations: vec![Vec::new(); program.functions.len()],
             guesses: Vec::new(),
             global_users: vec![Vec::new(); globals.len()],
             globals,
@@ -709,7 +734,11 @@ impl ProgramIndex {
                     StmtKind::Closure {
                         function: Some(Callee::Body(closure)),
                         ..
-                    } => index.creators[*closure as usize].push(caller as FnId),
+                    } => {
+                        index.creators[*closure as usize].push(caller as FnId);
+                        let made = (caller as FnId, stmt_index as u32);
+                        index.creations[*closure as usize].push(made);
+                    }
                     _ => {}
                 }
             }

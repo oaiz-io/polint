@@ -8,6 +8,7 @@
 //! functions as data, and per-unit step budgets and a run deadline reported as
 //! unknowns. Go lowers its programs from the semantic sidecar's SSA.
 
+pub(crate) mod held;
 pub(crate) mod index;
 pub(crate) mod ir;
 pub(crate) mod models;
