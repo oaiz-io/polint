@@ -308,9 +308,13 @@ Functions and values outside the program are named like this, in `FlowSource`,
 | Any other method | `(?).trim` |
 | A function of the program | `src/db.ts#raw`, `src/db.ts#Store.find` |
 
-A last name (`exec`, `Store.find`) works too, and so does the name of the variable
-or property a function is written as the value of (`const send = (x) => ...`,
-`{ send() {} }`). A name finds every function written with it. When a file has
+A last name (`exec`, `Store.find`) works too. A function of the program has several
+names: its own, and that of every variable, property (`api.read`, `api["read"]`,
+`Object.defineProperty(api, "read", ...)`), class and export it is bound to. A name
+finds every function that has it. The name written at a call counts as well: a rule
+that asks for `read` finds `o.read()` where the function got there without that
+name, such as through a parameter. Such a flow is at most `Conservative`, and a
+model never matches this way. When a file has
 several, a flow names the second one with its place, `src/db.ts#raw@120`, and that
 full name finds only this one. `parameter_of_type` takes a written
 type as `express#Request`, or `Request` for a global one.
@@ -393,6 +397,9 @@ no tracked value leaves the program. Test a rule on a flow you know.
   possible flow, whether or not the key names data of the client.
 - A class has the static properties of the class it extends. One the child
   replaces still counts, as a possible flow.
+- `x.prototype.constructor` is a value of unknown origin. `x[key]` is not seen to be
+  the class when the key is `"constructor"`, unless the program also reads a
+  property by that name.
 - `arguments[0]` after its parameter was assigned, and a write into a copy that
   has no name (`[...list][0].name = x`), are neither followed nor reported.
   An `enum` member is a value of unknown origin.
@@ -487,8 +494,9 @@ method). Sources take `output = "result"` (the default) or
 `output = "argument"` with an `argument`, or a `parameter_type`; sinks take
 `arguments` or `arguments_from`; propagators move taint from argument `from`
 (or `"receiver"`, or `"any"` of them) into what argument `to` points to, or into
-the `"result"`. A source with a `parameter_type` can list the `fields` of the
-parameter that are sources; without them all of it is. `receivers = ["?"]` names
+the `"result"`. `"any"` and `"result"` are for TypeScript only, and so are the `fields`
+of a source with a `parameter_type`: the properties of the parameter that are
+sources. Without them all of it is. `receivers = ["?"]` names
 methods on an object whose type the TypeScript program does not show. An invalid table is a
 `polint/flow-model` warning and is left out; the other models still apply. The
 models take part in the run's analysis digests.

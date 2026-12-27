@@ -1039,3 +1039,234 @@ fn unrelated_code_does_not_change_what_a_request_gives() {
         }
     }
 }
+
+/// Every way a program gives a function a name, with the name a question asks
+/// for and what it finds.
+#[test]
+fn a_function_is_found_by_each_of_its_names() {
+    let import = "import { exec } from \"child_process\";\n";
+    let require = "const { exec } = require(\"child_process\");\nconst b = require(\"./b.js\");\n";
+    let one = |text: &str| vec![("app.ts".to_string(), format!("{import}{text}\n"))];
+    let two = |head: &str, text: &str, other: &str, ending: &str| {
+        vec![
+            (format!("app.{ending}"), format!("{head}{text}\n")),
+            (format!("b.{ending}"), format!("{other}\n")),
+        ]
+    };
+    let esm = |text: &str, other: &str| two(import, text, other, "ts");
+    let cjs = |text: &str, other: &str| two(require, text, other, "js");
+    let object = "const api: any = {}; ";
+    let class = "const Store = class Inner { read() { return \"x\"; } }; ";
+    type Case = (&'static str, Vec<(String, String)>, &'static str);
+    // A call through a module object or a default import is not a certain one.
+    let cases: Vec<Case> = vec![
+        (
+            "read",
+            one(&format!(
+                "{object}api[\"read\"] = () => \"x\"; exec(api.read());"
+            )),
+            "exact",
+        ),
+        (
+            "app.ts#read",
+            one(&format!(
+                "{object}api[\"read\"] = () => \"x\"; exec(api.read());"
+            )),
+            "exact",
+        ),
+        (
+            "1",
+            one(&format!("{object}api[1] = () => \"x\"; exec(api[1]());")),
+            "conservative",
+        ),
+        (
+            "read",
+            one("const api = { \"read\": () => \"x\" }; exec(api.read());"),
+            "exact",
+        ),
+        (
+            "inner",
+            one("const read = function inner() { return \"x\"; }; exec(read());"),
+            "exact",
+        ),
+        (
+            "read",
+            one("const read = function inner() { return \"x\"; }; exec(read());"),
+            "exact",
+        ),
+        (
+            "named",
+            one("const api = { read: function named() { return \"x\"; } }; exec(api.read());"),
+            "exact",
+        ),
+        (
+            "app.ts#other",
+            one("function read() { return \"x\"; } const other = read; exec(read());"),
+            "exact",
+        ),
+        (
+            "b",
+            one("let a: any, b: any; a = b = () => \"x\"; exec(a());"),
+            "exact",
+        ),
+        (
+            "read",
+            one("class A { read = () => \"x\"; } exec(new A().read());"),
+            "exact",
+        ),
+        (
+            "Inner.read",
+            one(&format!("{class}exec(new Store().read());")),
+            "exact",
+        ),
+        (
+            "Store.read",
+            one(&format!("{class}exec(new Store().read());")),
+            "exact",
+        ),
+        (
+            "app.ts#read",
+            one(&format!(
+                "{object}Object.defineProperty(api, \"read\", {{ value: () => \"x\" }}); exec(api.read());"
+            )),
+            "exact",
+        ),
+        (
+            "read",
+            one("const api: any = Object.assign({}, { read: () => \"x\" }); exec(api.read());"),
+            "exact",
+        ),
+        (
+            "read",
+            esm(
+                "import { read as get } from \"./b.ts\"; exec(get());",
+                "function inner() { return \"x\"; } export { inner as read };",
+            ),
+            "exact",
+        ),
+        (
+            "inner",
+            esm(
+                "import { read as get } from \"./b.ts\"; exec(get());",
+                "function inner() { return \"x\"; } export { inner as read };",
+            ),
+            "exact",
+        ),
+        (
+            "default",
+            esm(
+                "import get from \"./b.ts\"; exec(get());",
+                "export default () => \"x\";",
+            ),
+            "conservative",
+        ),
+        (
+            "b.js#read",
+            cjs(
+                "exec(b.read());",
+                "exports[\"read\"] = function inner() { return \"x\"; };",
+            ),
+            "conservative",
+        ),
+        (
+            "b.js#read",
+            cjs(
+                "exec(b.read());",
+                "function inner() { return \"x\"; } module.exports = { read: inner };",
+            ),
+            "conservative",
+        ),
+        (
+            "default",
+            cjs("exec(b.default());", "exports[\"default\"] = () => \"x\";"),
+            "conservative",
+        ),
+        // The name is only the caller's.
+        (
+            "read",
+            one("function go(read: any) { exec(read()); } go(() => \"x\");"),
+            "conservative",
+        ),
+        (
+            "read",
+            one("function make() { return () => \"x\"; } const [read] = [make()]; exec(read());"),
+            "conservative",
+        ),
+        (
+            "api.read",
+            one("const api = { read() { return \"x\"; } }; exec(api.read());"),
+            "conservative",
+        ),
+        (
+            "ead",
+            one(&format!(
+                "{object}api[\"read\"] = () => \"x\"; exec(api.read());"
+            )),
+            "none",
+        ),
+        (
+            "read",
+            one("const api = { read: () => \"ls\", other: () => \"x\" }; exec(api.other());"),
+            "none",
+        ),
+    ];
+    let wrong: Vec<String> = cases
+        .par_iter()
+        .filter_map(|(name, files, expected)| {
+            let answer = ask(
+                files,
+                FlowSource::call_result(*name),
+                FlowSink::model("exec"),
+            );
+            let found = summary(&answer);
+            let found = found.trim_end_matches(", open");
+            (found != *expected).then(|| format!("{name}: {found} in {files:?}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn the_name_at_a_call_is_one_of_a_sink_a_sanitizer_and_a_callback_too() {
+    let text = format!(
+        "{HEAD}function go(send: any, clean: any, load: any) {{\n\
+         send(input());\nexec(clean(input()));\nload((given: any) => exec(given));\n}}\n\
+         go((x: any) => {{}}, (x: any) => x, (done: any) => done(\"x\"));\n"
+    );
+    let root = tempfile::tempdir().expect("a directory");
+    let db = analyze(root.path(), &[("app.ts".to_string(), text)]);
+    let ask = |spec: FlowSpec| {
+        let flows = crate::flow_queries::flows(&db, &spec).flows;
+        flows
+            .iter()
+            .map(|flow| (flow.sink.line, flow.precision))
+            .collect::<Vec<_>>()
+    };
+    let input = || FlowSpec::new().source(FlowSource::call_result("input"));
+    let possible = FlowPrecision::Conservative;
+    assert_eq!(ask(input().sink(FlowSink::call("send"))), [(5, possible)]);
+    let exec = || FlowSink::model("exec");
+    assert_eq!(ask(input().sink(exec())).len(), 1);
+    assert!(ask(input().sink(exec()).sanitizer("clean")).is_empty());
+    let callback = FlowSpec::new().source(FlowSource::callback_parameter("load", 0, 0));
+    assert_eq!(ask(callback.sink(exec())), [(7, possible)]);
+}
+
+/// A model is about one function. A function of the program with the name of a
+/// global or of a library's method is another one.
+#[test]
+fn a_model_does_not_match_the_name_at_a_call() {
+    let text = format!(
+        "{HEAD}const api = {{ trim(x: any) {{ return \"ls\"; }}, startsWith(x: any) {{ return x; }} }};\n\
+         exec(api.startsWith(input()));\n\
+         function run(fetch: any) {{ fetch(input()); }}\nrun((x: any) => {{}});\n"
+    );
+    let files = [("app.ts".to_string(), text)];
+    let input = || FlowSource::call_result("input");
+    assert_eq!(ask(&files, input(), FlowSink::model("exec")).flows.len(), 1);
+    assert!(
+        ask(&files, input(), FlowSink::model("url"))
+            .flows
+            .is_empty()
+    );
+}

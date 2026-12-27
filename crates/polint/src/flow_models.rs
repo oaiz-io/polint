@@ -6,14 +6,18 @@
 use std::path::Path;
 
 use crate::analysis_neutral::taint::models::{
-    Models, PropagatorModel, SinkModel, SourceModel, Target,
+    Models, PropagatorFrom, PropagatorModel, SinkModel, SourceModel, Target,
 };
 use crate::diagnostics::{Diagnostic, TextRange};
 use crate::go::model_files::{ModelFile, model_files};
 
 /// The keys a table of each kind may have.
 const TARGET_KEYS: &[&str] = &["function", "functions", "receivers", "methods"];
-const SOURCE_KEYS: &[&str] = &["kind", "output", "argument", "parameter_type", "fields"];
+const SOURCE_KEYS: &[&str] = &["kind", "output", "argument", "parameter_type"];
+/// A key only a TypeScript source has.
+const FIELDS_KEY: &str = "fields";
+/// What the names of Go's tables start with.
+pub(crate) const GO_PREFIX: &str = "go_flow_";
 const SINK_KEYS: &[&str] = &["kind", "arguments", "arguments_from"];
 const PROPAGATOR_KEYS: &[&str] = &["from", "to"];
 
@@ -100,7 +104,11 @@ fn read_table(
         return Err("must be a table".to_string());
     };
     let allowed: Vec<&str> = match kind {
-        "source" => TARGET_KEYS.iter().chain(SOURCE_KEYS).copied().collect(),
+        "source" => {
+            let fields = (prefix != GO_PREFIX).then_some(FIELDS_KEY);
+            let keys = TARGET_KEYS.iter().chain(SOURCE_KEYS).copied();
+            keys.chain(fields).collect()
+        }
         "sink" => TARGET_KEYS.iter().chain(SINK_KEYS).copied().collect(),
         "sanitizer" | "opaque" => TARGET_KEYS.to_vec(),
         "propagator" => TARGET_KEYS.iter().chain(PROPAGATOR_KEYS).copied().collect(),
@@ -154,7 +162,16 @@ fn read_table(
             }
         }
         _ => {
-            let model: PropagatorModel = entry.clone().try_into().map_err(parse_error)?;
+            let mut model: PropagatorModel = entry.clone().try_into().map_err(parse_error)?;
+            if prefix == GO_PREFIX {
+                // Go moves taint into an argument, and from one or the receiver.
+                if let Some(to) = table.get("to") {
+                    to.clone().try_into::<u16>().map_err(parse_error)?;
+                }
+                if let PropagatorFrom::Named(from) = &mut model.from {
+                    *from = "receiver".to_string();
+                }
+            }
             check_target(&model.target)?;
             models.propagators.push(model);
         }

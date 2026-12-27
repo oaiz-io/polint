@@ -166,9 +166,8 @@ pub(crate) struct Stmt {
 pub(crate) struct FlowFunction {
     /// The qualified name (`example.com/app.F`, `(*example.com/app.T).M`).
     pub(crate) name: String,
-    /// The name as it is written, when `name` also says which of the file's
-    /// functions of that name this is.
-    pub(crate) written_name: Option<String>,
+    /// The other names the body is written with, as qualified as `name`.
+    pub(crate) written_names: Vec<String>,
     /// The package (the unit) the body belongs to.
     pub(crate) unit: String,
     /// The file the body is written in, as the frontend names it.
@@ -211,6 +210,8 @@ pub(crate) struct Unsure {
     pub(crate) exposed: bool,
     /// Constructs that can use any value of the body unseen, with their lines.
     pub(crate) untracked: BTreeSet<(u32, String)>,
+    /// The name a call is written with (`api.read`), by its statement.
+    pub(crate) called_as: BTreeMap<u32, String>,
     /// What is particular about a call, by its statement.
     pub(crate) calls: BTreeMap<u32, CallShape>,
 }
@@ -276,7 +277,8 @@ impl FlowFunction {
 
     /// The names a question or a model finds the body by.
     pub(crate) fn known_names(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(self.name.as_str()).chain(self.written_name.as_deref())
+        let written = self.written_names.iter().map(String::as_str);
+        std::iter::once(self.name.as_str()).chain(written)
     }
 
     pub(crate) fn call_shape(&self, stmt: u32) -> CallShape {

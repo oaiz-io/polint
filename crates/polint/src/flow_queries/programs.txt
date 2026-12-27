@@ -1562,3 +1562,9 @@ class A { static c: any = input(); } const a = new A(); exec((a.constructor as a
 class A { static get c(): any { return input(); } } class B extends A {} exec(B.c);
 === static property: set through instance | flow | conservative, open
 class A { static c: any; put() { (this.constructor as any).c = input(); } } new A().put(); exec(A.c);
+=== static property: by prototype | flow | none, open
+class Base { static token: any = input(); } class Leaf extends Base {}
+exec((Leaf.prototype.constructor as any).token);
+=== static property: by prototype other | no flow | none
+class Base { static token: any = input(); static other = "ls"; } class Leaf extends Base {}
+exec((Leaf as any).other); exec(String((Leaf.prototype as any).name));

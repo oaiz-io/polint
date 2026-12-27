@@ -5,11 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use oxc_ast::ast::{
-    ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, CallExpression, Class,
-    ClassElement, Expression, FormalParameters, Function, IdentifierReference, ImportExpression,
-    MethodDefinitionKind, NewExpression, ObjectProperty, Program, PropertyKey, PropertyKind,
-    Statement, TSType, TSTypeName, TaggedTemplateExpression, UpdateExpression, VariableDeclaration,
-    VariableDeclarator,
+    ArrowFunctionExpression, AssignmentExpression, CallExpression, Class, ClassElement, Expression,
+    FormalParameters, Function, IdentifierReference, ImportExpression, MethodDefinitionKind,
+    NewExpression, ObjectProperty, Program, PropertyKey, PropertyKind, Statement, TSType,
+    TSTypeName, TaggedTemplateExpression, UpdateExpression, VariableDeclaration,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::ScopeFlags;
@@ -64,9 +63,8 @@ pub(crate) struct BodyShape {
     /// The function has a rest parameter, after every declared one.
     pub(crate) rest: bool,
     pub(crate) role: Role,
-    /// The function's own name, or that of the variable or property it is
-    /// written as the value of.
-    pub(crate) name: Option<String>,
+    /// The function's own name, and that of a property it is defined as.
+    pub(crate) names: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -84,6 +82,7 @@ pub(crate) enum Role {
 /// A class: its members run on an object the class creates.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ClassShape {
+    pub(crate) name: Option<String>,
     pub(crate) derived: bool,
     /// The parent, when it is a name.
     pub(crate) parent: Option<String>,
@@ -112,7 +111,7 @@ pub(super) fn read_syntax(program: &Program<'_>, source: &str) -> FileSyntax {
         source,
         out: FileSyntax::default(),
         key: None,
-        name: None,
+        defined: None,
         functions: Vec::new(),
     };
     reader.visit_program(program);
@@ -125,8 +124,8 @@ struct Reader<'s> {
     out: FileSyntax,
     /// The span and role of the member whose function is visited next.
     key: Option<(Span, Role)>,
-    /// The function that is the value of a variable or property, with its name.
-    name: Option<(Span, String)>,
+    /// The function that is the value of a property defined by its name.
+    defined: Option<(Span, String)>,
     /// The enclosing functions, outermost first.
     functions: Vec<Bytes>,
 }
@@ -162,25 +161,17 @@ impl Reader<'_> {
                 .collect()
         });
         self.functions.push(bytes(key));
-        let name = self.name.take().filter(|(value, _)| *value == span);
+        let defined = self.defined.take_if(|(value, _)| *value == span);
         let shape = self.out.bodies.entry(bytes(key)).or_default();
         shape.scope = bytes(span);
+        if let Role::Getter(Some(name)) | Role::Setter(Some(name)) = &role {
+            shape.names.push(name.clone());
+        }
+        shape.names.extend(defined.map(|(_, name)| name));
         shape.role = role;
-        shape.name = name.map(|(_, name)| name);
         shape.parameters = types;
         shape.rest = parameters.is_some_and(|parameters| parameters.rest.is_some());
         shape
-    }
-
-    /// Notes the name a function gets from what it is the value of.
-    fn value_of(&mut self, name: Option<String>, value: &Expression<'_>) {
-        let value = value.get_inner_expression();
-        if matches!(
-            value,
-            Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_)
-        ) {
-            self.name = name.map(|name| (value.span(), name));
-        }
     }
 
     fn call(&mut self, span: Span) -> CallSiteId {
@@ -210,9 +201,8 @@ impl<'a> Visit<'a> for Reader<'_> {
             return;
         }
         let shape = self.enter(function.span, Some(&function.params));
-        if let Some(id) = &function.id {
-            shape.name.get_or_insert_with(|| id.name.to_string());
-        }
+        let own = function.id.as_ref().map(|id| id.name.to_string());
+        shape.names.extend(own);
         shape.asynchronous = function.r#async;
         shape.generator = function.generator;
         walk::walk_function(self, function, flags);
@@ -225,27 +215,6 @@ impl<'a> Visit<'a> for Reader<'_> {
         shape.asynchronous = function.r#async;
         walk::walk_arrow_function_expression(self, function);
         self.functions.pop();
-    }
-
-    fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
-        if let Some(value) = &declarator.init {
-            let name = declarator.id.get_identifier_name();
-            self.value_of(name.map(|name| name.to_string()), value);
-        }
-        walk::walk_variable_declarator(self, declarator);
-    }
-
-    fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
-        self.visit_assignment_target(&assignment.left);
-        let name = match &assignment.left {
-            AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.to_string()),
-            AssignmentTarget::StaticMemberExpression(member) => {
-                Some(member.property.name.to_string())
-            }
-            _ => None,
-        };
-        self.value_of(name, &assignment.right);
-        self.visit_expression(&assignment.right);
     }
 
     fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
@@ -266,13 +235,10 @@ impl<'a> Visit<'a> for Reader<'_> {
                 self.visit_property_key(&property.key);
                 self.key = key;
             }
-            self.value_of(name(), &property.value);
             self.visit_expression(&property.value);
             return;
         }
-        self.visit_property_key(&property.key);
-        self.value_of(name(), &property.value);
-        self.visit_expression(&property.value);
+        walk::walk_object_property(self, property);
     }
 
     fn visit_class(&mut self, class: &Class<'a>) {
@@ -280,6 +246,7 @@ impl<'a> Visit<'a> for Reader<'_> {
             return;
         }
         let mut shape = ClassShape {
+            name: class.id.as_ref().map(|id| id.name.to_string()),
             derived: class.super_class.is_some(),
             parent: class
                 .super_class
@@ -343,7 +310,6 @@ impl<'a> Visit<'a> for Reader<'_> {
                         Role::Field(property_name(&property.key, property.computed)),
                     ));
                     self.enter(span, None);
-                    self.value_of(property_name(&property.key, property.computed), value);
                     self.visit_expression(value);
                     self.functions.pop();
                 }
@@ -368,6 +334,7 @@ impl<'a> Visit<'a> for Reader<'_> {
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         self.call(normalized_call_expression_span(self.source, call));
+        self.defined = defined_property(call).or(self.defined.take());
         walk::walk_call_expression(self, call);
     }
 
@@ -386,6 +353,30 @@ impl<'a> Visit<'a> for Reader<'_> {
         self.call(import.span);
         walk::walk_import_expression(self, import);
     }
+}
+
+/// The function `Object.defineProperty(o, "name", { value: function () {} })`
+/// gives a property, with the property's name.
+fn defined_property(call: &CallExpression<'_>) -> Option<(Span, String)> {
+    let method = call.callee.as_member_expression()?;
+    if method.static_property_name() != Some("defineProperty") {
+        return None;
+    }
+    let [_, name, descriptor] = call.arguments.as_slice() else {
+        return None;
+    };
+    let Expression::StringLiteral(name) = name.as_expression()? else {
+        return None;
+    };
+    let Expression::ObjectExpression(descriptor) = descriptor.as_expression()? else {
+        return None;
+    };
+    let value = descriptor.properties.iter().find_map(|property| {
+        let property = property.as_property()?;
+        let key = property_name(&property.key, property.computed)?;
+        (key == "value").then(|| property.value.get_inner_expression().span())
+    })?;
+    Some((value, name.value.to_string()))
 }
 
 /// Whether an expression assigns a variable while it is evaluated. A value read

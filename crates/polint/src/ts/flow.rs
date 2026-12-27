@@ -9,6 +9,7 @@
 mod body;
 mod definitions;
 mod exposure;
+mod names;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -78,6 +79,10 @@ struct Lowering<'db> {
     /// The written name of each function whose name in the flow program also
     /// says where it is, because the file has another one of that name.
     written_names: HashMap<String, String>,
+    /// The names functions and classes have of themselves.
+    own_names: Vec<(String, String)>,
+    /// The properties and shared variables that hold a value.
+    bindings: Vec<(FnId, Slot, Sym)>,
     by_span: HashMap<(FileId, Bytes), FunctionId>,
     /// The call graph's rows for each call, by where the call is written.
     edges: HashMap<(FileId, Bytes, FunctionId), Vec<&'db RefinedCallEdgeFact>>,
@@ -343,6 +348,8 @@ impl<'db> Lowering<'db> {
             program,
             names,
             written_names,
+            own_names: Vec::new(),
+            bindings: Vec::new(),
             by_span,
             edges,
             requests,
@@ -415,6 +422,7 @@ impl<'db> Lowering<'db> {
         self.call_accessors();
         self.program.link();
         let index = ProgramIndex::new(&self.program);
+        names::settle(&mut self, &index);
         exposure::settle(&mut self, &index);
         self.unread.sort();
         self.unread.dedup();

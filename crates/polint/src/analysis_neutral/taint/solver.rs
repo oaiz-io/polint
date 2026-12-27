@@ -448,17 +448,34 @@ struct CallMatch {
     propagators: Vec<(Taken, Given)>,
     /// A source or sink model names the callee.
     known: bool,
+    /// The sinks and sources only the name written at the call matches. The
+    /// function it reaches can have another name.
+    sinks_by_call: Vec<usize>,
+    sources_by_call: Vec<usize>,
 }
 
 impl CallMatch {
     fn of(name: &str, query: &Query, models: &ExternalModels, verbatim: bool) -> CallMatch {
+        CallMatch::by(query, models, |matcher| matcher.matches(name, verbatim))
+    }
+
+    /// What a name written at a call matches: a model's names are of functions.
+    fn written(name: &str, query: &Query) -> CallMatch {
+        CallMatch::by(
+            query,
+            &ExternalModels::default(),
+            |matcher| matches!(matcher, Matcher::Name(pattern) if pattern.matches(name)),
+        )
+    }
+
+    fn by(query: &Query, models: &ExternalModels, names: impl Fn(&Matcher) -> bool) -> CallMatch {
         CallMatch {
             sinks: query
                 .sinks
                 .iter()
                 .enumerate()
                 .filter(|(_, sink)| match sink {
-                    SinkSpec::CallArgument { callee, .. } => callee.matches(name, verbatim),
+                    SinkSpec::CallArgument { callee, .. } => names(callee),
                     SinkSpec::Return => false,
                 })
                 .map(|(index, _)| index)
@@ -470,9 +487,7 @@ impl CallMatch {
                 .filter(|(_, source)| match source {
                     SourceSpec::CallResult { callee, .. }
                     | SourceSpec::CallArgumentPointee { callee, .. }
-                    | SourceSpec::CallbackParameter { callee, .. } => {
-                        callee.matches(name, verbatim)
-                    }
+                    | SourceSpec::CallbackParameter { callee, .. } => names(callee),
                     SourceSpec::Parameter { .. }
                     | SourceSpec::UnknownOrigin
                     | SourceSpec::Named { .. } => false,
@@ -484,18 +499,28 @@ impl CallMatch {
                 .iter()
                 .chain(models.sanitizers.iter())
                 .chain(models.opaque.iter())
-                .any(|matcher| matcher.matches(name, verbatim)),
+                .any(&names),
             propagators: models
                 .propagators
                 .iter()
-                .filter(|propagator| propagator.callee.matches(name, verbatim))
+                .filter(|propagator| names(&propagator.callee))
                 .map(|propagator| (propagator.from, propagator.to))
                 .collect(),
-            known: models
-                .known
-                .iter()
-                .any(|matcher| matcher.matches(name, verbatim)),
+            known: models.known.iter().any(names),
+            ..CallMatch::default()
         }
+    }
+
+    /// Adds what the name written at the call matches. It says what the reader
+    /// of a call sees, so only the question's own names are looked for.
+    fn merge_written(&mut self, written: &CallMatch) {
+        let new = |found: &[usize], known: &[usize]| {
+            let found = found.iter().filter(|at| !known.contains(at));
+            found.copied().collect::<Vec<_>>()
+        };
+        self.sinks_by_call = new(&written.sinks, &self.sinks);
+        self.sources_by_call = new(&written.sources, &self.sources);
+        self.merge(written);
     }
 
     fn is_empty(&self) -> bool {
@@ -725,6 +750,7 @@ impl<'p> Solver<'p> {
     fn match_calls(&self, models: &ExternalModels) -> FxHashMap<(FnId, u32), CallMatch> {
         let mut by_name: FxHashMap<&'p str, usize> = FxHashMap::default();
         let mut name_matches: Vec<CallMatch> = Vec::new();
+        let mut by_written: FxHashMap<&'p str, CallMatch> = FxHashMap::default();
         let mut matches = FxHashMap::default();
         let program = self.program;
         for (id, function) in program.functions.iter().enumerate() {
@@ -759,6 +785,13 @@ impl<'p> Solver<'p> {
                         name_matches.len() - 1
                     });
                     call.merge(&name_matches[entry]);
+                }
+                if let Some(written) = function.unsure.called_as.get(&(stmt_index as u32)) {
+                    let found = by_written.entry(written);
+                    let found = found.or_insert_with(|| CallMatch::written(written, self.query));
+                    if !found.is_empty() {
+                        call.merge_written(found);
+                    }
                 }
                 if !call.is_empty() {
                     call.finish();
@@ -820,7 +853,7 @@ impl<'p> Solver<'p> {
     pub(crate) fn run(mut self) -> QueryOutput {
         let mut top_frames: BTreeMap<FnId, usize> = BTreeMap::new();
         let mut pending: VecDeque<(usize, Vec<Arrival>, usize)> = VecDeque::new();
-        self.possible = self.possible_callbacks();
+        self.possible = self.possible_sources();
         for (function, facts) in self.seeds() {
             let frame = self.new_frame(function);
             top_frames.insert(function, frame);
@@ -1211,24 +1244,30 @@ impl<'p> Solver<'p> {
         seeds
     }
 
-    /// The callback parameters of which it is only possible that the query's
-    /// function calls them: a spread can move the callback, the argument can
-    /// hold another one, or the call can be to another function.
-    fn possible_callbacks(&self) -> FxHashSet<(FnId, Fact)> {
+    /// The sources of which it is only possible that the query means them: the
+    /// call is known by the name it is written with, or a callback's parameter
+    /// where a spread can move the callback, the argument can hold another one,
+    /// or the call can be to another function.
+    fn possible_sources(&self) -> FxHashSet<(FnId, Fact)> {
         let mut possible = FxHashSet::default();
         let mut certain = FxHashSet::default();
         for ((id, stmt), call) in &self.matches {
             for source in &call.sources {
+                let function = self.program.function(*id);
+                let facts = self.call_source_facts(*id, *stmt, *source);
+                if call.sources_by_call.contains(source) {
+                    possible.extend(facts);
+                    continue;
+                }
                 let SourceSpec::CallbackParameter { argument, .. } = &self.query.sources[*source]
                 else {
+                    certain.extend(facts);
                     continue;
                 };
-                let function = self.program.function(*id);
                 let position = argument.saturating_add(u16::from(self.program.strict));
                 let spread = function.call_shape(*stmt).spread;
                 let moved = spread.is_some_and(|first| position >= first);
                 let open = spread.is_none() && function.unsure.may.contains(stmt);
-                let facts = self.call_source_facts(*id, *stmt, *source);
                 if moved || open || facts.len() > 1 {
                     possible.extend(facts);
                 } else {
@@ -2601,6 +2640,10 @@ impl<'p> Solver<'p> {
         if self.program.strict {
             // The sink is only possible, or gets something that holds the value.
             precision = precision.max(self.call_precision(hit_frame, hit.stmt));
+            let call = self.matches.get(&(sink_function, hit.stmt));
+            if call.is_some_and(|call| call.sinks_by_call.contains(&hit.sink)) {
+                precision = precision.max(Precision::Conservative);
+            }
             if !hit.fact.path.is_empty() {
                 precision = precision.max(Precision::Conservative);
             }

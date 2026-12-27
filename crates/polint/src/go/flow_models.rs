@@ -5,11 +5,11 @@
 
 use std::path::Path;
 
-use crate::flow_models::FlowModels;
+use crate::flow_models::{FlowModels, GO_PREFIX};
 
 /// The built-in Go models and a repository's own.
 pub(crate) fn load_flow_models(root: &Path) -> FlowModels {
-    crate::flow_models::load(root, include_str!("flow_models.toml"), "go_flow_")
+    crate::flow_models::load(root, include_str!("flow_models.toml"), GO_PREFIX)
 }
 
 #[cfg(test)]
@@ -187,6 +187,40 @@ function = "a.Compare"
                 .sinks
                 .iter()
                 .all(|sink| sink.target.function.as_deref() != Some("a.Raw"))
+        );
+    }
+
+    /// What only TypeScript tables can say means nothing in a Go table.
+    #[test]
+    fn keys_and_values_of_typescript_tables_are_no_part_of_go_ones() {
+        let root = tempfile::tempdir().unwrap();
+        write(
+            root.path(),
+            "mark.toml",
+            "[[go_flow_source]]\nkind = \"mark\"\nparameter_type = \"*app.Row\"\n\
+             fields = [\"Key\"]\n\
+             [[go_flow_propagator]]\nfunction = \"app.F\"\nfrom = 0\nto = \"result\"\n\
+             [[go_flow_propagator]]\nfunction = \"app.G\"\nfrom = \"any\"\nto = 1\n",
+        );
+        let loaded = load_flow_models(root.path());
+        assert!(loaded.models.sources_of_kind("mark").is_empty());
+        assert_eq!(loaded.problems.len(), 2, "{}", loaded.problems.join("; "));
+        let said = |text: &str| loaded.problems.iter().any(|problem| problem.contains(text));
+        assert!(said("unknown field `fields`"));
+        assert!(said("expected u16"));
+        let external = loaded.models.external();
+        let added: Vec<_> = external
+            .propagators
+            .iter()
+            .filter(|propagator| {
+                propagator.callee.matches("app.F", false)
+                    || propagator.callee.matches("app.G", false)
+            })
+            .map(|propagator| propagator.from)
+            .collect();
+        assert_eq!(
+            added,
+            [crate::analysis_neutral::taint::solver::Taken::Receiver]
         );
     }
 }

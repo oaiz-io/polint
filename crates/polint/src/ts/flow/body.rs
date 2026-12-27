@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::definitions::{Blocks, Definitions, Reaching, Var};
 use super::{Created, Import, Length, Lowering, Module, PropertyRead, PropertyWrite};
-use crate::analysis_api::{ANONYMOUS_CALLABLE_PREFIX, SourceFile};
+use crate::analysis_api::SourceFile;
 use crate::analysis_neutral::calls::facts::{CallTargetStatus, ClaimTier};
 use crate::analysis_neutral::ids::{CallSiteId, MirOpId, PlaceId};
 use crate::analysis_neutral::mir_body::{MirBlock, MirBody, MirTerminatorKind, SuspendKind};
@@ -15,6 +15,7 @@ use crate::analysis_neutral::places::{PlaceFact, PlaceProjection, PlaceRoot};
 use crate::analysis_neutral::refined_calls::facts::RefinedCallEdgeFact;
 use crate::analysis_neutral::taint::ir::{
     Algorithm, CallMode, CallShape, Callee, FlowFunction, Operand, Pos, Slot, Step, Stmt, StmtKind,
+    Sym,
 };
 use crate::internal_core::{FileId, Span};
 use crate::ts::constraints::platform::{self, Invocation, Method, Operation};
@@ -76,9 +77,6 @@ struct File<'a, 'db> {
     /// By body, in the order of the lowered bodies.
     shapes: Vec<BodyShape>,
     names: Vec<String>,
-    /// The name each body is written with, when its name in the flow
-    /// program is another one.
-    written_names: Vec<Option<String>>,
     parents: Vec<Option<usize>>,
     /// The module's own body: the one no other surrounds.
     module: Option<usize>,
@@ -95,6 +93,8 @@ struct File<'a, 'db> {
     calls: HashMap<CallSiteId, (&'a MirValue, &'a [PlaceId])>,
     /// Global names the file assigns, which then may not be the platform's.
     replaced: HashSet<&'a str>,
+    /// The class whose field a body initializes.
+    field_classes: HashMap<usize, String>,
     /// Each body's parameter roots, by position.
     parameters: Vec<BTreeMap<u32, &'a PlaceRoot>>,
     /// The lines and names of the constructs that can use any name of a body.
@@ -107,6 +107,10 @@ pub(super) fn lower_file(lowering: &mut Lowering<'_>, source: &SourceFile, mir: 
         file.class(lowering, *class, shape, source);
     }
     for (body, shape) in file.shapes.iter().enumerate() {
+        for name in &shape.names {
+            let written = format!("{}#{name}", file.path);
+            lowering.own_names.push((file.names[body].clone(), written));
+        }
         let accessors = match &shape.role {
             Role::Getter(name) => Some((name, true)),
             Role::Setter(name) => Some((name, false)),
@@ -175,21 +179,6 @@ impl<'a, 'db> File<'a, 'db> {
                 name
             });
         }
-        let written_names = (0..names.len())
-            .map(|at| {
-                let name = &names[at];
-                let known = lowering.written_name(name);
-                let helper = mir.helpers.contains(&bodies[at].id);
-                let written = shapes[at].name.as_ref().filter(|_| {
-                    // The function facts name most of them, a method with its class.
-                    helper || known.contains(ANONYMOUS_CALLABLE_PREFIX)
-                });
-                match written {
-                    Some(written) => Some(format!("{}#{written}", source.relative_path)),
-                    None => (known != name).then(|| known.to_string()),
-                }
-            })
-            .collect();
         let mut file = File {
             id: source.id,
             path: &source.relative_path,
@@ -205,13 +194,13 @@ impl<'a, 'db> File<'a, 'db> {
             declared: vec![HashSet::new(); bodies.len()],
             shapes,
             names,
-            written_names,
             captured: HashSet::new(),
             shared: HashSet::new(),
             imports: HashMap::new(),
             required: HashMap::new(),
             calls: HashMap::new(),
             replaced: HashSet::new(),
+            field_classes: HashMap::new(),
             parameters: vec![BTreeMap::new(); bodies.len()],
             opaque: vec![BTreeSet::new(); bodies.len()],
         };
@@ -245,6 +234,20 @@ impl<'a, 'db> File<'a, 'db> {
             } = &operation.kind
             {
                 file.calls.insert(*site, (callee, arguments));
+            }
+        }
+        for (class, shape) in &mir.syntax.classes {
+            let Some(class) = file.class_name(lowering, *class) else {
+                continue;
+            };
+            let written = lowering.written_name(&class).strip_prefix(file.path);
+            let Some(name) = written.and_then(|name| name.strip_prefix('#')) else {
+                continue;
+            };
+            for field in shape.fields.iter().chain(&shape.statics) {
+                if let Some(body) = mir.bodies.get(field) {
+                    file.field_classes.insert(body.0 as usize, name.to_string());
+                }
             }
         }
         file.declare(bodies);
@@ -550,12 +553,15 @@ impl<'a, 'db> File<'a, 'db> {
             .filter_map(|method| self.body_name(*method))
             .collect();
         lowering.methods.insert(name.clone(), methods);
+        if let Some(own) = &shape.name {
+            let written = format!("{}#{own}", self.path);
+            lowering.own_names.push((name.clone(), written));
+        }
         if shape.constructor {
             return;
         }
         let span = source.span_from_byte_range(class.0 as usize, class.1 as usize);
         let mut function = FlowFunction {
-            written_name: lowering.written_names.get(&name).cloned(),
             name,
             unit: self.path.to_string(),
             file: self.path.to_string(),
@@ -670,6 +676,31 @@ fn declared_name(root: &PlaceRoot) -> Option<(crate::internal_core::FunctionId, 
     }
 }
 
+/// The name a call is written with: the last property and what is named before it.
+fn called_as(callee: &PlaceFact) -> Option<String> {
+    let mut parts = Vec::new();
+    for projection in callee.projections.iter().rev() {
+        let (PlaceProjection::Property(name) | PlaceProjection::IndexKnown(name)) = projection
+        else {
+            break;
+        };
+        parts.push(name.as_str());
+        // A path in a name is not read as one of a package.
+        if name.contains('/') {
+            return Some(name.clone());
+        }
+    }
+    if parts.len() == callee.projections.len() {
+        let named = match &callee.root {
+            PlaceRoot::Unknown { evidence: name } | PlaceRoot::Global { name, .. } => Some(&**name),
+            root => declared_name(root).map(|(_, name)| name),
+        };
+        parts.extend(named);
+    }
+    parts.reverse();
+    (!parts.is_empty()).then(|| parts.join("."))
+}
+
 fn written(kind: &MirOperationKind) -> Option<PlaceId> {
     match kind {
         // An unknown write says only that the property may have changed.
@@ -773,6 +804,7 @@ struct Body<'l, 'db, 'a> {
     writes: Vec<PropertyWrite>,
     lengths: Vec<Length>,
     created: Vec<Created>,
+    bindings: Vec<(Slot, Sym)>,
     /// Writes to the prototype every object of a class reads from.
     prototypes: BTreeSet<(u32, String)>,
     this: Slot,
@@ -822,7 +854,6 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         let mut this = Body {
             out: FlowFunction {
                 name: file.names[at].clone(),
-                written_name: file.written_names[at].clone(),
                 unit: file.path.to_string(),
                 file: file.path.to_string(),
                 results: 1,
@@ -841,6 +872,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             writes: Vec::new(),
             lengths: Vec::new(),
             created: Vec::new(),
+            bindings: Vec::new(),
             prototypes: BTreeSet::new(),
             this: 0,
             arguments: None,
@@ -1063,6 +1095,11 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         self.lowering
             .lengths
             .extend(self.lengths.into_iter().map(|length| (id, length)));
+        self.lowering.bindings.extend(
+            self.bindings
+                .into_iter()
+                .map(|(slot, name)| (id, slot, name)),
+        );
         self.lowering
             .created
             .extend(self.created.into_iter().map(|created| (id, created)));
@@ -1283,6 +1320,14 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         }
     }
 
+    /// Notes the name of the property or shared variable a value is in.
+    fn bind(&mut self, value: Operand, name: &str) {
+        if let Operand::Slot(slot) = value {
+            let name = self.lowering.program.symbol(name);
+            self.bindings.push((slot, name));
+        }
+    }
+
     fn import(&mut self, import: Import<'db>) -> Operand {
         if let Some((path, name)) = import.declaration {
             return self.declaration(path, name);
@@ -1412,6 +1457,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         let (PlaceRoot::Unknown { evidence: name } | PlaceRoot::Global { name, .. }) = root else {
             return;
         };
+        self.bind(value, name);
         let cell = match self.file.binding(self.at, name) {
             Binding::Declared(owner) => self.variable_cell(owner, name),
             Binding::Exports => self.own_exports(),
@@ -1526,8 +1572,14 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         if count >= named && named == 0 {
             self.model_source(place, 0, base);
         }
+        let is = |at: usize, name: &str| matches!(projections.get(at), Some(PlaceProjection::Property(found)) if found == name);
         for (at, projection) in projections.iter().enumerate() {
-            base = self.part(base, projection);
+            base = if is(at, "constructor") && at > 0 && is(at - 1, "prototype") {
+                // Which class it is is not followed.
+                self.outside()
+            } else {
+                self.part(base, projection)
+            };
             if at == 0 {
                 self.model_source(place, 1, base);
             }
@@ -1607,6 +1659,12 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         {
             let construct = (self.pos.line, "prototype".to_string());
             self.prototypes.insert(construct);
+        }
+        if let PlaceProjection::Property(name) | PlaceProjection::IndexKnown(name) = last {
+            self.bind(value, name);
+            if let Some(class) = self.file.field_classes.get(&self.at) {
+                self.bind(value, &format!("{class}.{name}"));
+            }
         }
         let base = self.read_part(place, before.len());
         let (step, certain) = self.step(last);
@@ -1713,6 +1771,9 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         };
         let slot = self.slot();
         self.value(value, slot);
+        if let (Some(name), MirAggregateKind::Object) = (name, kind) {
+            self.bind(Operand::Slot(slot), name);
+        }
         self.put(object, vec![Step::Deref, step], Operand::Slot(slot));
     }
 
@@ -1940,6 +2001,9 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             mode: CallMode::Call,
         });
         self.out.unsure.calls.insert(stmt, shape);
+        if let Some(name) = place.and_then(called_as) {
+            self.out.unsure.called_as.insert(stmt, name);
+        }
         if targets.open && !translated {
             self.out.unsure.open.insert(stmt);
         }
