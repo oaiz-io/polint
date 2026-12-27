@@ -92,7 +92,11 @@ fn check(files: &[(&str, &str)]) -> (Vec<String>, String) {
     );
     write_file(
         &root.join("stubs/audit/audit.go"),
-        "package audit\n\nvar all []string\n\nfunc Keep(s string) { all = append(all, s) }\n",
+        "package audit\n\nvar all []string\n\nfunc Keep(s string) { all = append(all, s) }\n\n\
+         type Box struct{ Text string }\n\n\
+         func View(b *Box) *Box { return b }\n\n\
+         func Copy(b *Box) *Box { c := *b; return &c }\n\n\
+         func Check(s string) error { return nil }\n",
     );
     for (path, text) in files {
         write_file(&root.join(path), text);
@@ -133,4 +137,34 @@ fn a_value_given_to_a_library_without_a_model_leaves_the_question_open() {
     let (flows, summary) = check(&[("app/server.go", SERVER), ("app/log.go", audited)]);
     assert_eq!(flows, ["Filter", "Search", "sorted"]);
     assert_eq!(summary, "complete: false example.com/audit.Keep");
+}
+
+/// What a repository says of a library: a result shares memory unless it is a copy, and
+/// an error quotes what went in although nothing else comes back.
+#[test]
+fn a_table_says_what_a_library_function_does_with_a_value() {
+    let models = "[[go_flow_propagator]]\nfunction = \"example.com/audit.View\"\n\
+        from = 0\nto = \"result\"\n\n\
+        [[go_flow_propagator]]\nfunction = \"example.com/audit.Copy\"\n\
+        from = 0\nto = \"result\"\nfresh = true\n\n\
+        [[go_flow_opaque]]\nfunction = \"example.com/audit.Check\"\n";
+    let handlers = "package app\n\nimport (\n\t\"net/http\"\n\n\t\"example.com/audit\"\n)\n\n\
+        func (s *Server) Viewed(w http.ResponseWriter, r *http.Request) {\n\
+        \tbox := &audit.Box{}\n\
+        \taudit.View(box).Text = r.FormValue(\"name\")\n\
+        \ts.db.Query(box.Text)\n}\n\n\
+        func (s *Server) Copied(w http.ResponseWriter, r *http.Request) {\n\
+        \tbox := &audit.Box{}\n\
+        \taudit.Copy(box).Text = r.FormValue(\"name\")\n\
+        \ts.db.Query(box.Text)\n}\n\n\
+        func (s *Server) Checked(w http.ResponseWriter, r *http.Request) {\n\
+        \tif err := audit.Check(r.FormValue(\"name\")); err != nil {\n\
+        \t\ts.db.Query(err.Error())\n\t}\n}\n";
+    let (flows, summary) = check(&[
+        ("app/server.go", SERVER),
+        ("app/box.go", handlers),
+        (".polint/models/audit.toml", models),
+    ]);
+    assert_eq!(flows, ["Checked", "Filter", "Search", "Viewed", "sorted"]);
+    assert_eq!(summary, "complete: true ");
 }
