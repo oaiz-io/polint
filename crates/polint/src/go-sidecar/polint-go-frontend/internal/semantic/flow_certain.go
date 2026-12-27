@@ -16,8 +16,11 @@ import (
 // Two kinds of memory are that simple. One is a local variable whose address goes
 // nowhere: every store to it is known. The other is a field no statement assigns
 // once the object that has it is made. All other memory, elements included, can
-// hold another value by the time it is read.
+// hold another value by the time it is read, and so can the fields of a type whose
+// package the program has no source of.
 type certainMoves struct {
+	prog  *ssa.Program
+	cg    *callGraphAnalysis
 	moves map[ssa.Instruction]bool
 	// changed holds the fields that can get another value after their object is
 	// made.
@@ -25,13 +28,19 @@ type certainMoves struct {
 	// handed holds the types whose objects were looked through already, as a value
 	// and behind a pointer.
 	handed [2]typeutil.Map
+	// shortened are the types of the elements of lists that can be shorter than their
+	// array: an append then writes over an element that another list can still see.
+	shortened typeutil.Map
 }
 
 // maxTypeDepth stops at a generic type that holds ever larger instances of itself.
 const maxTypeDepth = 32
 
-func findCertainMoves(funcs map[*ssa.Function]bool) *certainMoves {
+func findCertainMoves(prog *ssa.Program, cg *callGraphAnalysis) *certainMoves {
+	funcs := cg.funcs
 	c := &certainMoves{
+		prog:    prog,
+		cg:      cg,
 		moves:   make(map[ssa.Instruction]bool),
 		changed: make(map[*types.Var]bool),
 	}
@@ -43,6 +52,7 @@ func findCertainMoves(funcs map[*ssa.Function]bool) *certainMoves {
 					findFills(alloc, block.Instrs[at+1:], fills)
 					c.ownVariable(alloc)
 				}
+				c.findShortened(instr)
 			}
 		}
 	}
@@ -70,6 +80,43 @@ func findCertainMoves(funcs map[*ssa.Function]bool) *certainMoves {
 		}
 	}
 	return c
+}
+
+// findShortened notes the lists that an instruction can give a length below that of
+// their array: a list cut to a length, or one the library gives back of what it gets
+// (`slices.Delete`).
+func (c *certainMoves) findShortened(instr ssa.Instruction) {
+	note := func(typ types.Type) {
+		if list, ok := typ.Underlying().(*types.Slice); ok {
+			c.shortened.Set(list.Elem(), true)
+		}
+	}
+	switch instr := instr.(type) {
+	case *ssa.Slice:
+		if instr.High != nil {
+			note(instr.Type())
+		}
+	case *ssa.Call:
+		if _, ok := instr.Call.Value.(*ssa.Builtin); ok {
+			return
+		}
+		if callee := instr.Call.StaticCallee(); callee != nil && hasBody(callee) {
+			return
+		}
+		// A list made of texts and numbers alone has an array of its own.
+		refers := instr.Call.IsInvoke()
+		for _, arg := range instr.Call.Args {
+			switch arg.Type().Underlying().(type) {
+			case *types.Basic:
+			default:
+				refers = true
+			}
+		}
+		results := instr.Call.Signature().Results()
+		for i := 0; refers && i < results.Len(); i++ {
+			note(results.At(i).Type())
+		}
+	}
 }
 
 // findFills adds the stores that make a new object: the first to each of its
@@ -103,9 +150,8 @@ func findFills(alloc *ssa.Alloc, rest []ssa.Instruction, fills map[*ssa.Store]bo
 }
 
 // findChanges notes the fields an instruction can give another value: one it
-// assigns, one whose address it passes on, and those of an object it hands over
-// as an interface, which is how the library gets an object to fill, or as an
-// unsafe pointer.
+// assigns, one whose address it passes on, and those of an object it hands to the
+// library, or that it can also reach as an object of another type.
 func (c *certainMoves) findChanges(instr ssa.Instruction, fills map[*ssa.Store]bool) {
 	switch instr := instr.(type) {
 	case *ssa.Store:
@@ -129,10 +175,86 @@ func (c *certainMoves) findChanges(instr ssa.Instruction, fills map[*ssa.Store]b
 		c.changeBehind(instr.X.Type(), false, 0)
 	case *ssa.Convert:
 		// An unsafe pointer can be written through as any type.
-		if basic, ok := instr.Type().Underlying().(*types.Basic); ok && basic.Kind() == types.UnsafePointer {
+		if isUnsafePointer(instr.Type()) {
 			c.changeBehind(instr.X.Type(), false, 0)
+		} else if isUnsafePointer(instr.X.Type()) {
+			c.changeBehind(instr.Type(), false, 0)
+		}
+	case *ssa.ChangeType:
+		c.changeBoth(instr.X.Type(), instr.Type())
+	case *ssa.MultiConvert:
+		c.changeBoth(instr.X.Type(), instr.Type())
+	case ssa.CallInstruction:
+		c.changeArguments(instr)
+	}
+}
+
+func isUnsafePointer(typ types.Type) bool {
+	basic, ok := typ.Underlying().(*types.Basic)
+	return ok && basic.Kind() == types.UnsafePointer
+}
+
+// changeBoth notes the fields of both types of a pointer conversion: a write to a field
+// of one is a write to a field of the other.
+func (c *certainMoves) changeBoth(from, to types.Type) {
+	if types.Identical(pointee(from), pointee(to)) {
+		return
+	}
+	for _, typ := range []types.Type{from, to} {
+		if _, ok := typ.Underlying().(*types.Pointer); ok {
+			c.changeBehind(typ, false, 0)
 		}
 	}
+}
+
+// changeArguments notes the fields a call can write itself: a library function those
+// of what it is given, and a builtin those of the elements it replaces.
+func (c *certainMoves) changeArguments(call ssa.CallInstruction) {
+	common := call.Common()
+	if builtin, ok := common.Value.(*ssa.Builtin); ok {
+		if len(common.Args) == 0 {
+			return
+		}
+		list, ok := common.Args[0].Type().Underlying().(*types.Slice)
+		if !ok {
+			return
+		}
+		switch builtin.Name() {
+		case "append":
+			if c.shortened.At(list.Elem()) == nil {
+				return
+			}
+		case "clear", "copy":
+		default:
+			return
+		}
+		eachField(list.Elem(), func(field *types.Var) bool {
+			c.changed[field] = true
+			return true
+		})
+		return
+	}
+	if callee := common.StaticCallee(); callee != nil {
+		if hasBody(callee) {
+			return
+		}
+	} else if callees := c.cg.callees(call.Parent(), call); len(callees) > 0 {
+		outside := false
+		for _, callee := range callees {
+			outside = outside || !hasBody(callee)
+		}
+		if !outside {
+			return
+		}
+	}
+	for _, arg := range common.Args {
+		c.changeBehind(arg.Type(), false, 0)
+	}
+}
+
+// canChange says whether a field can get another value after its object is made.
+func (c *certainMoves) canChange(field *types.Var) bool {
+	return c.changed[field] || field.Pkg() == nil || !hasSource(c.prog, field.Pkg())
 }
 
 func (c *certainMoves) changePlace(address ssa.Value) {
@@ -184,7 +306,7 @@ func (c *certainMoves) settled(address ssa.Value) bool {
 	field, isField := address.(*ssa.FieldAddr)
 	if isField {
 		variable := fieldVariable(field.X.Type(), field.Field)
-		if variable == nil || c.changed[variable] {
+		if variable == nil || c.canChange(variable) {
 			return false
 		}
 	}
@@ -192,7 +314,7 @@ func (c *certainMoves) settled(address ssa.Value) bool {
 	if _, isStruct := typ.Underlying().(*types.Struct); !isField && !isStruct {
 		return false
 	}
-	return eachField(typ, func(field *types.Var) bool { return !c.changed[field] })
+	return eachField(typ, func(field *types.Var) bool { return !c.canChange(field) })
 }
 
 // memoryUse is a store to or a load from a place of a variable. A load in a

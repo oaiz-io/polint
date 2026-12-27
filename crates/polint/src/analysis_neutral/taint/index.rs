@@ -88,6 +88,9 @@ pub(crate) struct BodyIndex {
     pub(crate) by_dst: Vec<Vec<u32>>,
     /// Where a slot is a call argument: (call statement, argument position).
     pub(crate) arg_uses: Vec<Vec<(u32, u16)>>,
+    /// Where a slot is written as an argument that the compiler puts into a list:
+    /// (call statement, argument position).
+    pub(crate) packed_uses: Vec<Vec<(u32, u16)>>,
     /// Where a slot is the closure value a call calls.
     pub(crate) closure_uses: Vec<Vec<u32>>,
     /// Where a slot is returned: (statement, result position).
@@ -117,6 +120,7 @@ impl BodyIndex {
             by_src: vec![Vec::new(); slots],
             by_dst: vec![Vec::new(); slots],
             arg_uses: vec![Vec::new(); slots],
+            packed_uses: vec![Vec::new(); slots],
             closure_uses: vec![Vec::new(); slots],
             returns: vec![Vec::new(); slots],
             results: vec![Vec::new(); slots],
@@ -232,6 +236,17 @@ impl BodyIndex {
                             index.returns[*slot as usize].push((stmt_id, position as u16));
                         }
                     }
+                }
+            }
+        }
+        for (stmt, written) in &function.packed {
+            let StmtKind::Call { args, .. } = &function.stmts[*stmt as usize].kind else {
+                continue;
+            };
+            for (at, argument) in written.iter().enumerate() {
+                if let Operand::Slot(slot) = argument {
+                    let position = args.len().saturating_sub(1) + at;
+                    index.packed_uses[*slot as usize].push((*stmt, position as u16));
                 }
             }
         }

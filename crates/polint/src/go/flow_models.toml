@@ -11,10 +11,18 @@
 # itself goes before one of its package. Argument positions count from 0 and never
 # include the receiver.
 #
-# What a table says is taken as all that happens to a value, so a function that
-# also keeps it (`flag.Set`, `os.Setenv`, a write to a file), ties two values
-# together (`io.Pipe`) or calls by reflection has none. Such a value is reported
-# as one that leaves the program.
+# A table says what is known, and the rest stays open:
+#
+# - What goes over shares memory with what it came from: a later write to a result
+#   reaches the arguments, and a write to an object that was put into another reaches
+#   it there. `fresh = true` says that it is a copy.
+# - An argument no table of the function names is reported as one that leaves the
+#   program. `only = true` says that nothing happens with it.
+# - An error quotes everything that went in, whatever its table says.
+#
+# So a function that also keeps a value (`flag.Set`, `os.Setenv`, a write to a file),
+# ties two values together (`io.Pipe`) or calls by reflection has no table. A field of
+# an object is named after a dot (`receiver.Stdout`).
 
 # --- Sources --------------------------------------------------------------------
 
@@ -111,17 +119,14 @@ methods = ["Publish"]
 [[sanitizer]]
 functions = ["github.com/google/uuid.MustParse"]
 
-# A parser gives a clean value, but its error quotes what it could not read.
+# A parser gives a clean value. Its error quotes what it could not read.
 
-[[propagator]]
+[[opaque]]
 functions = [
   "strconv.Atoi", "strconv.ParseInt", "strconv.ParseUint", "strconv.ParseFloat",
   "strconv.ParseBool", "strconv.ParseComplex", "github.com/google/uuid.Parse",
   "github.com/google/uuid.ParseBytes",
 ]
-from = "any"
-to = "result"
-result = 1
 
 # --- Opaque: nothing of the arguments flows anywhere (tests, comparisons) -------
 
@@ -198,14 +203,14 @@ methods = [
 [[opaque]]
 receivers = ["bufio.Reader", "bufio.Writer", "bufio.ReadWriter", "bufio.Scanner"]
 methods = [
-  "Available", "AvailableBuffer", "Buffered", "Discard", "Scan", "Size", "Split",
+  "Available", "Buffered", "Discard", "Err", "Flush", "Scan", "Size", "Split",
   "UnreadByte", "UnreadRune",
 ]
 
 [[opaque]]
 receivers = ["bytes.Buffer", "bytes.Reader", "strings.Builder", "strings.Reader"]
 methods = [
-  "Available", "AvailableBuffer", "Cap", "Grow", "Len", "Seek", "Size", "Truncate",
+  "Available", "Cap", "Grow", "Len", "Seek", "Size", "Truncate",
   "UnreadByte", "UnreadRune",
 ]
 
@@ -216,14 +221,25 @@ methods = ["Reset"]
 [[opaque]]
 receivers = [
   "io.Closer", "io.ReadCloser", "io.WriteCloser", "io.ReadWriteCloser", "io.ReadSeekCloser",
-  "io.Seeker", "io.ReadSeeker", "io.WriteSeeker", "io.ReadWriteSeeker", "io.SectionReader",
+  "io.Reader", "io.Writer", "io.ReadWriter", "io.Seeker", "io.ReadSeeker", "io.WriteSeeker", "io.ReadWriteSeeker", "io.SectionReader",
   "io.RuneScanner", "io.ByteScanner", "io/fs.File", "os.File", "net/http.File",
   "mime/multipart.File", "mime/multipart.Part", "mime/multipart.Writer",
   "compress/gzip.Reader", "compress/gzip.Writer", "compress/flate.Writer",
   "compress/zlib.Writer", "encoding/csv.Writer", "encoding/xml.Encoder",
   "text/tabwriter.Writer",
 ]
-methods = ["Size", "UnreadByte", "UnreadRune"]
+methods = ["Close", "Error", "Flush", "Seek", "Size", "Sync", "UnreadByte", "UnreadRune"]
+
+[[opaque]]
+receivers = ["net.Conn", "os.File"]
+methods = ["Chdir", "Chmod", "Close", "Seek", "Sync", "Truncate"]
+
+[[opaque]]
+receivers = [
+  "database/sql.DB", "database/sql.Tx", "database/sql.Conn", "database/sql.Rows",
+  "database/sql.Row", "database/sql.Stmt",
+]
+methods = ["Close", "Commit", "Err", "Ping", "PingContext", "Rollback"]
 
 [[opaque]]
 receivers = ["encoding/json.Decoder", "encoding/xml.Decoder", "encoding/csv.Reader"]
@@ -254,18 +270,28 @@ functions = [
   "encoding/gob.RegisterName", "runtime.KeepAlive", "crypto/rand.Read", "io.Discard",
 ]
 
-# Where a value ends: it is shown or sent, and does not come back.
+# Where a value ends: it is shown, and does not come back.
 
 [[opaque]]
 functions = [
   "fmt.Print", "fmt.Printf", "fmt.Println", "fmt.Scan", "fmt.Scanf", "fmt.Scanln", "os.Exit",
-  "net/http.Error", "net/http.NotFound", "net/http.Redirect", "net/http.ServeContent",
-  "net/http.ServeFile", "net/http.ServeFileFS", "net/http.SetCookie",
 ]
 
 [[opaque]]
-receivers = ["net/http.ResponseWriter", "net/http.Flusher"]
-methods = ["Write", "WriteHeader", "Flush"]
+receivers = [
+  "net/http.ResponseWriter", "net/http.Flusher", "net/http/httptest.ResponseRecorder",
+]
+methods = ["WriteHeader", "Flush"]
+
+# A response of the server's own is sent. One that the program made can be read.
+
+[[opaque]]
+parameter_type = "net/http.ResponseWriter"
+
+[[opaque]]
+parameter_type = "*github.com/gin-gonic/gin.Context"
+field = "Writer"
+unless_made = "net/http.ResponseWriter"
 
 # A type, a kind or a yes and no says nothing of the value.
 
@@ -307,22 +333,142 @@ methods = ["Next"]
 [[propagator]]
 packages = [
   "bytes", "cmp", "compress/bzip2", "compress/flate", "compress/gzip", "compress/zlib",
-  "context", "crypto/hmac", "crypto/md5", "crypto/sha1", "crypto/sha256", "crypto/sha512",
-  "embed", "encoding/base32", "encoding/base64", "encoding/binary", "encoding/csv",
-  "encoding/gob", "encoding/hex", "encoding/json", "encoding/xml", "errors", "hash/adler32",
-  "hash/crc32", "hash/crc64", "hash/fnv", "html", "html/template", "io/fs", "iter", "maps",
-  "math", "math/bits", "math/cmplx", "net/mail", "net/netip", "net/url", "path",
-  "path/filepath", "regexp", "regexp/syntax", "slices", "strconv", "strings",
-  "text/template", "time", "unicode", "unicode/utf16", "unicode/utf8", "unique",
+  "context", "crypto/hmac", "embed", "encoding/base32", "encoding/base64", "encoding/binary",
+  "encoding/csv", "encoding/gob", "encoding/hex", "encoding/json", "encoding/xml", "errors",
+  "html/template", "io/fs", "iter", "maps", "net/mail", "slices", "text/template", "unique",
+]
+from = "any"
+to = "result"
+
+# What these give is a value, a text or a new list.
+
+[[propagator]]
+packages = [
+  "crypto/md5", "crypto/sha1", "crypto/sha256", "crypto/sha512", "hash/adler32", "hash/crc32",
+  "hash/crc64", "hash/fnv", "html", "math", "math/bits", "math/cmplx", "net/netip", "net/url",
+  "path", "path/filepath", "regexp", "regexp/syntax", "strconv", "strings", "time", "unicode",
+  "unicode/utf16", "unicode/utf8",
+]
+from = "any"
+to = "result"
+fresh = true
+
+[[propagator]]
+functions = [
+  "bytes.Clone", "bytes.Join", "bytes.Map", "bytes.Repeat", "bytes.Replace",
+  "bytes.ReplaceAll", "bytes.Runes", "bytes.Title", "bytes.ToLower", "bytes.ToLowerSpecial",
+  "bytes.ToTitle", "bytes.ToTitleSpecial", "bytes.ToUpper", "bytes.ToUpperSpecial",
+  "bytes.ToValidUTF8", "encoding/json.Marshal", "encoding/json.MarshalIndent",
+  "encoding/xml.Marshal", "encoding/xml.MarshalIndent", "io.ReadAll",
+]
+from = "any"
+to = "result"
+fresh = true
+
+# A match is a part of the text, and nothing of the expression.
+
+[[propagator]]
+receivers = ["regexp.Regexp"]
+methods = ["Find", "FindAll", "FindAllSubmatch", "FindSubmatch"]
+from = 0
+to = "result"
+
+[[propagator]]
+receivers = ["regexp.Regexp"]
+methods = ["Find", "FindAll", "FindAllSubmatch", "FindSubmatch"]
+from = "receiver"
+to = "result"
+fresh = true
+
+# These write behind the end of the list they are given, or over its elements.
+
+[[propagator]]
+functions = [
+  "fmt.Append", "fmt.Appendf", "fmt.Appendln", "encoding/binary.Append",
+  "encoding/binary.AppendUvarint", "encoding/binary.AppendVarint", "encoding/hex.AppendDecode",
+  "encoding/hex.AppendEncode", "strconv.AppendBool", "strconv.AppendFloat",
+  "strconv.AppendInt", "strconv.AppendQuote", "strconv.AppendQuoteRune",
+  "strconv.AppendQuoteRuneToASCII", "strconv.AppendQuoteRuneToGraphic",
+  "strconv.AppendQuoteToASCII", "strconv.AppendQuoteToGraphic", "strconv.AppendUint",
+  "unicode/utf16.AppendRune", "unicode/utf8.AppendRune",
+]
+from = "any"
+to = 0
+fresh = true
+
+[[propagator]]
+functions = [
+  "fmt.Append", "fmt.Appendf", "fmt.Appendln", "encoding/binary.Append",
+  "encoding/binary.AppendUvarint", "encoding/binary.AppendVarint", "encoding/hex.AppendDecode",
+  "encoding/hex.AppendEncode", "strconv.AppendBool", "strconv.AppendFloat",
+  "strconv.AppendInt", "strconv.AppendQuote", "strconv.AppendQuoteRune",
+  "strconv.AppendQuoteRuneToASCII", "strconv.AppendQuoteRuneToGraphic",
+  "strconv.AppendQuoteToASCII", "strconv.AppendQuoteToGraphic", "strconv.AppendUint",
+  "unicode/utf16.AppendRune", "unicode/utf8.AppendRune",
 ]
 from = "any"
 to = "result"
 
 [[propagator]]
+receivers = [
+  "encoding.BinaryAppender", "encoding.TextAppender", "encoding/base32.Encoding",
+  "encoding/base64.Encoding", "encoding/binary.AppendByteOrder",
+  "encoding/binary.bigEndian", "encoding/binary.littleEndian",
+  "encoding/binary.nativeEndian", "hash.Hash", "hash.Hash32", "hash.Hash64", "net.IP",
+  "net/netip.Addr", "net/netip.AddrPort", "net/netip.Prefix", "net/url.URL",
+  "regexp.Regexp", "time.Time",
+]
+methods = [
+  "AppendBinary", "AppendDecode", "AppendEncode", "AppendFormat", "AppendText", "AppendTo",
+  "AppendUint16", "AppendUint32", "AppendUint64", "Expand", "ExpandString", "Sum",
+]
+from = "any"
+to = 0
+fresh = true
+
+[[propagator]]
+receivers = [
+  "encoding.BinaryAppender", "encoding.TextAppender", "encoding/base32.Encoding",
+  "encoding/base64.Encoding", "encoding/binary.AppendByteOrder",
+  "encoding/binary.bigEndian", "encoding/binary.littleEndian",
+  "encoding/binary.nativeEndian", "hash.Hash", "hash.Hash32", "hash.Hash64", "net.IP",
+  "net/netip.Addr", "net/netip.AddrPort", "net/netip.Prefix", "net/url.URL",
+  "regexp.Regexp", "time.Time",
+]
+methods = [
+  "AppendBinary", "AppendDecode", "AppendEncode", "AppendFormat", "AppendText", "AppendTo",
+  "AppendUint16", "AppendUint32", "AppendUint64", "Expand", "ExpandString", "Sum",
+]
+from = 0
+to = "result"
+
+[[propagator]]
+receivers = [
+  "encoding.BinaryAppender", "encoding.TextAppender", "encoding/base32.Encoding",
+  "encoding/base64.Encoding", "encoding/binary.AppendByteOrder",
+  "encoding/binary.bigEndian", "encoding/binary.littleEndian",
+  "encoding/binary.nativeEndian", "hash.Hash", "hash.Hash32", "hash.Hash64", "net.IP",
+  "net/netip.Addr", "net/netip.AddrPort", "net/netip.Prefix", "net/url.URL",
+  "regexp.Regexp", "time.Time",
+]
+methods = [
+  "AppendBinary", "AppendDecode", "AppendEncode", "AppendFormat", "AppendText", "AppendTo",
+  "AppendUint16", "AppendUint32", "AppendUint64", "Expand", "ExpandString", "Sum",
+]
+from = "any"
+to = "result"
+fresh = true
+
+[[propagator]]
+functions = ["slices.AppendSeq", "slices.Insert", "slices.Replace"]
+from = "any"
+to = 0
+
+[[propagator]]
 functions = [
-  "fmt.Append", "fmt.Appendf", "fmt.Appendln", "fmt.Errorf", "fmt.FormatString",
+  "fmt.Errorf", "fmt.FormatString",
   "fmt.Sprint", "fmt.Sprintf", "fmt.Sprintln", "io.LimitReader", "io.MultiReader",
-  "io.NewSectionReader", "io.NopCloser", "io.ReadAll", "bufio.NewReader",
+  "io.NewSectionReader", "io.NopCloser", "bufio.NewReader",
   "bufio.NewReaderSize", "bufio.NewScanner", "bufio.ScanBytes", "bufio.ScanLines",
   "bufio.ScanRunes", "bufio.ScanWords", "sync.NewCond", "sync.OnceFunc", "sync.OnceValue",
   "sync.OnceValues", "os.DirFS", "os.Expand", "os.ExpandEnv", "os.Getenv", "os.LookupEnv",
@@ -331,7 +477,7 @@ functions = [
   "mime.ExtensionsByType", "mime.FormatMediaType", "mime.ParseMediaType",
   "mime.TypeByExtension", "net/http.CanonicalHeaderKey", "net/http.DetectContentType",
   "net/http.FS", "net/http.FileServer", "net/http.FileServerFS", "net/http.MaxBytesHandler",
-  "net/http.MaxBytesReader", "net/http.NewRequest", "net/http.NewRequestWithContext",
+  "net/http.MaxBytesReader",
   "net/http.ParseCookie", "net/http.ParseHTTPVersion", "net/http.ParseSetCookie",
   "net/http.ParseTime", "net/http.ProxyURL", "net/http.ReadRequest", "net/http.ReadResponse",
   "net/http.RedirectHandler", "net/http.StatusText", "net/http.StripPrefix",
@@ -353,12 +499,11 @@ to = "result"
 [[propagator]]
 receivers = [
   "error", "fmt.Stringer", "fmt.GoStringer", "encoding.TextMarshaler",
-  "encoding.BinaryMarshaler", "encoding.TextAppender", "encoding.BinaryAppender",
+  "encoding.BinaryMarshaler",
   "database/sql/driver.Valuer",
 ]
 methods = [
-  "Error", "Unwrap", "String", "GoString", "MarshalText", "MarshalBinary", "AppendText",
-  "AppendBinary", "Value",
+  "Error", "Unwrap", "String", "GoString", "MarshalText", "MarshalBinary", "Value",
 ]
 from = "any"
 to = "result"
@@ -369,7 +514,7 @@ receivers = [
   "net.TCPAddr", "net.UDPAddr",
 ]
 methods = [
-  "AddrPort", "AppendText", "Contains", "DefaultMask", "LocalAddr", "MarshalText", "Mask",
+  "AddrPort", "Contains", "DefaultMask", "LocalAddr", "MarshalText", "Mask",
   "Network", "RemoteAddr", "Size", "String", "To16", "To4",
 ]
 from = "any"
@@ -435,29 +580,52 @@ methods = ["ColumnTypes", "Columns", "DatabaseTypeName", "LastInsertId", "Name",
 from = "any"
 to = "result"
 
+# A command writes what it is run with, and what it reads, to where its output goes.
+
+[[propagator]]
+functions = ["os/exec.Command", "os/exec.CommandContext"]
+from = "any"
+to = "result.Args"
+fresh = true
+
+[[propagator]]
+functions = ["os/exec.Command", "os/exec.CommandContext"]
+from = "any"
+to = "result.Path"
+fresh = true
+
+[[propagator]]
+functions = ["os/exec.Command", "os/exec.CommandContext"]
+from = "any"
+to = "result.Err"
+fresh = true
+
 [[propagator]]
 receivers = ["os/exec.Cmd"]
-methods = [
-  "CombinedOutput", "Environ", "Output", "Run", "Start", "StderrPipe", "StdoutPipe",
-  "String", "Wait",
-]
-from = "any"
-to = "result"
-
-# The result is a part of what goes in: a write to it changes that too.
+methods = ["CombinedOutput", "Output", "Run", "Start", "Wait"]
+from = "receiver"
+to = "receiver.Stdout"
+fresh = true
 
 [[propagator]]
-functions = [
-  "bytes.Cut", "bytes.CutPrefix", "bytes.CutSuffix", "bytes.Fields", "bytes.FieldsFunc",
-  "bytes.NewBuffer", "bytes.Split", "bytes.SplitAfter", "bytes.SplitAfterN", "bytes.SplitN",
-  "bytes.Trim", "bytes.TrimFunc", "bytes.TrimLeft", "bytes.TrimLeftFunc", "bytes.TrimPrefix",
-  "bytes.TrimRight", "bytes.TrimRightFunc", "bytes.TrimSpace", "bytes.TrimSuffix",
-  "slices.AppendSeq", "slices.Clip", "slices.Compact", "slices.CompactFunc", "slices.Delete",
-  "slices.DeleteFunc", "slices.Grow", "slices.Insert", "slices.Replace",
-]
-from = "any"
+receivers = ["os/exec.Cmd"]
+methods = ["CombinedOutput", "Output", "Run", "Start", "Wait"]
+from = "receiver"
+to = "receiver.Stderr"
+fresh = true
+
+[[propagator]]
+receivers = ["os/exec.Cmd"]
+methods = ["CombinedOutput", "Environ", "Output", "StderrPipe", "StdoutPipe", "String"]
+from = "receiver"
 to = "result"
-shares = true
+fresh = true
+
+[[propagator]]
+receivers = ["os/exec.Cmd"]
+methods = ["StdinPipe"]
+from = "receiver.Stdin"
+to = "result"
 
 # --- Values that hold what is put in them ---------------------------------------
 # Each has what goes in, what comes out, and what a constructor works on.
@@ -477,6 +645,7 @@ methods = [
 ]
 from = "any"
 to = "receiver"
+fresh = true
 
 [[propagator]]
 receivers = [
@@ -487,50 +656,54 @@ receivers = [
   "net/http.File", "mime/multipart.File", "mime/multipart.Part", "compress/gzip.Reader",
   "strings.Reader",
 ]
-methods = ["Buffer", "Read", "ReadAt", "WriteTo"]
+methods = ["Read", "ReadAt", "WriteTo"]
 from = "receiver"
 to = "arguments"
+fresh = true
+
+[[propagator]]
+receivers = ["bufio.Scanner"]
+methods = ["Buffer"]
+from = "any"
+to = "receiver"
+
+[[propagator]]
+receivers = ["bufio.Scanner"]
+methods = ["Buffer"]
+from = "receiver"
+to = 0
+fresh = true
 
 [[propagator]]
 receivers = [
   "strings.Builder", "bytes.Buffer", "bytes.Reader", "strings.Reader", "bufio.Reader",
   "bufio.ReadWriter", "bufio.Scanner", "io.ByteReader", "io.ByteScanner", "io.RuneReader",
-  "io.RuneScanner", "io.SectionReader",
+  "io.RuneScanner", "io.SectionReader", "bufio.Writer",
 ]
 methods = [
-  "Bytes", "Next", "Outer", "Peek", "ReadByte", "ReadBytes", "ReadLine", "ReadRune",
+  "AvailableBuffer", "Bytes", "Next", "Outer", "Peek", "ReadByte", "ReadBytes", "ReadLine", "ReadRune",
   "ReadSlice", "ReadString", "String", "Text",
 ]
 from = "receiver"
 to = "result"
 
-# A writer that is given another place to write to: what it gets reaches it.
+# A reader or a writer that is given another place to work on.
 
 [[propagator]]
 receivers = [
-  "bufio.Writer", "compress/gzip.Writer", "compress/flate.Writer", "compress/zlib.Writer",
+  "bufio.Reader", "bufio.Writer", "bytes.Reader", "strings.Reader", "compress/gzip.Reader",
+  "compress/gzip.Writer", "compress/flate.Resetter", "compress/flate.Writer",
+  "compress/zlib.Resetter", "compress/zlib.Writer", "text/tabwriter.Writer",
 ]
-methods = ["Reset"]
-from = "receiver"
-to = "arguments"
-
-[[propagator]]
-receivers = ["text/tabwriter.Writer"]
-methods = ["Init"]
-from = "receiver"
-to = "arguments"
-
-[[propagator]]
-receivers = ["text/tabwriter.Writer"]
-methods = ["Init"]
-from = "receiver"
-to = "result"
-
-[[propagator]]
-receivers = ["bufio.Reader", "bytes.Reader", "strings.Reader", "compress/gzip.Reader"]
-methods = ["Reset"]
+methods = ["Init", "Reset"]
 from = "any"
 to = "receiver"
+
+[[propagator]]
+receivers = ["text/tabwriter.Writer"]
+methods = ["Init"]
+from = "any"
+to = "result"
 
 [[propagator]]
 functions = [
@@ -542,21 +715,21 @@ functions = [
   "compress/flate.NewWriter", "compress/flate.NewWriterDict", "compress/zlib.NewWriter",
   "compress/zlib.NewWriterLevel", "compress/zlib.NewWriterLevelDict",
   "text/tabwriter.NewWriter", "mime/multipart.NewWriter", "net/textproto.NewWriter",
-  "log.New", "log/slog.New", "log/slog.NewJSONHandler", "log/slog.NewTextHandler",
+  "log/slog.New", "log/slog.NewJSONHandler", "log/slog.NewTextHandler",
   "log/slog.NewLogLogger",
 ]
 from = "any"
 to = "result"
-shares = true
 
 [[propagator]]
 function = "io.TeeReader"
 from = 0
 to = 1
+fresh = true
 
 [[propagator]]
 receivers = ["hash.Hash", "hash.Hash32", "hash.Hash64"]
-methods = ["Sum", "Sum32", "Sum64"]
+methods = ["Sum32", "Sum64"]
 from = "any"
 to = "result"
 
@@ -573,20 +746,31 @@ functions = [
 ]
 from = "any"
 to = 0
+fresh = true
 
 [[propagator]]
-functions = [
-  "io.Copy", "io.CopyBuffer", "io.CopyN", "encoding/hex.Decode", "encoding/hex.Encode",
-  "maps.Copy", "maps.Insert", "reflect.Copy", "container/heap.Push",
-]
+functions = ["io.Copy", "io.CopyN", "encoding/hex.Decode", "encoding/hex.Encode"]
+from = 1
+to = 0
+fresh = true
+
+[[propagator]]
+function = "io.CopyBuffer"
+from = 1
+to = "arguments"
+fresh = true
+
+[[propagator]]
+functions = ["maps.Copy", "maps.Insert", "reflect.Copy", "container/heap.Push"]
 from = 1
 to = 0
 
 [[propagator]]
 receivers = ["encoding/base64.Encoding", "encoding/base32.Encoding"]
 methods = ["Decode", "Encode"]
-from = 1
+from = "any"
 to = 0
+fresh = true
 
 [[propagator]]
 functions = [
@@ -595,11 +779,13 @@ functions = [
 ]
 from = 0
 to = "arguments"
+fresh = true
 
 [[propagator]]
 function = "crypto/subtle.ConstantTimeCopy"
-from = 2
+from = "any"
 to = 1
+fresh = true
 
 [[propagator]]
 receivers = [
@@ -608,18 +794,26 @@ receivers = [
 ]
 methods = ["PutUint16", "PutUint32", "PutUint64"]
 from = "any"
-to = "arguments"
+to = 0
+fresh = true
 
 [[propagator]]
 receivers = ["strings.Replacer"]
 methods = ["WriteString"]
 from = "any"
 to = 0
+fresh = true
 
 # Encoders and decoders.
 
 [[propagator]]
-functions = ["encoding/json.Unmarshal", "encoding/xml.Unmarshal", "errors.As"]
+functions = ["encoding/json.Unmarshal", "encoding/xml.Unmarshal"]
+from = 0
+to = 1
+fresh = true
+
+[[propagator]]
+function = "errors.As"
 from = 0
 to = 1
 
@@ -628,12 +822,14 @@ receivers = ["encoding/json.Decoder", "encoding/xml.Decoder", "encoding/gob.Deco
 methods = ["Decode", "DecodeElement", "DecodeValue"]
 from = "receiver"
 to = "arguments"
+fresh = true
 
 [[propagator]]
 receivers = ["encoding/json.Encoder", "encoding/xml.Encoder", "encoding/gob.Encoder"]
 methods = ["Encode", "EncodeElement", "EncodeToken", "EncodeValue", "Indent", "SetIndent"]
 from = "any"
 to = "receiver"
+fresh = true
 
 [[propagator]]
 receivers = [
@@ -646,75 +842,7 @@ receivers = [
 methods = ["GobDecode", "Scan", "Set", "UnmarshalBinary", "UnmarshalJSON", "UnmarshalText"]
 from = "any"
 to = "receiver"
-
-# An error quotes what was read, and names the file, the address or the stream it is
-# about.
-
-[[propagator]]
-functions = [
-  "fmt.Fprint", "fmt.Fprintf", "fmt.Fprintln", "io.Copy", "io.CopyBuffer", "io.CopyN",
-  "io.ReadAtLeast", "io.ReadFull", "io.WriteString", "encoding/binary.Read",
-  "encoding/binary.Write", "encoding/json.Compact", "encoding/json.Indent",
-  "encoding/hex.Decode",
-]
-from = "any"
-to = "result"
-
-[[propagator]]
-receivers = [
-  "io.Closer", "io.ReadCloser", "io.WriteCloser", "io.ReadWriteCloser", "io.ReadSeekCloser",
-  "io.Reader", "io.Writer", "io.ReadWriter", "io.Seeker", "io.ReadSeeker", "io.WriteSeeker",
-  "io.ReadWriteSeeker", "io.ReaderAt", "io.WriterAt", "io.WriterTo", "io.StringWriter",
-  "io.ByteWriter", "io.SectionReader", "io.OffsetWriter", "io/fs.File", "net/http.File",
-  "mime/multipart.File", "mime/multipart.Part", "mime/multipart.Writer", "bufio.Reader",
-  "bufio.Writer", "bufio.ReadWriter", "bufio.Scanner", "compress/gzip.Reader",
-  "compress/gzip.Writer", "compress/flate.Writer", "compress/zlib.Writer",
-  "encoding/csv.Writer", "encoding/json.Encoder", "encoding/xml.Encoder",
-  "encoding/gob.Encoder", "text/tabwriter.Writer",
-]
-methods = [
-  "Close", "Encode", "EncodeElement", "EncodeToken", "EncodeValue", "Err", "Error", "Flush",
-  "Read", "ReadAt", "ReadFrom", "Seek", "Sync", "Write", "WriteAll", "WriteAt", "WriteByte",
-  "WriteField", "WriteRune", "WriteString", "WriteTo",
-]
-from = "any"
-to = "result"
-
-[[propagator]]
-receivers = ["net.Conn", "os.File"]
-methods = ["Chdir", "Chmod", "Close", "Read", "ReadAt", "Seek", "Sync", "Truncate", "WriteTo"]
-from = "receiver"
-to = "result"
-
-[[propagator]]
-receivers = [
-  "database/sql.DB", "database/sql.Tx", "database/sql.Conn", "database/sql.Rows",
-  "database/sql.Stmt",
-]
-methods = ["Close", "Commit", "Ping", "PingContext", "Rollback"]
-from = "receiver"
-to = "result"
-
-[[propagator]]
-functions = ["encoding/json.Unmarshal", "encoding/xml.Unmarshal"]
-from = 0
-to = "result"
-
-[[propagator]]
-receivers = [
-  "encoding/json.Decoder", "encoding/xml.Decoder", "encoding/gob.Decoder",
-  "database/sql.Rows", "database/sql.Row", "database/sql.Scanner",
-  "encoding.TextUnmarshaler", "encoding.BinaryUnmarshaler", "encoding/json.Unmarshaler",
-  "time.Time", "net/url.URL", "net/netip.Addr", "net/netip.AddrPort", "net/netip.Prefix",
-  "regexp.Regexp", "net.IP", "github.com/google/uuid.UUID", "log/slog.Level",
-  "log/slog.LevelVar", "text/template.Template", "html/template.Template",
-]
-methods = [
-  "Decode", "DecodeElement", "DecodeValue", "Err", "Execute", "ExecuteTemplate", "GobDecode",
-  "Scan", "UnmarshalBinary", "UnmarshalJSON", "UnmarshalText",
-]
-from = "any"
-to = "result"
+fresh = true
 
 # Templates: the text and the data come out where the template is written to.
 
@@ -723,6 +851,7 @@ receivers = ["text/template.Template", "html/template.Template"]
 methods = ["Execute", "ExecuteTemplate"]
 from = "any"
 to = 0
+fresh = true
 
 [[propagator]]
 receivers = ["text/template.Template", "html/template.Template"]
@@ -741,13 +870,11 @@ methods = [
 ]
 from = "any"
 to = "result"
-shares = true
 
 [[propagator]]
 functions = ["text/template.Must", "html/template.Must"]
 from = "any"
 to = "result"
-shares = true
 
 # Maps of texts.
 
@@ -756,18 +883,30 @@ receivers = ["net/http.Header", "net/url.Values", "net/textproto.MIMEHeader"]
 methods = ["Add", "Set"]
 from = "any"
 to = "receiver"
+fresh = true
 
 [[propagator]]
 receivers = ["net/http.Header", "net/url.Values", "net/textproto.MIMEHeader", "net/mail.Header"]
-methods = ["AddressList", "Clone", "Date", "Encode", "Get", "Values"]
+methods = ["Encode", "Get", "Values"]
 from = "receiver"
 to = "result"
+only = true
+
+[[propagator]]
+receivers = ["net/http.Header", "net/mail.Header"]
+methods = ["AddressList", "Clone", "Date"]
+from = "receiver"
+to = "result"
+fresh = true
+only = true
 
 [[propagator]]
 receivers = ["net/http.Header"]
 methods = ["Write", "WriteSubset"]
 from = "receiver"
 to = 0
+fresh = true
+only = true
 
 # Containers. What comes out can still be the object that is inside.
 
@@ -786,7 +925,6 @@ receivers = ["sync.Map", "sync.Pool", "sync/atomic.Value", "sync/atomic.Pointer"
 methods = ["Get", "Load", "LoadAndDelete", "LoadOrStore", "Swap"]
 from = "any"
 to = "result"
-shares = true
 
 [[propagator]]
 receivers = [
@@ -844,7 +982,6 @@ methods = [
 ]
 from = "any"
 to = "result"
-shares = true
 
 [[opaque]]
 receivers = ["container/list.List", "container/ring.Ring"]
@@ -855,23 +992,38 @@ receivers = ["container/ring.Ring"]
 methods = ["Link", "Move", "Next", "Prev", "Unlink"]
 from = "any"
 to = "result"
-shares = true
+
+# An operation writes to its receiver and gives it back.
 
 [[propagator]]
 packages = ["math/big"]
 from = "any"
 to = "receiver"
+fresh = true
+
+[[propagator]]
+packages = ["math/big"]
+from = "receiver"
+to = "result"
 
 [[propagator]]
 packages = ["math/big"]
 from = "any"
 to = "result"
+fresh = true
 
 [[propagator]]
 receivers = ["math/big.Int"]
 methods = ["FillBytes"]
 from = "receiver"
-to = "arguments"
+to = 0
+fresh = true
+
+[[propagator]]
+receivers = ["math/big.Int"]
+methods = ["FillBytes"]
+from = "any"
+to = "result"
 
 # Reflection works on the value it is made of. Calls by reflection are not listed.
 
@@ -879,7 +1031,6 @@ to = "arguments"
 functions = ["reflect.Indirect", "reflect.NewAt", "reflect.SliceAt", "reflect.ValueOf"]
 from = "any"
 to = "result"
-shares = true
 
 [[propagator]]
 receivers = ["reflect.Value", "reflect.MapIter"]
@@ -891,7 +1042,6 @@ methods = [
 ]
 from = "any"
 to = "result"
-shares = true
 
 [[propagator]]
 receivers = ["reflect.Value"]
@@ -913,48 +1063,183 @@ to = "result"
 [[propagator]]
 receivers = ["net/http.Request"]
 methods = [
-  "BasicAuth", "Context", "Cookies", "FormFile", "FormValue",
-  "MultipartReader", "PathValue", "PostFormValue", "Referer", "UserAgent",
+  "BasicAuth", "Cookies", "FormFile", "FormValue", "MultipartReader", "PathValue",
+  "PostFormValue", "Referer", "UserAgent",
 ]
 from = "receiver"
+to = "result"
+only = true
+
+# A request keeps its context apart from its headers and its body. A copy with another
+# context has the same headers, and a clone has its own.
+
+[[propagator]]
+receivers = ["net/http.Request"]
+methods = ["Context"]
+from = "receiver.ctx"
 to = "result"
 
 [[propagator]]
 receivers = ["net/http.Request"]
 methods = ["Clone", "WithContext"]
-from = "any"
+from = 0
+to = "result.ctx"
+
+[[propagator]]
+receivers = ["net/http.Request"]
+methods = ["WithContext"]
+from = "receiver"
 to = "result"
+
+[[propagator]]
+receivers = ["net/http.Request"]
+methods = ["Clone"]
+from = "receiver"
+to = "result"
+fresh = true
+
+[[propagator]]
+receivers = ["net/http.Request"]
+methods = ["Clone"]
+from = "receiver.Body"
+to = "result.Body"
+
+[[propagator]]
+function = "net/http.NewRequest"
+from = 0
+to = "result"
+result = 0
+
+[[propagator]]
+function = "net/http/httptest.NewRequest"
+from = 0
+to = "result"
+
+[[propagator]]
+function = "net/http.NewRequest"
+from = 1
+to = "result"
+result = 0
+
+[[propagator]]
+function = "net/http/httptest.NewRequest"
+from = 1
+to = "result"
+
+[[propagator]]
+function = "net/http.NewRequest"
+from = 2
+to = "result.Body"
+result = 0
+
+[[propagator]]
+function = "net/http/httptest.NewRequest"
+from = 2
+to = "result.Body"
+
+[[propagator]]
+function = "net/http.NewRequestWithContext"
+from = 0
+to = "result.ctx"
+result = 0
+
+[[propagator]]
+function = "net/http/httptest.NewRequestWithContext"
+from = 0
+to = "result.ctx"
+
+[[propagator]]
+function = "net/http.NewRequestWithContext"
+from = 1
+to = "result"
+result = 0
+
+[[propagator]]
+function = "net/http/httptest.NewRequestWithContext"
+from = 1
+to = "result"
+
+[[propagator]]
+function = "net/http.NewRequestWithContext"
+from = 2
+to = "result"
+result = 0
+
+[[propagator]]
+function = "net/http/httptest.NewRequestWithContext"
+from = 2
+to = "result"
+
+[[propagator]]
+function = "net/http.NewRequestWithContext"
+from = 3
+to = "result.Body"
+result = 0
+
+[[propagator]]
+function = "net/http/httptest.NewRequestWithContext"
+from = 3
+to = "result.Body"
 
 [[propagator]]
 receivers = ["net/http.Request"]
 methods = ["AddCookie", "ParseForm", "ParseMultipartForm", "SetBasicAuth", "SetPathValue"]
 from = "any"
 to = "receiver"
+fresh = true
 
-# A cookie has the name it is asked for, and an error quotes the form.
+# A cookie has the name it is asked for.
 
 [[propagator]]
 receivers = ["net/http.Request"]
-methods = ["Cookie", "CookiesNamed", "ParseForm", "ParseMultipartForm"]
+methods = ["Cookie", "CookiesNamed"]
 from = "any"
 to = "result"
+fresh = true
 
 [[propagator]]
 receivers = ["net/http.Request", "net/http.Response"]
 methods = ["Write", "WriteProxy"]
 from = "receiver"
 to = 0
+fresh = true
 
 [[opaque]]
 receivers = ["net/http.Request", "net/http.Response"]
 methods = ["ProtoAtLeast"]
 
+# A response holds what is written to it, apart from its headers.
+
 [[propagator]]
-receivers = ["net/http.ResponseWriter"]
+receivers = ["net/http.ResponseWriter", "net/http/httptest.ResponseRecorder"]
 methods = ["Header"]
-from = "any"
+from = "receiver.HeaderMap"
 to = "result"
-shares = true
+
+[[propagator]]
+receivers = ["net/http.ResponseWriter", "net/http/httptest.ResponseRecorder"]
+methods = ["Write", "WriteString"]
+from = "any"
+to = "receiver.Body"
+fresh = true
+
+[[propagator]]
+functions = [
+  "net/http.Error", "net/http.NotFound", "net/http.Redirect", "net/http.ServeContent",
+  "net/http.ServeFile", "net/http.ServeFileFS",
+]
+from = "any"
+to = "0.Body"
+fresh = true
+
+[[propagator]]
+functions = [
+  "net/http.Redirect", "net/http.ServeContent", "net/http.ServeFile",
+  "net/http.ServeFileFS", "net/http.SetCookie",
+]
+from = "any"
+to = "0.HeaderMap"
+fresh = true
 
 [[propagator]]
 receivers = [
@@ -973,13 +1258,13 @@ receivers = ["mime/multipart.Writer"]
 methods = ["CreateFormField", "CreateFormFile", "CreatePart"]
 from = "any"
 to = "receiver"
+fresh = true
 
 [[propagator]]
 receivers = ["mime/multipart.Writer"]
 methods = ["CreateFormField", "CreateFormFile", "CreatePart"]
 from = "any"
 to = "result"
-shares = true
 
 [[propagator]]
 receivers = ["net/textproto.Reader"]
@@ -995,22 +1280,56 @@ receivers = ["net/textproto.Writer"]
 methods = ["PrintfLine"]
 from = "any"
 to = "receiver"
+fresh = true
 
 [[propagator]]
 receivers = ["net/textproto.Writer"]
 methods = ["DotWriter"]
 from = "any"
 to = "result"
-shares = true
+
+# Logs. A logger writes to a value it was made with, and what it was made with beside it
+# comes out with every line.
 
 [[propagator]]
-receivers = ["os/exec.Cmd"]
-methods = ["StdinPipe"]
-from = "any"
+function = "log.New"
+from = 0
 to = "result"
-shares = true
 
-# Logs. The logger can write to a value of the program.
+[[propagator]]
+function = "log.New"
+from = 1
+to = "result.prefix"
+
+[[propagator]]
+receivers = ["log.Logger"]
+methods = ["SetPrefix"]
+from = "any"
+to = "receiver.prefix"
+fresh = true
+
+[[propagator]]
+receivers = [
+  "log/slog.Logger", "log/slog.Handler", "log/slog.JSONHandler", "log/slog.TextHandler",
+]
+methods = ["With", "WithAttrs", "WithGroup"]
+from = "any"
+to = "result.prefix"
+fresh = true
+
+[[propagator]]
+receivers = [
+  "log.Logger", "log/slog.Logger", "log/slog.Handler", "log/slog.JSONHandler",
+  "log/slog.TextHandler",
+]
+methods = [
+  "Debug", "DebugContext", "Error", "ErrorContext", "Fatal", "Fatalf", "Fatalln", "Handle",
+  "Info", "InfoContext", "Log", "LogAttrs", "Output", "Panic", "Panicf", "Panicln", "Print",
+  "Printf", "Println", "Warn", "WarnContext",
+]
+from = "receiver.prefix"
+to = "receiver"
+fresh = true
 
 [[propagator]]
 receivers = [
@@ -1020,10 +1339,11 @@ receivers = [
 methods = [
   "Add", "AddAttrs", "Debug", "DebugContext", "Error", "ErrorContext", "Fatal", "Fatalf",
   "Fatalln", "Handle", "Info", "InfoContext", "Log", "LogAttrs", "Output", "Panic", "Panicf",
-  "Panicln", "Print", "Printf", "Println", "SetPrefix", "Warn", "WarnContext",
+  "Panicln", "Print", "Printf", "Println", "Warn", "WarnContext",
 ]
 from = "any"
 to = "receiver"
+fresh = true
 
 [[propagator]]
 receivers = [
@@ -1031,15 +1351,14 @@ receivers = [
   "log/slog.TextHandler",
 ]
 methods = ["Handler", "Prefix", "With", "WithAttrs", "WithGroup", "Writer"]
-from = "any"
+from = "receiver"
 to = "result"
-shares = true
 
 [[propagator]]
 receivers = ["log.Logger"]
 methods = ["SetOutput"]
-from = "receiver"
-to = "arguments"
+from = "any"
+to = "receiver"
 
 [[opaque]]
 receivers = [
@@ -1055,6 +1374,7 @@ receivers = ["database/sql.Rows", "database/sql.Row"]
 methods = ["Scan"]
 from = "receiver"
 to = "arguments"
+fresh = true
 
 [[propagator]]
 receivers = [
@@ -1066,6 +1386,7 @@ receivers = [
 methods = ["Scan"]
 from = "any"
 to = "receiver"
+fresh = true
 
 [[propagator]]
 receivers = [
@@ -1094,23 +1415,36 @@ receivers = ["gorm.io/gorm.DB"]
 methods = ["Count", "Find", "First", "FirstOrInit", "Last", "Pluck", "Scan", "ScanRows", "Take"]
 from = "any"
 to = "arguments"
+fresh = true
 
 # --- gin ----------------------------------------------------------------------------
 
 [[opaque]]
 receivers = ["github.com/gin-gonic/gin.Context"]
-methods = [
-  "Abort", "AbortWithError", "AbortWithStatus", "AbortWithStatusJSON", "Data",
-  "DataFromReader", "File", "FileAttachment", "HTML", "Header", "IndentedJSON", "IsAborted",
-  "JSON", "Next", "PureJSON", "Redirect", "Render", "SSEvent", "SecureJSON", "SetCookie",
-  "Status", "Stream", "String", "XML", "YAML",
-]
+methods = ["Abort", "AbortWithStatus", "IsAborted", "Next", "Status"]
 
 [[propagator]]
 receivers = ["github.com/gin-gonic/gin.Context"]
-methods = ["Error", "Set"]
+methods = [
+  "AbortWithStatusJSON", "Data", "DataFromReader", "File", "FileAttachment", "HTML", "Header",
+  "IndentedJSON", "JSON", "PureJSON", "Redirect", "Render", "SSEvent", "SecureJSON",
+  "SetCookie", "Stream", "String", "XML", "YAML",
+]
+from = "any"
+to = "receiver.Writer"
+fresh = true
+
+[[propagator]]
+receivers = ["github.com/gin-gonic/gin.Context"]
+methods = ["AbortWithError", "Error", "Set"]
 from = "any"
 to = "receiver"
+
+[[propagator]]
+receivers = ["github.com/gin-gonic/gin.Context"]
+methods = ["AbortWithError", "Error"]
+from = "any"
+to = "result"
 
 [[propagator]]
 receivers = ["github.com/gin-gonic/gin.Context"]
@@ -1120,3 +1454,4 @@ methods = [
 ]
 from = "receiver"
 to = "result"
+only = true

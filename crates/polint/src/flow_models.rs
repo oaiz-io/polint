@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use crate::analysis_neutral::taint::models::{
-    Models, PropagatorModel, PropagatorTo, SinkModel, SourceModel, Target,
+    Models, OpaqueModel, PropagatorModel, SinkModel, SourceModel, Target,
 };
 use crate::analysis_neutral::taint::solver::Given;
 use crate::diagnostics::{Diagnostic, TextRange};
@@ -20,7 +20,8 @@ const FIELDS_KEY: &str = "fields";
 /// What the names of Go's tables start with.
 pub(crate) const GO_PREFIX: &str = "go_flow_";
 const SINK_KEYS: &[&str] = &["kind", "arguments", "arguments_from", "own_result"];
-const PROPAGATOR_KEYS: &[&str] = &["from", "to", "result", "shares"];
+const OPAQUE_KEYS: &[&str] = &["parameter_type", "field", "unless_made"];
+const PROPAGATOR_KEYS: &[&str] = &["from", "to", "result", "fresh", "only"];
 
 /// The built-in models and a repository's own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -48,6 +49,7 @@ pub(crate) fn problem_diagnostic(problem: &str) -> Diagnostic {
 /// starts with `prefix` (`go_flow_`).
 pub(crate) fn load(root: &Path, built_in: &str, prefix: &str) -> FlowModels {
     let mut models = Models::parse(built_in).expect("the built-in flow models parse");
+    settle(&mut models, prefix);
     let mut problems = Vec::new();
     let mut digest_parts = vec![built_in.to_string()];
     for ModelFile { name, text } in model_files(root) {
@@ -80,15 +82,7 @@ pub(crate) fn load(root: &Path, built_in: &str, prefix: &str) -> FlowModels {
                 }
             }
         }
-        // What a TypeScript source or sink returns is its own, unless its table says
-        // otherwise. For Go it holds what went in, as for every other function.
-        let own_result = Some(prefix != GO_PREFIX);
-        for source in &mut read.sources {
-            source.own_result = source.own_result.or(own_result);
-        }
-        for sink in &mut read.sinks {
-            sink.own_result = sink.own_result.or(own_result);
-        }
+        settle(&mut read, prefix);
         if read != Models::default() {
             digest_parts.push(name);
             digest_parts.push(text);
@@ -100,6 +94,23 @@ pub(crate) fn load(root: &Path, built_in: &str, prefix: &str) -> FlowModels {
         models,
         problems,
         digest: crate::internal_core::stable_hash(&parts),
+    }
+}
+
+/// What the tables that do not say so mean. What a TypeScript source or sink returns
+/// is its own, a propagator there gives a copy, and what no table names goes nowhere:
+/// the program shows the rest at the call. For Go none of it is known.
+fn settle(models: &mut Models, prefix: &str) {
+    let settled = Some(prefix != GO_PREFIX);
+    for source in &mut models.sources {
+        source.own_result = source.own_result.or(settled);
+    }
+    for sink in &mut models.sinks {
+        sink.own_result = sink.own_result.or(settled);
+    }
+    for propagator in &mut models.propagators {
+        propagator.fresh = propagator.fresh.or(settled);
+        propagator.only = propagator.only.or(settled);
     }
 }
 
@@ -120,7 +131,8 @@ fn read_table(
             keys.chain(fields).collect()
         }
         "sink" => TARGET_KEYS.iter().chain(SINK_KEYS).copied().collect(),
-        "sanitizer" | "opaque" => TARGET_KEYS.to_vec(),
+        "sanitizer" => TARGET_KEYS.to_vec(),
+        "opaque" => TARGET_KEYS.iter().chain(OPAQUE_KEYS).copied().collect(),
         "propagator" => TARGET_KEYS.iter().chain(PROPAGATOR_KEYS).copied().collect(),
         _ => return Err(format!("unknown table `{prefix}{kind}`")),
     };
@@ -162,18 +174,25 @@ fn read_table(
             check_target(&model.target)?;
             models.sinks.push(model);
         }
-        "sanitizer" | "opaque" => {
+        "sanitizer" => {
             let target: Target = entry.clone().try_into().map_err(parse_error)?;
             check_target(&target)?;
-            if kind == "sanitizer" {
-                models.sanitizers.push(target);
-            } else {
-                models.opaque.push(target);
+            models.sanitizers.push(target);
+        }
+        "opaque" => {
+            let model: OpaqueModel = entry.clone().try_into().map_err(parse_error)?;
+            if model.parameter_type.is_none() {
+                check_target(&model.target)?;
+            } else if model.target != Target::default() {
+                return Err("`parameter_type` goes with no function".to_string());
             }
+            models.opaque.push(model);
         }
         _ => {
             let model: PropagatorModel = entry.clone().try_into().map_err(parse_error)?;
-            if model.result.is_some() && model.to != PropagatorTo::Named(Given::Result) {
+            model.from.taken()?;
+            let (to, _) = model.to.given()?;
+            if model.result.is_some() && to != Given::Result {
                 return Err("`result` needs `to = \"result\"`".to_string());
             }
             check_target(&model.target)?;

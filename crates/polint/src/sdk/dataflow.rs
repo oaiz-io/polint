@@ -392,7 +392,8 @@ impl FlowAnswer {
     /// or call depth limit cut the search short, every tracked value was followed
     /// to its end, and, for TypeScript and JavaScript, every sink gets only values
     /// whose origin the program shows. Only then does an empty answer say that
-    /// there is no flow. Most answers about a real server are not complete: its
+    /// there is no flow, as far as the tables of library functions are right: it is
+    /// evidence, not a proof. Most answers about a real server are not complete: its
     /// values go into databases, clients and other libraries.
     pub fn is_complete(&self) -> bool {
         !self.unknowns.iter().any(|unknown| {

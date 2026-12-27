@@ -15,6 +15,7 @@ pub(crate) fn load_flow_models(root: &Path) -> FlowModels {
 #[cfg(test)]
 mod tests {
     use super::load_flow_models;
+    use crate::analysis_neutral::taint::models::DeclaredName;
     use crate::analysis_neutral::taint::solver::{Given, Taken};
 
     fn write(root: &std::path::Path, name: &str, text: &str) {
@@ -136,7 +137,7 @@ function = "a.Compare"
                 .models
                 .opaque
                 .iter()
-                .any(|target| target.function.as_deref() == Some("a.Compare"))
+                .any(|model| model.target.function.as_deref() == Some("a.Compare"))
         );
     }
 
@@ -193,9 +194,10 @@ function = "a.Compare"
 
     fn moves(root: &std::path::Path, function: &str) -> Vec<(Taken, Given)> {
         let external = load_flow_models(root).models.external();
+        let declared = DeclaredName::new(function);
         let named = external.propagators.iter();
         named
-            .filter(|propagator| propagator.callee.matches(function))
+            .filter(|propagator| propagator.callee.matches(function, &declared))
             .map(|propagator| (propagator.from, propagator.to))
             .collect()
     }
@@ -213,7 +215,7 @@ function = "a.Compare"
                 table("F", "from = 0\nto = \"result\""),
                 table("G", "from = \"any\"\nto = 1"),
                 table("H", "from = \"receiver\"\nto = \"arguments\""),
-                table("I", "from = \"any\"\nto = \"receiver\"\nshares = true"),
+                table("I", "from = \"any\"\nto = \"receiver\"\nfresh = true"),
                 table("J", "from = \"any\"\nto = \"result\"\nresult = 1"),
             ]
             .concat(),
@@ -242,15 +244,50 @@ function = "a.Compare"
         );
         for name in [
             "example.com/v2/text.F",
-            "example.com/v2/text.G[a/b.T]",
             "(*example.com/v2/text.T).M",
-            "(example.com/v2/text.Box[a/b.T]).M",
+            "(example.com/v2/text.Box).M",
         ] {
             assert_eq!(moves(root.path(), name).len(), 1, "{name}");
         }
         for name in ["example.com/v2/text/sub.F", "example.com/v2.F", "text.F"] {
             assert!(moves(root.path(), name).is_empty(), "{name}");
         }
+    }
+
+    #[test]
+    fn a_place_can_be_a_field_of_an_object() {
+        let root = tempfile::tempdir().unwrap();
+        write(
+            root.path(),
+            "fields.toml",
+            "[[go_flow_propagator]]\nfunction = \"app.F\"\nfrom = \"receiver.In\"\n\
+             to = \"0.Out\"\nonly = true\n\
+             [[go_flow_propagator]]\nfunction = \"app.G\"\nfrom = \"nowhere\"\nto = 0\n\
+             [[go_flow_opaque]]\nparameter_type = \"app.W\"\nfunction = \"app.H\"\n",
+        );
+        let loaded = load_flow_models(root.path());
+        assert_eq!(
+            loaded.problems.len(),
+            2,
+            "a place and a target that do not fit: {}",
+            loaded.problems.join("; ")
+        );
+        let external = loaded.models.external();
+        let declared = DeclaredName::new("app.F");
+        let named = external.propagators.iter();
+        let own: Vec<_> = named
+            .filter(|it| it.callee.matches("app.F", &declared))
+            .map(|it| {
+                (
+                    it.from,
+                    it.from_field.as_deref(),
+                    it.to,
+                    it.to_field.as_deref(),
+                )
+            })
+            .collect();
+        let expected = (Taken::Receiver, Some("In"), Given::Argument(0), Some("Out"));
+        assert_eq!(own, [expected]);
     }
 
     #[test]
@@ -287,7 +324,11 @@ function = "a.Compare"
              [[go_flow_sink]]\nkind = \"sql\"\nfunction = \"app.G\"\nown_result = true\n",
         );
         let external = load_flow_models(root.path()).models.external();
-        let own = |name: &str| external.own_results.iter().any(|it| it.matches(name));
+        let own = |name: &str| {
+            let declared = DeclaredName::new(name);
+            let mut results = external.own_results.iter();
+            results.any(|it| it.matches(name, &declared))
+        };
         assert_eq!((own("app.F"), own("app.G")), (false, true));
     }
 }

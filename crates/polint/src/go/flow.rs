@@ -11,8 +11,8 @@ use sha2::{Digest as _, Sha256};
 
 use crate::analysis_neutral::taint::index::ProgramIndex;
 use crate::analysis_neutral::taint::ir::{
-    Algorithm, CallMode, CallShape, Callee, FlowFunction, FlowProgram, GIVEN, Operand, Pos, Slot,
-    Step, Stmt, StmtKind, Unsure,
+    Algorithm, CallMode, CallShape, Callee, ErrorResult, FlowFunction, FlowProgram, GIVEN, Operand,
+    Pos, Slot, Step, Stmt, StmtKind, Unsure,
 };
 
 /// A program's flow bodies, with the digest of the rows they were lowered from.
@@ -86,6 +86,7 @@ impl GoFlowProgramBuilder {
         let hasher = self.hasher?;
         let mut program = self.program;
         program.link();
+        program.declared = declared_names(&program);
         // A function the library can call returns to the library too, whoever else
         // calls it. A body that stands for the library's calls is in no package.
         for name in &self.given {
@@ -105,6 +106,52 @@ impl GoFlowProgramBuilder {
             index: OnceLock::new(),
         })
     }
+}
+
+/// The names of the program that have type arguments, each with the name without them,
+/// and those of function literals of the library, which are declared with none.
+fn declared_names(program: &FlowProgram) -> BTreeMap<String, String> {
+    let mut declared = BTreeMap::new();
+    let mut add = |name: &str| {
+        let numbered = |rest: &str| rest.starts_with(|first: char| first.is_ascii_digit());
+        if name
+            .rsplit_once('$')
+            .is_some_and(|(_, rest)| numbered(rest))
+        {
+            declared.insert(name.to_string(), String::new());
+        } else if name.contains('[') {
+            declared.insert(name.to_string(), without_type_args(name));
+        }
+    };
+    for function in &program.functions {
+        add(&function.name);
+        for stmt in &function.stmts {
+            if let StmtKind::Call {
+                callees, interface, ..
+            } = &stmt.kind
+            {
+                for callee in callees {
+                    if let Callee::External(name) = callee {
+                        add(name);
+                    }
+                }
+                interface.iter().for_each(|name| add(name));
+            }
+        }
+    }
+    declared
+}
+
+/// `(*pkg.T[a.B[int]]).M` → `(*pkg.T).M`.
+fn without_type_args(name: &str) -> String {
+    let mut depth = 0;
+    let outside = |letter: &char| {
+        depth += i32::from(*letter == '[');
+        let outside = depth == 0;
+        depth -= i32::from(*letter == ']');
+        outside
+    };
+    name.chars().filter(outside).collect()
 }
 
 fn null_as_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
@@ -155,6 +202,12 @@ struct GoFlowBodyFrame {
     #[serde(default)]
     classes: String,
     #[serde(default, deserialize_with = "null_as_empty")]
+    plain: Vec<u32>,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    made: Vec<String>,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    has: Vec<GoFlowFieldsFrame>,
+    #[serde(default, deserialize_with = "null_as_empty")]
     stmts: Vec<GoFlowStmtFrame>,
 }
 
@@ -164,6 +217,14 @@ struct GoFlowNameFrame {
     s: u32,
     #[serde(default)]
     n: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+struct GoFlowFieldsFrame {
+    #[serde(default)]
+    s: u32,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    n: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
@@ -207,7 +268,13 @@ struct GoFlowStmtFrame {
     #[serde(default)]
     x: bool,
     #[serde(default)]
-    va: bool,
+    u: bool,
+    #[serde(default, deserialize_with = "null_as_empty")]
+    va: Vec<i64>,
+    #[serde(default)]
+    sp: u16,
+    #[serde(default)]
+    er: u16,
 }
 
 /// Adds one `flow_body` row's body to `program`. A row without a body, or one
@@ -228,6 +295,22 @@ fn lower_flow_body(program: &mut FlowProgram, row: &GoFlowRowFrame) {
     else {
         return;
     };
+    let packed = body.stmts.iter().enumerate();
+    let Some(packed) = packed
+        .filter(|(_, row)| !row.va.is_empty())
+        .map(|(at, row)| {
+            let written = row.va.iter().map(|arg| operand(*arg));
+            Some((at as u32, written.collect::<Option<Vec<_>>>()?))
+        })
+        .collect::<Option<BTreeMap<_, _>>>()
+    else {
+        return;
+    };
+    let has = body.has.iter().map(|object| {
+        let fields = object.n.iter().map(|name| program.symbol(name));
+        (object.s, fields.collect())
+    });
+    let has = has.collect();
     // Parameters and captured variables are named after the value they hold.
     let addresses = body
         .names
@@ -260,24 +343,28 @@ fn lower_flow_body(program: &mut FlowProgram, row: &GoFlowRowFrame) {
         classes: body.classes.as_bytes().to_vec(),
         unsure: Unsure {
             may: uncertain_moves(&body.stmts),
-            text: plain_values(&body.classes),
+            text: plain_values(&body.classes, &body.plain),
             calls: call_shapes(&body.stmts, &stmts),
             ..Unsure::default()
         },
         stmts,
+        packed,
+        has,
         ..FlowFunction::default()
     };
     if valid(&function, body) {
+        program.made.extend(body.made.iter().cloned());
         program.add(function);
     }
 }
 
-/// The stores and loads of memory that another store can come between.
+/// The moves that may not have the value they name: the stores and loads of memory
+/// that another store can come between, and what the frontend says so of.
 fn uncertain_moves(rows: &[GoFlowStmtFrame]) -> BTreeSet<u32> {
     let uncertain = |row: &GoFlowStmtFrame| match row.o.as_str() {
         "store" => !row.x,
         "load" => matches!(row.s.as_str(), "*" | "[]") && !row.x,
-        _ => false,
+        _ => row.u,
     };
     let rows = rows.iter().enumerate();
     rows.filter(|(_, row)| uncertain(row))
@@ -285,12 +372,13 @@ fn uncertain_moves(rows: &[GoFlowStmtFrame]) -> BTreeSet<u32> {
         .collect()
 }
 
-/// The slots of text, number and boolean type.
-fn plain_values(classes: &str) -> BTreeSet<Slot> {
+/// The slots of text, number and boolean type, and the others that refer to nothing.
+fn plain_values(classes: &str, others: &[u32]) -> BTreeSet<Slot> {
     let classes = classes.bytes().enumerate();
     classes
         .filter(|(_, class)| matches!(class, b's' | b'n' | b'b'))
         .map(|(slot, _)| slot as Slot)
+        .chain(others.iter().copied())
         .collect()
 }
 
@@ -311,7 +399,12 @@ fn call_shapes(rows: &[GoFlowStmtFrame], stmts: &[Stmt]) -> BTreeMap<u32, CallSh
         });
         let shape = CallShape {
             receiver: named || interface.as_deref().is_some_and(has_receiver),
-            packed: row.va,
+            spread: row.sp.checked_sub(1),
+            error: match row.er {
+                0 => None,
+                1 => Some(ErrorResult::Only),
+                at => Some(ErrorResult::At(at - 2)),
+            },
             given_to: library_call.filter(|_| row.builtin == GIVEN),
             ..CallShape::default()
         };
@@ -348,8 +441,10 @@ fn valid(function: &FlowFunction, body: &GoFlowBodyFrame) -> bool {
     (function.classes.is_empty() || function.classes.len() == function.slots as usize)
         && function.params.iter().all(|slot| in_range(*slot))
         && function.free.iter().all(|slot| in_range(*slot))
+        && function.has.keys().all(|slot| in_range(*slot))
         && body.names.iter().all(|name| in_range(name.s))
         && body.globals.iter().all(|global| in_range(global.s))
+        && function.packed.values().flatten().all(operand)
         && function.stmts.iter().all(|stmt| match &stmt.kind {
             StmtKind::Copy { dst, src } => in_range(*dst) && operand(src),
             StmtKind::Load { dst, base, .. } | StmtKind::Alias { dst, base, .. } => {
@@ -534,6 +629,17 @@ mod tests {
         builder.add(&row(&broken), &broken);
         let program = builder.finish().expect("the row still counts");
         assert!(program.program().functions.is_empty());
+    }
+
+    #[test]
+    fn a_name_is_declared_without_its_type_arguments() {
+        for (name, declared) in [
+            ("app.Identity[string]", "app.Identity"),
+            ("(*app.Box[a/b.T[int]]).Get", "(*app.Box).Get"),
+            ("app.F[int]$1", "app.F$1"),
+        ] {
+            assert_eq!(without_type_args(name), declared);
+        }
     }
 
     #[test]

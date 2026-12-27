@@ -3,7 +3,7 @@ use crate::analysis_neutral::taint::ir::{
     Algorithm, CallMode, Callee, FlowFunction, FlowProgram, Operand, Pos, Slot, Step, Stmt,
     StmtKind,
 };
-use crate::analysis_neutral::taint::models::Target;
+use crate::analysis_neutral::taint::models::{DeclaredName, Target};
 use crate::analysis_neutral::taint::solver::{
     Arguments, ExternalModels, Matcher, Query, SinkSpec, Solver, SourceSpec, Unknown,
 };
@@ -553,17 +553,17 @@ fn a_callback_parameter_is_the_closures_own_position() {
     assert_eq!((asked(0), asked(1)), (0, 1));
 }
 
-/// A name's brackets are type arguments, whatever a model writes, except in a name
-/// that a file's path begins.
+/// A bracket in a name is a part of it: of a file's path, or of a property. The frontend
+/// takes type arguments off.
 #[test]
-fn a_model_that_names_a_generic_instance_matches_no_call() {
+fn a_model_matches_a_name_with_its_brackets() {
     let target = |name: &str| Target {
         function: Some(name.to_string()),
         ..Target::default()
     };
-    assert!(target("app.Identity").matches("app.Identity[string]"));
-    assert!(!target("app.Identity[string]").matches("app.Identity[string]"));
-    assert!(target("app/[id]/route.ts#GET").matches("app/[id]/route.ts#GET"));
+    let named = |table: &str, name: &str| target(table).matches(&DeclaredName::new(name));
+    assert!(named("app/[id]/route.ts#GET", "app/[id]/route.ts#GET"));
+    assert!(!named("process.argv", "process.argv[x"));
 }
 
 /// `p := Get(); Put(p); return *p`, where `Put` writes the mark through its

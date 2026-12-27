@@ -18,7 +18,8 @@ import (
 //
 // Statement kinds (field `o`):
 //   - copy:    d gets everything a has (phi edges, conversions, interface boxing,
-//     slicing, arithmetic and string concatenation operands).
+//     slicing, arithmetic and string concatenation operands). u says that it may
+//     not: a part is taken, or the bytes can be others by then.
 //   - load:    d gets what is at a's path step s. x says that it is certainly the
 //     value stored there, for a load through an address.
 //   - addr:    d is the address of a's path s, a dotted list of steps: `*.f:Name`
@@ -41,8 +42,12 @@ import (
 //     without a body can come to, or one a template makes) or `unknown`; for a call of a closure value fv is that
 //     value, whose bindings are the callee's free variables; for an interface
 //     call iface names the interface method; builtin names a builtin, or is `given`
-//     for all that a function without a body gets and can pass on; va says that the last argument is the
-//     list the compiler makes of variadic ones.
+//     for all that a function without a body gets and can pass on, or `whole` for an
+//     object whose methods can write a part of it to any other. va has the
+//     arguments written in place of the list the compiler makes of variadic ones, sp
+//     is 1 + the position of a list that is passed as the variadic arguments, er says
+//     which result is an error (1 the only one, 2+N the Nth of several), and u that
+//     the bytes of an argument can be others than those it was made with.
 //   - ret:     the body returns args (one per result).
 //
 // Path steps: `f:Name` a struct field, `[]` an element of a slice, array, map,
@@ -54,6 +59,14 @@ import (
 // context.Context, `b` a boolean, `n` a number, `s` text, `p` a list or map whose
 // elements are pointers or interfaces, `.` anything else. It is omitted when every
 // slot is `.`.
+//
+// `plain` has the slots whose value refers to nothing that can be written to, beside
+// those the classes say so of: a struct of texts, or an interface that holds a number.
+//
+// `made` names the interfaces of the library that the body makes objects into, and `has`
+// the fields of an object where it is taken out of an interface: the receiver of a
+// method, and the value of a type assertion. No other field of the interface's objects
+// can be there.
 //
 // A slot is an index into the body's slots. Operands (`a`, `b`, `args`) are slots,
 // or -1-k for the constant k of `consts`; an omitted `a` or `b` is slot 0. The
@@ -69,6 +82,9 @@ type flowBody struct {
 	Globals []flowName  `json:"globals,omitempty"`
 	Consts  []string    `json:"consts,omitempty"`
 	Classes string      `json:"classes,omitempty"`
+	Plain   []int       `json:"plain,omitempty"`
+	Made    []string    `json:"made,omitempty"`
+	Has     []flowHas   `json:"has,omitempty"`
 	Stmts   []*flowStmt `json:"stmts"`
 }
 
@@ -77,6 +93,12 @@ type flowBody struct {
 type flowName struct {
 	Slot int    `json:"s"`
 	Name string `json:"n"`
+}
+
+// flowHas names the fields of the struct that a slot is or points to.
+type flowHas struct {
+	Slot   int      `json:"s"`
+	Fields []string `json:"n"`
 }
 
 type flowStmt struct {
@@ -95,7 +117,10 @@ type flowStmt struct {
 	Mode      string   `json:"mode,omitempty"`
 	FV        int      `json:"fv,omitempty"`
 	Certain   bool     `json:"x,omitempty"`
-	Variadic  bool     `json:"va,omitempty"`
+	Unsure    bool     `json:"u,omitempty"`
+	Variadic  []int    `json:"va,omitempty"`
+	Spread    int      `json:"sp,omitempty"`
+	Error     int      `json:"er,omitempty"`
 	Line      int      `json:"l,omitempty"`
 	Col       int      `json:"c,omitempty"`
 	StartByte int      `json:"sb,omitempty"`
@@ -104,8 +129,10 @@ type flowStmt struct {
 
 // flowBuilder numbers one body's slots and collects its statements.
 type flowBuilder struct {
-	e      *emitter
-	fn     *ssa.Function
+	e  *emitter
+	fn *ssa.Function
+	// same are the other functions with the same name and the same statements.
+	same   []*ssa.Function
 	cg     *callGraphAnalysis
 	index  *callIndex
 	slots  map[ssa.Value]int
@@ -118,6 +145,12 @@ type flowBuilder struct {
 	// last is the last statement's position. What the compiler adds after it
 	// belongs to it.
 	last token.Position
+	// end is where a body ends that does not say so, and placeless one that has no
+	// place in a file.
+	// made are the interfaces of the library that the body makes objects into.
+	made      map[string]bool
+	end       token.Pos
+	placeless bool
 }
 
 // emitFlowBodies emits one `flow_body` row per function body of the program:
@@ -129,7 +162,7 @@ func (e *emitter) emitFlowBodies(prog *ssa.Program) {
 	cg := e.callGraphAnalysis(prog)
 	var functions []*ssa.Function
 	for fn := range cg.funcs {
-		if len(fn.Blocks) > 0 {
+		if hasBody(fn) {
 			functions = append(functions, fn)
 		}
 	}
@@ -140,27 +173,31 @@ func (e *emitter) emitFlowBodies(prog *ssa.Program) {
 		}
 		return functions[i].Pos() < functions[j].Pos()
 	})
-	certain := findCertainMoves(cg.funcs)
+	certain := findCertainMoves(prog, cg)
 	library := newLibraryCallers(prog, cg)
-	seen := make(map[string]bool, len(functions))
-	for _, fn := range functions {
-		name := functionName(fn)
-		if seen[name] {
-			continue
+	for first := 0; first < len(functions); {
+		last := first + 1
+		for last < len(functions) && functionName(functions[last]) == functionName(functions[first]) {
+			last++
 		}
-		seen[name] = true
-		e.emitFlowBody(fn, cg, certain, library)
+		e.emitFlowBody(functions[first:last], cg, certain, library)
+		first = last
 	}
 	library.emit(e)
 }
 
-func (e *emitter) emitFlowBody(fn *ssa.Function, cg *callGraphAnalysis, certain *certainMoves, library *libraryCallers) {
+// emitFlowBody emits the body of functions with one name. The compiler makes a wrapper
+// for each place that uses a method as a value; they differ in what they can call.
+func (e *emitter) emitFlowBody(functions []*ssa.Function, cg *callGraphAnalysis, certain *certainMoves, library *libraryCallers) {
+	fn := functions[0]
 	b := &flowBuilder{
 		e:       e,
 		fn:      fn,
+		same:    functions[1:],
 		cg:      cg,
 		index:   newCallIndex(fn.Syntax()),
 		slots:   make(map[ssa.Value]int),
+		made:    make(map[string]bool),
 		consts:  make(map[string]int),
 		certain: certain,
 		library: library,
@@ -171,6 +208,9 @@ func (e *emitter) emitFlowBody(fn *ssa.Function, cg *callGraphAnalysis, certain 
 		b.body.Names = append(b.body.Names, flowName{Slot: slot, Name: param.Name()})
 		b.body.PTypes = append(b.body.PTypes, canonicalTypeString(param.Type()))
 	}
+	if fn.Signature.Recv() != nil && len(fn.Params) > 0 {
+		b.has(fn.Params[0])
+	}
 	for _, free := range fn.FreeVars {
 		slot := b.slot(free)
 		b.body.Free = append(b.body.Free, slot)
@@ -179,11 +219,21 @@ func (e *emitter) emitFlowBody(fn *ssa.Function, cg *callGraphAnalysis, certain 
 	if fn.Signature != nil {
 		b.body.Results = fn.Signature.Results().Len()
 	}
+	if syntax := fn.Syntax(); syntax != nil {
+		b.end = syntax.End() - 1
+	} else {
+		// The compiler made it: where it comes from is another file.
+		b.placeless = fn.Name() != "init"
+	}
 	for _, block := range fn.Blocks {
+		if block == fn.Recover && !recovers(fn) {
+			continue
+		}
 		for _, instr := range block.Instrs {
 			b.instr(instr)
 		}
 	}
+	b.body.Made = sortedKeys(b.made)
 	b.body.Slots = len(b.classes)
 	if strings.Trim(string(b.classes), ".") != "" {
 		b.body.Classes = string(b.classes)
@@ -263,6 +313,15 @@ func (b *flowBuilder) slot(value ssa.Value) int {
 	}
 	slot := b.newSlot(valueClass(value.Type()))
 	b.slots[value] = slot
+	inside, called := value.Type(), false
+	if boxed, ok := value.(*ssa.MakeInterface); ok {
+		// A method of an object that refers to nothing can still get what is passed on.
+		inside = boxed.X.Type()
+		called = len(b.library.methodsOf(inside)) > 0
+	}
+	if class := b.classes[slot]; class == '.' && !called && !b.library.refers(inside, 0) {
+		b.body.Plain = append(b.body.Plain, slot)
+	}
 	if global, ok := value.(*ssa.Global); ok {
 		name := global.Name()
 		if global.Pkg != nil && global.Pkg.Pkg != nil {
@@ -321,7 +380,7 @@ func (b *flowBuilder) operands(values []ssa.Value) []int {
 }
 
 func (b *flowBuilder) add(stmt *flowStmt, pos token.Pos) {
-	if pos.IsValid() {
+	if pos.IsValid() && !b.placeless {
 		position := b.e.fset.Position(pos)
 		b.last = position
 	}
@@ -340,6 +399,26 @@ func slotRef(slot int) int {
 
 func (b *flowBuilder) copy(dst ssa.Value, src ssa.Value, pos token.Pos) {
 	b.add(&flowStmt{Op: "copy", Dst: slotRef(b.slot(dst)), A: b.operand(src)}, pos)
+}
+
+// has notes the fields of an object of a type of the program.
+func (b *flowBuilder) has(object ssa.Value) {
+	typ := pointee(object.Type())
+	named, ok := types.Unalias(typ).(*types.Named)
+	structure, isStruct := typ.Underlying().(*types.Struct)
+	if !ok || !isStruct || !b.library.isProgram(named) {
+		return
+	}
+	fields := make([]string, structure.NumFields())
+	for i := range fields {
+		fields[i] = structure.Field(i).Name()
+	}
+	b.body.Has = append(b.body.Has, flowHas{Slot: b.slot(object), Fields: fields})
+}
+
+// change is a copy that may not have what its source was made with.
+func (b *flowBuilder) change(dst ssa.Value, src ssa.Value, unsure bool, pos token.Pos) {
+	b.add(&flowStmt{Op: "copy", Dst: slotRef(b.slot(dst)), A: b.operand(src), Unsure: unsure}, pos)
 }
 
 func (b *flowBuilder) load(dst ssa.Value, base ssa.Value, step string, pos token.Pos) {
@@ -393,11 +472,14 @@ func (b *flowBuilder) instr(instr ssa.Instruction) {
 	case *ssa.ChangeInterface:
 		b.copy(in, in.X, in.Pos())
 	case *ssa.Convert:
-		b.copy(in, in.X, in.Pos())
+		b.change(in, in.X, !contentsHold(in.X, in), in.Pos())
 	case *ssa.MultiConvert:
-		b.copy(in, in.X, in.Pos())
+		b.change(in, in.X, true, in.Pos())
 	case *ssa.MakeInterface:
 		b.copy(in, in.X, in.Pos())
+		if !b.library.ownInterface(in.Type()) {
+			b.made[canonicalTypeString(in.Type())] = true
+		}
 	case *ssa.SliceToArrayPointer:
 		// The array the result points to is the slice's backing array.
 		b.add(&flowStmt{Op: "alias", Dst: slotRef(b.slot(in)), P: "*.[]", A: b.operand(in.X), Step: "[]"}, in.Pos())
@@ -407,11 +489,12 @@ func (b *flowBuilder) instr(instr ssa.Instruction) {
 		if _, ok := in.X.Type().Underlying().(*types.Pointer); ok {
 			b.add(&flowStmt{Op: "alias", Dst: slotRef(b.slot(in)), P: "[]", A: b.operand(in.X), Step: "*.[]"}, in.Pos())
 		} else {
-			b.copy(in, in.X, in.Pos())
+			b.change(in, in.X, in.Low != nil || in.High != nil, in.Pos())
 		}
 	case *ssa.TypeAssert:
 		if !in.CommaOk {
 			b.copy(in, in.X, in.Pos())
+			b.has(in)
 		}
 	case *ssa.Range:
 		b.copy(in, in.X, in.Pos())
@@ -442,7 +525,7 @@ func (b *flowBuilder) instr(instr ssa.Instruction) {
 			}
 		}
 	case *ssa.Store:
-		b.add(&flowStmt{Op: "store", A: b.operand(in.Addr), B: b.operand(in.Val), Certain: b.certain.moves[in]}, in.Pos())
+		b.add(&flowStmt{Op: "store", A: b.operand(in.Addr), B: b.operand(in.Val), Certain: b.certain.moves[in] && contentsHold(in.Val, in)}, in.Pos())
 	case *ssa.MapUpdate:
 		b.add(&flowStmt{Op: "store", A: b.operand(in.Map), B: b.operand(in.Key), Step: "[]"}, in.Pos())
 		b.add(&flowStmt{Op: "store", A: b.operand(in.Map), B: b.operand(in.Value), Step: "[]"}, in.Pos())
@@ -456,13 +539,29 @@ func (b *flowBuilder) instr(instr ssa.Instruction) {
 		}
 		b.add(&flowStmt{Op: "closure", Dst: slotRef(b.slot(in)), Fn: name, Args: b.operands(in.Bindings)}, in.Pos())
 	case *ssa.Return:
-		b.add(&flowStmt{Op: "ret", Args: b.operands(in.Results)}, in.Pos())
+		b.ret(in)
 	case *ssa.Panic:
 		// The value goes to whichever caller recovers it, and is not followed there.
 		b.add(&flowStmt{Op: "call", Algorithm: "unknown", Iface: "panic", Args: []int{b.operand(in.X)}}, in.Pos())
 	case ssa.CallInstruction:
 		b.call(in)
 	}
+}
+
+func (b *flowBuilder) ret(in *ssa.Return) {
+	pos := in.Pos()
+	if !pos.IsValid() {
+		pos = b.end
+	}
+	args := b.operands(in.Results)
+	for i, result := range in.Results {
+		if !contentsHold(result, in) {
+			changed := b.newSlot(valueClass(result.Type()))
+			b.add(&flowStmt{Op: "copy", Dst: slotRef(changed), A: args[i], Unsure: true}, pos)
+			args[i] = changed
+		}
+	}
+	b.add(&flowStmt{Op: "ret", Args: args}, pos)
 }
 
 // extract takes one value out of a tuple. The tuple of a two-value form
@@ -481,6 +580,7 @@ func (b *flowBuilder) extract(in *ssa.Extract) {
 	case *ssa.TypeAssert:
 		if in.Index == 0 {
 			b.copy(in, tuple.X, tuple.Pos())
+			b.has(in)
 		}
 	case *ssa.Next:
 		if in.Index > 0 {
@@ -534,7 +634,7 @@ func (b *flowBuilder) call(call ssa.CallInstruction) {
 		}
 		if callee := common.StaticCallee(); callee != nil {
 			stmt.Callees = []string{functionName(callee)}
-			outside = len(callee.Blocks) == 0
+			outside = !hasBody(callee)
 			stmt.Algorithm = "static"
 			// A call through a function value whose one value SSA knows is
 			// resolved by value flow, not by the call naming its callee.
@@ -548,12 +648,25 @@ func (b *flowBuilder) call(call ssa.CallInstruction) {
 		}
 		stmt.Callees, stmt.Algorithm, outside = b.dynamicCallees(call)
 		stmt.FV = slotRef(b.operand(common.Value))
+		if len(stmt.Callees) > 0 && !outside && !b.library.held.functions(common.Value).known {
+			// Variable-type analysis sees no function the library makes.
+			stmt.Callees = append(stmt.Callees, "a function that is not of the program")
+			outside = true
+		}
 	}
 	stmt.Args = b.operands(args)
-	if len(args) > 0 {
-		slice, ok := args[len(args)-1].(*ssa.Slice)
-		stmt.Variadic = ok && isPacked(slice)
+	written := packedArguments(args)
+	stmt.Variadic = b.operands(written)
+	for _, arg := range append(written, args...) {
+		stmt.Unsure = stmt.Unsure || arg != nil && !contentsHold(arg, call)
 	}
+	signature := common.Signature()
+	if last := len(args) - 1; signature.Variadic() && written == nil && last >= 0 {
+		if _, ok := args[last].(*ssa.Const); !ok {
+			stmt.Spread = 1 + last
+		}
+	}
+	stmt.Error = errorResult(signature)
 	pos := call.Pos()
 	if syntax := b.index.syntaxFor(call); syntax != nil {
 		if span := b.e.positionSpan(syntax.Pos(), syntax.End()); span != nil {
@@ -563,11 +676,13 @@ func (b *flowBuilder) call(call ssa.CallInstruction) {
 	}
 	b.add(stmt, pos)
 	if outside {
-		values := packedArguments(args)
+		values := append([]ssa.Value{}, args...)
+		if written != nil {
+			values = append(values[:len(args)-1], written...)
+		}
 		if stmt.FV != 0 {
 			// A function the library made gives back, and passes on, what it was
 			// made of (the sequence `strings.SplitSeq` returns).
-			values = append([]ssa.Value{}, values...)
 			values = append(values, common.Value)
 			if call.Value() != nil {
 				b.load(call.Value(), common.Value, "[]", call.Pos())
@@ -580,17 +695,63 @@ func (b *flowBuilder) call(call ssa.CallInstruction) {
 	}
 }
 
-// builtin writes what a builtin moves beyond the elements of its arguments, which
-// the call statement itself stands for.
+// errorResult says which result of a function is an error, as `er` does.
+func errorResult(signature *types.Signature) int {
+	results := signature.Results()
+	for i := range results.Len() {
+		if types.Identical(results.At(i).Type(), types.Universe.Lookup("error").Type()) {
+			if results.Len() == 1 {
+				return 1
+			}
+			return 2 + i
+		}
+	}
+	return 0
+}
+
+// isText says whether a list is of bytes or runes.
+func isText(list *types.Slice) bool {
+	basic, ok := list.Elem().Underlying().(*types.Basic)
+	return ok && (basic.Kind() == types.Uint8 || basic.Kind() == types.Int32)
+}
+
+// into writes the elements of a list, or the bytes of a text, over those of another.
+func (b *flowBuilder) into(list, elements ssa.Value, pos token.Pos) {
+	if _, ok := list.(*ssa.Const); ok {
+		return
+	}
+	// A byte is a part of a text, whatever a question thinks of numbers.
+	class := byte('s')
+	if typ, ok := elements.Type().Underlying().(*types.Slice); ok && !isText(typ) {
+		class = valueClass(typ.Elem())
+	}
+	element := b.newSlot(class)
+	b.add(&flowStmt{Op: "load", Dst: slotRef(element), A: b.operand(elements), Step: "[]"}, pos)
+	b.add(&flowStmt{Op: "store", A: b.operand(list), B: element, Step: "[]"}, pos)
+}
+
+// builtin writes what a builtin moves.
 func (b *flowBuilder) builtin(result ssa.Value, name string, args []ssa.Value, pos token.Pos) {
-	if result == nil || len(args) == 0 {
+	if len(args) == 0 {
+		return
+	}
+	if name == "copy" {
+		b.into(args[0], args[1], pos)
+	}
+	if result == nil {
 		return
 	}
 	switch name {
-	case "ssa:wrapnilchk", "Add", "append":
-		// The result of append can share its elements with the first argument.
+	case "append":
+		// What is added can be written over what is behind the end of the first list.
 		b.copy(result, args[0], pos)
-	case "real", "imag", "complex":
+		if len(args) > 1 {
+			b.copy(result, args[1], pos)
+			b.into(args[0], args[1], pos)
+		}
+	case "ssa:wrapnilchk", "Add":
+		b.copy(result, args[0], pos)
+	case "real", "imag", "complex", "min", "max":
 		for _, arg := range args {
 			b.copy(result, arg, pos)
 		}
@@ -605,12 +766,32 @@ func (b *flowBuilder) builtin(result ssa.Value, name string, args []ssa.Value, p
 	}
 }
 
+// sameCall is the call at the same place of another function with the same statements.
+func sameCall(call ssa.CallInstruction, fn *ssa.Function) ssa.CallInstruction {
+	block := call.Block()
+	if block.Index >= len(fn.Blocks) || len(fn.Blocks[block.Index].Instrs) != len(block.Instrs) {
+		return nil
+	}
+	for i, instr := range block.Instrs {
+		if instr == call {
+			other, _ := fn.Blocks[block.Index].Instrs[i].(ssa.CallInstruction)
+			return other
+		}
+	}
+	return nil
+}
+
 // dynamicCallees are the candidates variable-type analysis gives a call, or,
 // when it gives none, class-hierarchy analysis up to chaCandidateLimit. The call can
 // also be one of a function without a body when some candidate has none, or when no
 // candidate is known.
 func (b *flowBuilder) dynamicCallees(call ssa.CallInstruction) ([]string, string, bool) {
 	targets := b.cg.callees(b.fn, call)
+	for _, fn := range b.same {
+		if other := sameCall(call, fn); other != nil {
+			targets = append(targets[:len(targets):len(targets)], b.cg.callees(fn, other)...)
+		}
+	}
 	algorithm := "vta"
 	if len(targets) == 0 {
 		targets = b.cg.hierarchyCallees(call)
@@ -626,7 +807,7 @@ func (b *flowBuilder) dynamicCallees(call ssa.CallInstruction) ([]string, string
 	seen := make(map[string]bool, len(targets))
 	outside := false
 	for _, target := range targets {
-		outside = outside || len(target.Blocks) == 0
+		outside = outside || !hasBody(target)
 		name := functionName(target)
 		if !seen[name] {
 			seen[name] = true

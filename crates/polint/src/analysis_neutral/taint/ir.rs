@@ -6,6 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+use crate::analysis_neutral::taint::path::Path;
+
 /// A function body's index in its [`FlowProgram`].
 pub(crate) type FnId = u32;
 /// A value slot of one function body.
@@ -43,6 +45,10 @@ pub(crate) enum Step {
 /// What stands for a library function's arguments when it calls something itself:
 /// one value, that holds any of them.
 pub(crate) const GIVEN: &str = "given";
+
+/// Stands for the methods that write a part of an object to another part of it: gives
+/// all of the object for any part.
+pub(crate) const WHOLE: &str = "whole";
 
 /// The function id a capture step names when the closure's body is unknown.
 pub(crate) const NO_BODY: FnId = FnId::MAX;
@@ -210,6 +216,12 @@ pub(crate) struct FlowFunction {
     /// `.`.
     pub(crate) classes: Vec<u8>,
     pub(crate) stmts: Vec<Stmt>,
+    /// The calls whose last argument is a list the compiler makes, each with the
+    /// arguments written there.
+    pub(crate) packed: BTreeMap<u32, Vec<Operand>>,
+    /// The fields of the object a slot holds or refers to, where the frontend knows
+    /// them and the value it comes from can be another object.
+    pub(crate) has: BTreeMap<Slot, BTreeSet<Sym>>,
     /// What the frontend could not settle.
     pub(crate) unsure: Unsure,
 }
@@ -229,7 +241,8 @@ pub(crate) struct Unsure {
     pub(crate) guessed: BTreeMap<Slot, String>,
     /// Slots whose value comes from code the program does not show.
     pub(crate) outside: BTreeSet<Slot>,
-    /// Slots that hold text or a number, which no callee can change.
+    /// Slots that hold text, a number or another value that refers to nothing, which no
+    /// callee can change.
     pub(crate) text: BTreeSet<Slot>,
     /// Code the program does not show may call the body.
     pub(crate) exposed: bool,
@@ -265,11 +278,19 @@ pub(crate) struct CallShape {
     pub(crate) settled: bool,
     /// The result can be, or hold, a part of an argument.
     pub(crate) shares: bool,
-    /// The last argument is a list the compiler makes of the arguments written
-    /// there.
-    pub(crate) packed: bool,
+    /// The error the call gives. Its text can quote whatever went in.
+    pub(crate) error: Option<ErrorResult>,
     /// For [`GIVEN`]: the call of the library function.
     pub(crate) given_to: Option<u32>,
+}
+
+/// Which result of a call is an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ErrorResult {
+    /// The only one.
+    Only,
+    /// One of several.
+    At(u16),
 }
 
 /// Kinds of values a query can declare unable to carry what it tracks: a value
@@ -307,6 +328,15 @@ impl FlowFunction {
     /// its properties.
     pub(crate) fn refers_to_object(&self, slot: Slot) -> bool {
         self.classes.get(slot as usize) == Some(&b'o')
+    }
+
+    /// Whether an object in a slot can have a place at a path: it has only its own fields.
+    pub(crate) fn can_have(&self, slot: Slot, path: &Path) -> bool {
+        let first = path.steps().iter().find(|step| **step != Step::Deref);
+        let Some(Step::Field(field)) = first.filter(|_| !self.has.is_empty()) else {
+            return true;
+        };
+        *field == UNUSED_NAME || self.has.get(&slot).is_none_or(|own| own.contains(field))
     }
 
     /// Whether a slot is a list whose elements point to something.
@@ -366,6 +396,10 @@ pub(crate) struct FlowProgram {
     pub(crate) functions: Vec<FlowFunction>,
     pub(crate) by_name: BTreeMap<String, FnId>,
     pub(crate) symbols: Vec<String>,
+    /// The name each instance of a generic function or type is declared with.
+    pub(crate) declared: BTreeMap<String, String>,
+    /// The interfaces of the library that the program makes objects into.
+    pub(crate) made: BTreeSet<String>,
     symbol_ids: BTreeMap<String, Sym>,
 }
 
@@ -383,6 +417,11 @@ impl FlowProgram {
     /// The symbol of a name some path uses.
     pub(crate) fn known_symbol(&self, name: &str) -> Option<Sym> {
         self.symbol_ids.get(name).copied()
+    }
+
+    /// The name a function is declared with, which a model knows it by.
+    pub(crate) fn declared_name<'a>(&'a self, name: &'a str) -> &'a str {
+        self.declared.get(name).map_or(name, String::as_str)
     }
 
     pub(crate) fn symbol_name(&self, sym: Sym) -> &str {

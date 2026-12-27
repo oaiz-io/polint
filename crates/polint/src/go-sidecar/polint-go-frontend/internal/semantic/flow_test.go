@@ -508,16 +508,16 @@ func sequence(s string) { for v := range strings.SplitSeq(s, ",") { _ = v } }
 		return calls
 	}
 	for name, want := range map[string]string{
-		"literal":                            "example.test/p.literal$1",
-		"param":                              "a function given to the library",
-		"object":                             "library calls on *example.test/p.log as io.Writer",
-		"unknown":                            "a method of io.Writer that can keep it",
-		"none":                               "",
-		"failed":                             "a method of error, " + unseenObject,
-		"inside":                             unseenObject,
-		"sequence":                           "example.test/p.sequence$1",
-		"library calls on *log as io.Writer": "(*example.test/p.log).Write",
-		"a method of io.Writer":              "(*example.test/p.log).Write",
+		"literal":                              "example.test/p.literal$1",
+		"param":                                "a function given to the library",
+		"object":                               "library calls on *example.test/p.log as io.Writer",
+		"unknown":                              "a method of io.Writer that fmt calls that can keep it",
+		"none":                                 "",
+		"failed":                               "a method of error that fmt calls, " + unseenObject + " that fmt calls",
+		"inside":                               unseenObject + " that fmt calls",
+		"sequence":                             "example.test/p.sequence$1",
+		"library calls on *log as io.Writer":   "(*example.test/p.log).Write",
+		"a method of io.Writer that fmt calls": "(*example.test/p.log).Write",
 	} {
 		if bodies[name] == nil {
 			t.Fatalf("no body %q", name)

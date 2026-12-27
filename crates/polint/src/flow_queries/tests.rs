@@ -137,6 +137,8 @@ fn every_program_gets_its_answer_and_no_flow_is_lost_in_silence() {
                     FlowSource::model("http_request")
                 } else if program.name.starts_with("process: ") {
                     FlowSource::model("process_input")
+                } else if program.name.starts_with("fill: ") {
+                    FlowSource::call_argument_pointee("fill", 0)
                 } else {
                     FlowSource::call_result("input")
                 };
@@ -263,7 +265,8 @@ fn every_built_in_function_keeps_or_drops_the_value_as_its_model_says() {
     for propagator in &models.propagators {
         add(&propagator.target, true);
     }
-    for target in models.sanitizers.iter().chain(&models.opaque) {
+    let opaque = models.opaque.iter().map(|model| &model.target);
+    for target in models.sanitizers.iter().chain(opaque) {
         add(target, false);
     }
     let kept: Vec<usize> = (0..lines.len()).filter(|at| keeps[*at]).collect();

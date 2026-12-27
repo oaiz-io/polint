@@ -26,9 +26,10 @@ use crate::analysis_neutral::taint::index::{
     BodyIndex, FxHashMap, FxHashSet, ProgramIndex, Returned, SharedObjects, StoredAt,
 };
 use crate::analysis_neutral::taint::ir::{
-    Algorithm, Callee, FlowFunction, FlowProgram, FnId, GIVEN, Operand, Pos, Slot, Step, StmtKind,
-    Sym, UNUSED_NAME, ValueKinds,
+    Algorithm, Callee, ErrorResult, FlowFunction, FlowProgram, FnId, GIVEN, NO_BODY, Operand, Pos,
+    Slot, Step, StmtKind, Sym, UNUSED_NAME, ValueKinds, WHOLE,
 };
+use crate::analysis_neutral::taint::models::DeclaredName;
 use crate::analysis_neutral::taint::path::{Fact, Path};
 
 /// Matches a function by name: its qualified name, or its last name (`Exec`),
@@ -77,11 +78,11 @@ impl Matcher {
         matches!(self, Matcher::Target(target) if target.names_packages())
     }
 
-    /// Whether it names a function.
-    pub(crate) fn matches(&self, qualified: &str) -> bool {
+    /// Whether it names a function. A model names it as it is declared.
+    pub(crate) fn matches(&self, qualified: &str, declared: &DeclaredName) -> bool {
         match self {
             Matcher::Name(pattern) => pattern.matches(qualified),
-            Matcher::Target(target) => target.matches(qualified),
+            Matcher::Target(target) => target.matches(declared),
         }
     }
 }
@@ -173,9 +174,11 @@ pub(crate) enum SinkSpec {
 pub(crate) struct ExternalModels {
     /// Callees whose results never carry their arguments' taint.
     pub(crate) sanitizers: Vec<Matcher>,
-    /// Callees through which taint does not flow at all (comparisons, tests):
-    /// neither the result nor anything else gets it.
+    /// Callees through which taint does not flow (comparisons, tests): nothing gets
+    /// it but the text of an error.
     pub(crate) opaque: Vec<Matcher>,
+    /// The objects from outside the program where a value that is written ends.
+    pub(crate) ending: Vec<Ending>,
     /// Callees that move taint from an argument to what another argument points
     /// to (`json.Unmarshal(data, &v)`), or to their result.
     pub(crate) propagators: Vec<Propagator>,
@@ -185,13 +188,60 @@ pub(crate) struct ExternalModels {
     pub(crate) own_results: Vec<Matcher>,
 }
 
+/// A parameter whose object belongs to code outside the program.
+#[derive(Clone, Debug)]
+pub(crate) struct Ending {
+    pub(crate) type_name: String,
+    pub(crate) field: Option<String>,
+    /// Not when the program makes an object into this interface.
+    pub(crate) unless_made: String,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Propagator {
     pub(crate) callee: Matcher,
     pub(crate) from: Taken,
+    /// The field of the object there that it takes, or all of it.
+    pub(crate) from_field: Option<String>,
     pub(crate) to: Given,
-    /// What is written to the result reaches what the call was given.
-    pub(crate) shares: bool,
+    pub(crate) to_field: Option<String>,
+    /// What goes over is a copy: a later write to it stays there.
+    pub(crate) fresh: bool,
+    /// Nothing happens with what no propagator of the callee names.
+    pub(crate) only: bool,
+}
+
+/// A propagator at a call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Move {
+    from: Taken,
+    from_field: Option<Sym>,
+    to: Given,
+    to_field: Option<Sym>,
+    fresh: bool,
+    only: bool,
+}
+
+impl Move {
+    /// Whether it says something of an argument of a call.
+    fn names(&self, position: u16, receiver: bool) -> bool {
+        if self.only {
+            return true;
+        }
+        let argument = |at: u16| position == at.saturating_add(u16::from(receiver));
+        let taken = match self.from {
+            Taken::Any => true,
+            Taken::Receiver => receiver && position == 0,
+            Taken::Argument(at) => argument(at),
+        };
+        taken
+            || match self.to {
+                Given::Arguments => position >= u16::from(receiver),
+                Given::Receiver => receiver && position == 0,
+                Given::Argument(at) => argument(at),
+                Given::Result | Given::OneResult(_) => false,
+            }
+    }
 }
 
 /// Where a modelled move takes taint from.
@@ -203,11 +253,9 @@ pub(crate) enum Taken {
 }
 
 /// Where a modelled move gives taint to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Given {
     /// What the argument points to.
-    #[serde(skip)]
     Argument(u16),
     /// What each argument but the receiver points to.
     Arguments,
@@ -215,7 +263,6 @@ pub(crate) enum Given {
     Receiver,
     Result,
     /// One of several results.
-    #[serde(skip)]
     OneResult(u16),
 }
 
@@ -311,6 +358,9 @@ pub(crate) enum Entry {
 }
 
 type SummaryKey = (FnId, Entry);
+
+/// An exit of a summary, and what is read below it.
+type ExitRead = (SummaryKey, Exit, Vec<Step>);
 
 /// The most times one summary is recomputed in a query.
 const MAX_RECOMPUTES: u32 = 64;
@@ -452,10 +502,11 @@ struct CallMatch {
     /// The call can reach a function outside the program that no model or sink
     /// names beside one that some does.
     unmodelled: bool,
+    /// Every function the call can reach is a barrier of the question, which holds
+    /// for an error too.
+    barrier: bool,
     /// Modelled moves into an argument's pointee or the result.
-    propagators: Vec<(Taken, Given)>,
-    /// What is written to the result reaches what the call was given.
-    shares: bool,
+    propagators: Vec<Move>,
     /// The result holds nothing of the arguments.
     own_result: bool,
     /// A source or sink model names the callee.
@@ -467,8 +518,12 @@ struct CallMatch {
 }
 
 impl CallMatch {
-    fn of(name: &str, query: &Query, models: &ExternalModels) -> CallMatch {
-        CallMatch::by(query, models, |matcher| matcher.matches(name))
+    fn of(name: &str, program: &FlowProgram, query: &Query, models: &ExternalModels) -> CallMatch {
+        let declared = DeclaredName::new(program.declared_name(name));
+        let symbol = |field: &String| program.known_symbol(field).unwrap_or(UNUSED_NAME);
+        CallMatch::by(query, models, symbol, |matcher| {
+            matcher.matches(name, &declared)
+        })
     }
 
     /// What a name that is not certainly a function's own matches: a model's
@@ -477,11 +532,18 @@ impl CallMatch {
         CallMatch::by(
             query,
             &ExternalModels::default(),
+            |_| UNUSED_NAME,
             |matcher| matches!(matcher, Matcher::Name(pattern) if spellings(name).any(|name| pattern.matches(&name))),
         )
     }
 
-    fn by(query: &Query, models: &ExternalModels, names: impl Fn(&Matcher) -> bool) -> CallMatch {
+    fn by(
+        query: &Query,
+        models: &ExternalModels,
+        symbol: impl Fn(&String) -> Sym,
+        names: impl Fn(&Matcher) -> bool,
+    ) -> CallMatch {
+        let barrier = query.sanitizers.iter().any(&names);
         let mut moves: Vec<&Propagator> = models
             .propagators
             .iter()
@@ -516,14 +578,24 @@ impl CallMatch {
                 })
                 .map(|(index, _)| index)
                 .collect(),
-            blocked: query
-                .sanitizers
+            blocked: barrier
+                || models
+                    .sanitizers
+                    .iter()
+                    .chain(models.opaque.iter())
+                    .any(&names),
+            barrier,
+            propagators: moves
                 .iter()
-                .chain(models.sanitizers.iter())
-                .chain(models.opaque.iter())
-                .any(&names),
-            propagators: moves.iter().map(|it| (it.from, it.to)).collect(),
-            shares: moves.iter().any(|it| it.shares),
+                .map(|it| Move {
+                    from: it.from,
+                    from_field: it.from_field.as_ref().map(&symbol),
+                    to: it.to,
+                    to_field: it.to_field.as_ref().map(&symbol),
+                    fresh: it.fresh,
+                    only: it.only,
+                })
+                .collect(),
             own_result: models.own_results.iter().any(&names),
             known: models.known.iter().any(names),
             ..CallMatch::default()
@@ -554,6 +626,7 @@ impl CallMatch {
         let stops = targets.iter().all(|target| target.blocked);
         if !callees.is_empty() {
             self.blocked = stops && !other;
+            self.barrier = !other && targets.iter().all(|target| target.barrier);
         }
         if !self.blocked {
             let cleaning = (0..targets.len()).filter(|at| targets[*at].blocked);
@@ -601,7 +674,7 @@ impl CallMatch {
         self.sources.extend(other.sources.iter().copied());
         self.blocked |= other.blocked;
         self.known |= other.known;
-        self.shares |= other.shares;
+        self.barrier |= other.barrier;
         self.own_result |= other.own_result;
         self.propagators.extend(other.propagators.iter().copied());
     }
@@ -651,7 +724,7 @@ pub(crate) struct QueryOutput {
 
 /// A fact followed back to where it began: its source (none when it entered a
 /// summary's body), the body it began in, the statements it passed (first
-/// first), the frames it passed and the least precise step.
+/// first), the frames it passed, the least precise step and what was read.
 #[derive(Clone, Debug)]
 struct Walk {
     source: Option<usize>,
@@ -659,12 +732,23 @@ struct Walk {
     steps: Vec<(FnId, Pos)>,
     frames: Vec<usize>,
     precision: Precision,
+    read: Read,
 }
+
+/// The place that was read where a walk has come to: the path of the fact there and
+/// what was read below it. A fact can cover more than was tracked before it, because
+/// long paths are cut. A path that then reads another part is only possible. None when
+/// it is known to be no more than that, or not asked.
+type Read = Option<Vec<Step>>;
+
+/// The most steps a place that was read has.
+const MAX_READ: usize = 12;
 
 /// One query over a program.
 pub(crate) struct Solver<'p> {
     program: &'p FlowProgram,
     index: &'p ProgramIndex,
+    models: &'p ExternalModels,
     query: &'p Query,
     /// What each call statement matches, for the calls that match something.
     matches: FxHashMap<(FnId, u32), CallMatch>,
@@ -690,9 +774,13 @@ pub(crate) struct Solver<'p> {
     origins: bool,
     /// Whether frames being computed record their facts' origins.
     tracing: bool,
+    /// Whether they also start from facts that a wider one covers.
+    thorough: bool,
     traced_tops: FxHashMap<usize, usize>,
     traced_summaries: FxHashMap<SummaryKey, usize>,
-    exit_precisions: FxHashMap<(SummaryKey, Exit), Precision>,
+    exit_precisions: FxHashMap<ExitRead, (Precision, Read)>,
+    /// The exits whose precision is being found.
+    exits_asked: FxHashSet<(SummaryKey, Exit)>,
     /// The summaries whose writes of globals a top frame has collected.
     collected: FxHashSet<SummaryKey>,
     /// The batch of starting facts a traced top frame is closing.
@@ -763,6 +851,7 @@ impl<'p> Solver<'p> {
         let mut solver = Solver {
             program,
             index,
+            models,
             query,
             matches: FxHashMap::default(),
             frames: Vec::new(),
@@ -782,9 +871,11 @@ impl<'p> Solver<'p> {
             reaching_calls: Vec::new(),
             origins: query.sources.contains(&SourceSpec::UnknownOrigin),
             tracing: false,
+            thorough: false,
             traced_tops: FxHashMap::default(),
             traced_summaries: FxHashMap::default(),
             exit_precisions: FxHashMap::default(),
+            exits_asked: FxHashSet::default(),
             collected: FxHashSet::default(),
             batch: 0,
             parts_used: FxHashMap::default(),
@@ -827,7 +918,7 @@ impl<'p> Solver<'p> {
                     let entry = *by_name.entry(name).or_insert_with(|| {
                         let mut found = CallMatch::default();
                         for name in spellings(name) {
-                            found.merge(&CallMatch::of(&name, self.query, models));
+                            found.merge(&CallMatch::of(&name, program, self.query, models));
                         }
                         name_matches.push(found);
                         name_matches.len() - 1
@@ -887,6 +978,19 @@ impl<'p> Solver<'p> {
             if !call.sinks.is_empty() && !reaching[*function as usize] {
                 reaching[*function as usize] = true;
                 work.push(*function);
+            }
+        }
+        // A library function that calls a function the program does not name there can call
+        // any that a closure is made of.
+        for (id, function) in self.program.functions.iter().enumerate() {
+            let unnamed = function.stmts.iter().any(|stmt| {
+                matches!(&stmt.kind, StmtKind::Call {
+                    algorithm: Algorithm::Assumed, callees, closure: Some(_), ..
+                } if callees.is_empty())
+            });
+            if unnamed && !work.is_empty() && !reaching[id] {
+                reaching[id] = true;
+                work.push(id as FnId);
             }
         }
         while let Some(id) = work.pop() {
@@ -994,7 +1098,17 @@ impl<'p> Solver<'p> {
                     let stmts = &self.program.function(target).stmts;
                     let mut fresh = Vec::new();
                     for (fact, origin) in facts {
-                        if self.frames[target_frame].facts.insert(fact) {
+                        if self.in_given(target, fact) {
+                            if let Origin::ReturnedFrom { stmt, .. } = origin {
+                                let line = stmts[stmt as usize].pos.line;
+                                self.frames[target_frame].lose(SHARED_OBJECT, line);
+                            }
+                        } else if self
+                            .program
+                            .function(target)
+                            .can_have(fact.slot, &fact.path)
+                            && self.frames[target_frame].facts.insert(fact)
+                        {
                             self.frames[target_frame]
                                 .start
                                 .push((fact, origin, depth as u32 + 1));
@@ -1158,7 +1272,9 @@ impl<'p> Solver<'p> {
             Exit::Param(position, path) => {
                 // The source still on the object the caller passed did not leave.
                 let slot = function.params.get(position as usize)?;
-                if self.frames[frame].seeded.contains(&Fact::new(*slot, path)) {
+                if self.frames[frame].seeded.contains(&Fact::new(*slot, path))
+                    || self.ends_in(function.param_types.get(position as usize)?, &path)
+                {
                     return None;
                 }
                 None
@@ -1169,6 +1285,19 @@ impl<'p> Solver<'p> {
             .and_then(|stmt| function.stmts.get(stmt as usize))
             .or_else(|| function.stmts.first());
         Some(stmt.map_or(0, |stmt| stmt.pos.line))
+    }
+
+    /// Whether what is written at a path of an object that code outside the program made
+    /// ends there.
+    fn ends_in(&self, type_name: &str, path: &Path) -> bool {
+        self.models.ending.iter().any(|it| {
+            let field = it.field.as_ref();
+            let field = field.map(|it| self.program.known_symbol(it).unwrap_or(UNUSED_NAME));
+            it.type_name == type_name
+                && !self.program.made.contains(&it.unless_made)
+                && path.len() > 1
+                && in_field(path, field)
+        })
     }
 
     /// The unknowns of some frames.
@@ -1404,6 +1533,15 @@ impl<'p> Solver<'p> {
     ) -> Vec<Slot> {
         let receiver = function.call_shape(stmt).receiver;
         let position = argument.saturating_add(u16::from(receiver));
+        if let Some(written) = function.packed.get(&stmt)
+            && let Some(at) = usize::from(position).checked_sub(args.len() - 1)
+        {
+            return written
+                .get(at)
+                .and_then(|it| it.slot())
+                .into_iter()
+                .collect();
+        }
         let none = FlowFunction::default();
         args[function.arguments_of(stmt, args.len(), &none, position)]
             .iter()
@@ -1505,7 +1643,10 @@ impl<'p> Solver<'p> {
             } => {
                 let named = |pattern: &Matcher| {
                     let mut names = function.known_names().flat_map(spellings);
-                    names.any(|name| pattern.matches(&name))
+                    names.any(|name| {
+                        let declared = DeclaredName::new(self.program.declared_name(&name));
+                        pattern.matches(&name, &declared)
+                    })
                 };
                 if pattern.as_ref().is_none_or(named) {
                     let receiver = usize::from(function.receiver);
@@ -1685,7 +1826,11 @@ impl<'p> Solver<'p> {
                 return false;
             }
         }
-        if self.holds(frame, fact) {
+        let id = self.frames[frame].function;
+        if !self.program.function(id).can_have(fact.slot, &fact.path)
+            || self.holds(frame, fact)
+            || self.in_given(id, fact)
+        {
             return false;
         }
         let frame = &mut self.frames[frame];
@@ -1694,6 +1839,23 @@ impl<'p> Solver<'p> {
             origins.insert(fact, (origin, self.batch));
         }
         true
+    }
+
+    /// Whether a fact is on a part of all that a library function passes on. That is one
+    /// value for every object it is given, and of which of them the part is, is not known.
+    /// What is written there is reported, and not followed into all the others.
+    fn in_given(&self, id: FnId, fact: Fact) -> bool {
+        if fact.path.is_empty() {
+            return false;
+        }
+        let stmts = &self.program.function(id).stmts;
+        let mut results = self.index.bodies[id as usize].results[fact.slot as usize].iter();
+        results.any(|stmt| {
+            let StmtKind::Call { builtin, .. } = &stmts[*stmt as usize].kind else {
+                return false;
+            };
+            builtin.as_deref() == Some(GIVEN)
+        })
     }
 
     /// Closes a frame over new facts: every fact the body's moves, calls and
@@ -1802,6 +1964,9 @@ impl<'p> Solver<'p> {
                     &mut derived,
                 );
             }
+            for (stmt, position) in &body.packed_uses[slot] {
+                self.reach_sinks(frame, function_id, *stmt, *position, fact);
+            }
             for stmt in &body.closure_uses[slot] {
                 self.call(frame, function_id, *stmt, None, fact, &mut derived);
             }
@@ -1810,7 +1975,9 @@ impl<'p> Solver<'p> {
                 let written = (!self.tracing)
                     .then(|| self.written(function_id, fact, origin))
                     .flatten()
-                    .filter(|_| !self.came_with(frame, fact));
+                    .filter(|_| {
+                        !self.came_with(frame, fact) || writes_to_part(body, function, origin)
+                    });
                 let added = self.add(frame, fact, origin);
                 if added {
                     work.push_back(fact);
@@ -1877,6 +2044,13 @@ impl<'p> Solver<'p> {
                     ) =>
             {
                 (stmt, Some(stmt))
+            }
+            // A library function wrote to another object it was given.
+            Origin::External { from, stmt } if from.slot != fact.slot => {
+                match &stmts[stmt as usize].kind {
+                    StmtKind::Call { dst, .. } if *dst != Some(fact.slot) => (stmt, Some(stmt)),
+                    _ => return None,
+                }
             }
             _ => return None,
         };
@@ -2073,18 +2247,122 @@ impl<'p> Solver<'p> {
             let StmtKind::Call { args, .. } = &function.stmts[*stmt as usize].kind else {
                 continue;
             };
-            if !matched.is_some_and(|matched| matched.shares) {
+            let Some(matched) = matched else {
                 continue;
-            }
+            };
             let origin = Origin::External {
                 from: fact,
                 stmt: *stmt,
             };
-            let slots = args.iter().filter_map(|arg| arg.slot());
-            let shared = slots.filter(|slot| !function.unsure.text.contains(slot));
-            let reached = shared.flat_map(|slot| pointed_to(function, slot, self.query.k));
-            derived.extend(reached.map(|fact| (fact, origin)));
+            for it in &matched.propagators {
+                let steps = fact.path.steps();
+                let part = match it.to {
+                    Given::Result => Some(steps),
+                    Given::OneResult(at) => steps.strip_prefix(&[Step::Result(at)]),
+                    _ => None,
+                };
+                let part = part.map(|steps| Path::join(&[], steps, self.query.k));
+                if it.fresh || !part.is_some_and(|part| in_field(&part, it.to_field)) {
+                    continue;
+                }
+                let reached = self.taken_objects(function, *stmt, args, it.from, it.from_field);
+                derived.extend(reached.into_iter().map(|fact| (fact, origin)));
+            }
         }
+    }
+
+    /// The objects a propagator takes a value from, all that they point to.
+    fn taken_objects(
+        &self,
+        function: &FlowFunction,
+        stmt: u32,
+        args: &[Operand],
+        from: Taken,
+        field: Option<Sym>,
+    ) -> Vec<Fact> {
+        let receiver = usize::from(function.call_shape(stmt).receiver);
+        let slots: Vec<Slot> = match from {
+            Taken::Any => {
+                let written = function.packed.get(&stmt);
+                let listed = usize::from(written.is_some());
+                let args = args[..args.len() - listed].iter();
+                let args = args.chain(written.into_iter().flatten());
+                args.filter_map(|arg| arg.slot()).collect()
+            }
+            Taken::Receiver => {
+                let receiver = args.get(..receiver).unwrap_or_default();
+                receiver.iter().filter_map(|arg| arg.slot()).collect()
+            }
+            Taken::Argument(at) => self.arguments_at(function, stmt, args, at),
+        };
+        let k = self.query.k;
+        // No callee can change a text or a number.
+        let slots = slots.into_iter();
+        slots
+            .filter(|slot| !function.unsure.text.contains(slot))
+            .flat_map(|slot| match field {
+                Some(field) => field_paths(field, true, k)
+                    .map(|it| Fact::new(slot, it))
+                    .into(),
+                None => pointed_to(function, slot, k).collect::<Vec<_>>(),
+            })
+            .collect()
+    }
+
+    /// Whether no table of a library function says what happens with an argument, or
+    /// with an object beside it that the argument could be written to.
+    fn unsaid(
+        &self,
+        function: &FlowFunction,
+        stmt: u32,
+        args: &[Operand],
+        position: u16,
+        moves: &[Move],
+    ) -> bool {
+        let receiver = function.call_shape(stmt).receiver;
+        let said = |at: u16| moves.iter().any(|it| it.names(at, receiver));
+        let object = |arg: &Operand| {
+            arg.slot()
+                .is_some_and(|slot| !function.unsure.text.contains(&slot))
+        };
+        !said(position)
+            || (args.iter().enumerate()).any(|(at, arg)| object(arg) && !said(at as u16))
+    }
+
+    /// Notes the sinks a fact reaches as argument `position` of a call.
+    fn reach_sinks(&mut self, frame: usize, id: FnId, stmt: u32, position: u16, fact: Fact) {
+        let Some(matched) = self.matches.get(&(id, stmt)) else {
+            return;
+        };
+        if matched.sinks.is_empty() || self.untracked(id, fact.slot) {
+            return;
+        }
+        let shape = self.program.function(id).call_shape(stmt);
+        let first = u16::from(shape.receiver);
+        let hits = matched.sinks.iter().filter_map(|sink| {
+            let SinkSpec::CallArgument {
+                arguments,
+                receiver,
+                ..
+            } = &self.query.sinks[*sink]
+            else {
+                return None;
+            };
+            let hit = if let Some(moved) = shape.spread.filter(|moved| position >= *moved) {
+                arguments.reaches(moved.saturating_sub(first))
+            } else if position < first {
+                *receiver && !shape.bare
+            } else {
+                arguments.contains(position - first)
+            };
+            hit.then_some(Hit {
+                sink: *sink,
+                stmt,
+                fact,
+                argument: Some(position),
+            })
+        });
+        self.frames[frame].hits.extend(hits);
     }
 
     /// A fact enters a callee's summary at a call, and what leaves it comes back.
@@ -2098,6 +2376,10 @@ impl<'p> Solver<'p> {
         derived: &mut Vec<(Fact, Origin)>,
     ) {
         let (target, entry) = key;
+        let entered = self.entry_fact(target, entry);
+        if entered.is_some_and(|it| !self.program.function(target).can_have(it.slot, &it.path)) {
+            return;
+        }
         let Some(exits) = self.summary_exits(target, entry) else {
             return;
         };
@@ -2149,67 +2431,28 @@ impl<'p> Solver<'p> {
         };
         let k = query.k;
         if let Some(builtin) = builtin {
-            if builtin == GIVEN
+            if (builtin == GIVEN || builtin == WHOLE)
                 && let Some(dst) = dst
                 && !matches!(fact.path.steps().first(), Some(Step::Capture(..)))
                 && !self.stays_in_receiver(function_id, stmt, fact.slot)
             {
                 derived.push((Fact::whole(*dst), Origin::External { from: fact, stmt }));
             }
-            if let Some(dst) = dst
-                && position.is_some()
-                && matches!(builtin.as_str(), "append" | "min" | "max")
-            {
-                derived.push((
-                    Fact::new(*dst, fact.path),
-                    Origin::Move { from: fact, stmt },
-                ));
-            }
-            if builtin == "copy"
-                && position == Some(1)
-                && let Some(Operand::Slot(target)) = args.first()
-            {
-                let path = forward(&fact.path, &[Step::Elem], &[Step::Elem], k)
-                    .unwrap_or_else(|| Path::limited([Step::Elem], k));
-                derived.push((Fact::new(*target, path), Origin::Move { from: fact, stmt }));
-            }
             return;
         }
-        let matched = self.matches.get(&(function_id, stmt));
         let shape = function.call_shape(stmt);
         // The first position a spread can move the argument to.
         let moved = shape
             .spread
             .filter(|first| position.is_some_and(|position| position >= *first));
         let line = function.stmts[stmt as usize].pos.line;
-        // Sinks at this call.
-        if let (Some(position), Some(matched)) = (position, matched) {
-            for sink in &matched.sinks {
-                let SinkSpec::CallArgument {
-                    arguments,
-                    receiver,
-                    ..
-                } = &query.sinks[*sink]
-                else {
-                    continue;
-                };
-                let hit = if let Some(first) = moved {
-                    arguments.reaches(first - 1)
-                } else if shape.receiver && position == 0 {
-                    *receiver && !shape.bare
-                } else {
-                    arguments.contains(position - u16::from(shape.receiver))
-                };
-                if hit && !self.untracked(function_id, fact.slot) {
-                    self.frames[frame].hits.push(Hit {
-                        sink: *sink,
-                        stmt,
-                        fact,
-                        argument: Some(position),
-                    });
-                }
-            }
+        // What the compiler makes a list of reaches a sink as it is written.
+        let listed = function.packed.contains_key(&stmt)
+            && position.map(usize::from) == args.len().checked_sub(1);
+        if let Some(position) = position.filter(|_| !listed) {
+            self.reach_sinks(frame, function_id, stmt, position, fact);
         }
+        let matched = self.matches.get(&(function_id, stmt));
         if shape.translated {
             return;
         }
@@ -2217,7 +2460,15 @@ impl<'p> Solver<'p> {
             // Which function a library function calls is not known. A body of that
             // name calls those it can be: without a sink there, none matters.
             let named = interface.as_ref().and_then(|it| program.by_name.get(it));
-            if named.is_none_or(|body| self.reaching_calls[*body as usize]) {
+            if let (Some(slot), Some(Step::Capture(body, index))) =
+                (closure, fact.path.steps().first())
+                && *slot == fact.slot
+                && *body != NO_BODY
+            {
+                // What the function has captured shows which one it is.
+                let entry = Entry::Free(*index, entry_path(&fact.path.steps()[1..]));
+                self.enter(frame, function_id, stmt, fact, (*body, entry), derived);
+            } else if named.is_none_or(|body| self.reaching_calls[*body as usize]) {
                 self.frames[frame].leaves.insert((line, Some(stmt)));
             }
             return;
@@ -2246,6 +2497,22 @@ impl<'p> Solver<'p> {
                 );
             }
         }
+        if let Some(dst) = dst
+            && let Some(error) = shape.error
+            && position.is_some()
+            && is_external(callees)
+        {
+            // Its text can quote whatever went in, also where a table says that nothing
+            // comes back. Only the question can say otherwise.
+            let path = match error {
+                ErrorResult::Only => Path::EMPTY,
+                ErrorResult::At(at) => Path::limited([Step::Result(at)], k),
+            };
+            if !matched.is_some_and(|it| it.barrier) {
+                let origin = Origin::External { from: fact, stmt };
+                derived.push((Fact::new(*dst, path), origin));
+            }
+        }
         if matched.is_some_and(|matched| matched.blocked) {
             return;
         }
@@ -2264,7 +2531,13 @@ impl<'p> Solver<'p> {
         let known = matched.is_some_and(|matched| matched.known);
         let own_result = matched.is_some_and(|matched| matched.own_result);
         let arrives = known || matched.is_some_and(|matched| !matched.sinks.is_empty());
-        if external && (unmodelled || (propagators.is_empty() && !arrives)) {
+        let unsaid = position.is_some_and(|position| {
+            !propagators.is_empty() && self.unsaid(function, stmt, args, position, &propagators)
+        });
+        // A library function can only call a function it is given, which is a call here.
+        let captured = matches!(fact.path.steps().first(), Some(Step::Capture(..)));
+        let settled = !unmodelled && !unsaid && (arrives || !propagators.is_empty());
+        if external && !settled && !(captured && position.is_some()) {
             self.frames[frame].leaves.insert((line, Some(stmt)));
         }
         let cleaning = matched.map(|matched| matched.cleaning.clone());
@@ -2305,19 +2578,40 @@ impl<'p> Solver<'p> {
         // A library function, or a call with no known candidate: a modelled move
         // into what another argument points to, or else its result carries its
         // arguments (and its receiver).
-        for (from, to) in &propagators {
-            let taken = match from {
-                Taken::Argument(argument) => {
-                    let wanted = argument.saturating_add(u16::from(shape.receiver));
-                    position == Some(wanted) || moved.is_some_and(|first| wanted >= first)
-                }
+        for it in &propagators {
+            let last = args.len().saturating_sub(1) as u16;
+            let at = |argument: u16| {
+                let wanted = argument.saturating_add(u16::from(shape.receiver));
+                position == Some(wanted)
+                    || moved.is_some_and(|first| wanted >= first)
+                    || (listed && wanted >= last)
+            };
+            let taken = match it.from {
+                Taken::Argument(argument) => at(argument),
                 Taken::Receiver => position == Some(0),
                 Taken::Any => position.is_some(),
             };
-            if !taken {
+            let first = usize::from(shape.receiver);
+            let given_to = position.is_some_and(|position| match it.to {
+                Given::Argument(argument) => at(argument),
+                Given::Arguments => usize::from(position) >= first,
+                Given::Receiver => position == 0,
+                Given::Result | Given::OneResult(_) => false,
+            });
+            // What is written below the object that holds another reaches that one.
+            if given_to
+                && !it.fresh
+                && fact.path.has_memory_step()
+                && in_field(&fact.path, it.to_field)
+            {
+                let origin = Origin::External { from: fact, stmt };
+                let objects = self.taken_objects(function, stmt, args, it.from, it.from_field);
+                let others = objects.into_iter().filter(|other| other.slot != fact.slot);
+                derived.extend(others.map(|other| (other, origin)));
+            }
+            if !taken || !in_field(&fact.path, it.from_field) {
                 continue;
             }
-            let first = usize::from(shape.receiver);
             let filled = |slots: Vec<Slot>| -> Vec<Fact> {
                 let slots = slots.into_iter();
                 slots
@@ -2325,29 +2619,53 @@ impl<'p> Solver<'p> {
                     .collect()
             };
             // No callee can change a text or a number.
+            let part = it.from_field.is_some() || it.to_field.is_some();
             let changed = |args: &[Operand]| {
                 let slots = args.iter().filter_map(|arg| arg.slot());
                 filled(
                     slots
-                        .filter(|slot| *slot != fact.slot && !function.unsure.text.contains(slot))
+                        .filter(|slot| part || *slot != fact.slot)
+                        .filter(|slot| !function.unsure.text.contains(slot))
                         .collect(),
                 )
             };
-            let given = match to {
-                Given::Argument(to) => filled(self.arguments_at(function, stmt, args, *to)),
+            let given: Vec<Fact> = match it.to {
+                Given::Argument(to) => filled(self.arguments_at(function, stmt, args, to)),
                 Given::Arguments => changed(args.get(first..).unwrap_or_default()),
                 Given::Receiver => changed(args.get(..first).unwrap_or_default()),
                 Given::Result => dst.iter().map(|dst| Fact::whole(*dst)).collect(),
                 Given::OneResult(position) => {
-                    let path = Path::limited([Step::Result(*position)], k);
+                    let path = Path::limited([Step::Result(position)], k);
                     dst.iter().map(|dst| Fact::new(*dst, path)).collect()
                 }
             };
-            derived.extend(
-                given
-                    .into_iter()
-                    .map(|given| (given, Origin::External { from: fact, stmt })),
-            );
+            let origin = Origin::External { from: fact, stmt };
+            let Some(field) = it.to_field else {
+                derived.extend(given.into_iter().map(|given| (given, origin)));
+                continue;
+            };
+            let slots: BTreeSet<Slot> = given.iter().map(|given| given.slot).collect();
+            let result = match it.to {
+                Given::OneResult(position) => Some(Step::Result(position)),
+                _ => None,
+            };
+            for slot in slots {
+                let to_result = matches!(it.to, Given::Result | Given::OneResult(_));
+                for path in field_paths(field, !to_result, k) {
+                    let path =
+                        Path::limited(result.into_iter().chain(path.steps().iter().copied()), k);
+                    let given = Fact::new(slot, path);
+                    // The object it goes to is not known where all of `slot` is tracked.
+                    if !to_result
+                        && !self.tracing
+                        && self.holds(frame, given)
+                        && !self.frames[frame].facts.contains(&given)
+                    {
+                        self.frames[frame].lose(SHARED_OBJECT, line);
+                    }
+                    derived.push((given, origin));
+                }
+            }
         }
         if (unmodelled || (propagators.is_empty() && !own_result))
             && let Some(dst) = dst
@@ -2546,8 +2864,11 @@ impl<'p> Solver<'p> {
             while index < start.len() && start[index].2 == depth {
                 let (fact, origin, _) = start[index];
                 index += 1;
-                if !self.holds(traced, fact) {
-                    self.frames[traced].facts.insert(fact);
+                // One that a wider fact covers can still lead back to where its slot got the
+                // value. It is only needed where no other path is found.
+                if (self.thorough || !self.holds(traced, fact))
+                    && self.frames[traced].facts.insert(fact)
+                {
                     if let Some(origins) = self.frames[traced].origins.as_mut() {
                         origins.insert(fact, (origin, depth));
                     }
@@ -2613,6 +2934,35 @@ impl<'p> Solver<'p> {
             }
         }
         let mut reported: BTreeSet<(FnId, u32, usize)> = BTreeSet::new();
+        let mut pathless = self.report_hits(top_frames, &order, &entered, &mut reported, output);
+        if pathless.iter().any(|site| !reported.contains(site)) {
+            self.thorough = true;
+            self.traced_tops.clear();
+            self.traced_summaries.clear();
+            self.exit_precisions.clear();
+            pathless = self.report_hits(top_frames, &order, &entered, &mut reported, output);
+        }
+        // A sink that was reached is never left out in silence.
+        for (function, stmt, _) in pathless.difference(&reported) {
+            let function = self.program.function(*function);
+            output.unknowns.insert(Unknown::UntrackedValue {
+                function: function.name.clone(),
+                line: function.stmts[*stmt as usize].pos.line,
+                construct: NO_PATH.to_string(),
+            });
+        }
+    }
+
+    /// Reports the flows of the sinks that were reached and have none yet. Gives back
+    /// those for which no path is found.
+    fn report_hits(
+        &mut self,
+        top_frames: &BTreeMap<FnId, usize>,
+        order: &[SummaryKey],
+        entered: &FxHashMap<SummaryKey, (Parent, Nested)>,
+        reported: &mut BTreeSet<(FnId, u32, usize)>,
+        output: &mut QueryOutput,
+    ) -> BTreeSet<(FnId, u32, usize)> {
         let mut pathless = BTreeSet::new();
         for frame in top_frames.values().copied() {
             let function = self.frames[frame].function;
@@ -2629,7 +2979,7 @@ impl<'p> Solver<'p> {
                 }
             }
         }
-        for key in order {
+        for key in order.iter().copied() {
             let frame = self.summaries[&key].frame;
             let function = self.frames[frame].function;
             for hit in self.frames[frame].hits.clone() {
@@ -2637,7 +2987,7 @@ impl<'p> Solver<'p> {
                 if reported.contains(&site) {
                     continue;
                 }
-                if let Some(flow) = self.summary_flow(key, hit, &entered) {
+                if let Some(flow) = self.summary_flow(key, hit, entered) {
                     reported.insert(site);
                     output.flows.push(flow);
                 } else {
@@ -2645,21 +2995,13 @@ impl<'p> Solver<'p> {
                 }
             }
         }
-        // A sink that was reached is never left out in silence.
-        for (function, stmt, _) in pathless.difference(&reported) {
-            let function = self.program.function(*function);
-            output.unknowns.insert(Unknown::UntrackedValue {
-                function: function.name.clone(),
-                line: function.stmts[*stmt as usize].pos.line,
-                construct: NO_PATH.to_string(),
-            });
-        }
+        pathless
     }
 
     /// The flow of a hit in a top frame.
     fn top_flow(&mut self, frame: usize, hit: Hit) -> Option<Flow> {
         let traced = self.traced_top(frame);
-        let walk = self.walk(traced, hit.fact)?;
+        let walk = self.walk(traced, hit.fact, self.whole(hit.fact))?;
         self.flow(walk, Vec::new(), Precision::Exact, traced, hit)
     }
 
@@ -2673,8 +3015,9 @@ impl<'p> Solver<'p> {
         entered: &FxHashMap<SummaryKey, (Parent, Nested)>,
     ) -> Option<Flow> {
         let hit_frame = self.traced_summary(key)?;
-        let local = self.walk(hit_frame, hit.fact)?;
+        let local = self.walk(hit_frame, hit.fact, self.whole(hit.fact))?;
         let mut precision = local.precision;
+        let mut read = local.read;
         let mut frames = local.frames;
         // Segments from the sink back to the source, each in source order.
         let mut segments = vec![local.steps];
@@ -2691,7 +3034,17 @@ impl<'p> Solver<'p> {
                 caller,
                 self.program.function(caller).stmts[nested.stmt as usize].pos,
             )]);
-            let walk = self.walk(parent_frame, nested.fact)?;
+            if let Some(below) = read.as_mut() {
+                if let Entry::Free(index, _) = nested.entry {
+                    below.insert(0, Step::Capture(nested.callee, index));
+                }
+                if !reads_below(below, &nested.fact.path) {
+                    precision = precision.max(Precision::Conservative);
+                    read = None;
+                }
+            }
+            let walk = self.walk(parent_frame, nested.fact, read.take())?;
+            read.clone_from(&walk.read);
             precision = precision.max(walk.precision);
             frames.extend(walk.frames.iter().copied());
             match parent {
@@ -2731,7 +3084,7 @@ impl<'p> Solver<'p> {
         precision = precision.max(self.call_precision(hit_frame, hit.stmt));
         let call = self.matches.get(&(sink_function, hit.stmt));
         let possible = call.is_some_and(|call| call.possible_sinks.contains(&hit.sink));
-        if possible || !(hit.fact.path.is_empty() || self.is_packed(sink_function, hit)) {
+        if possible || !hit.fact.path.is_empty() {
             precision = precision.max(Precision::Conservative);
         }
         let unknowns = self.unknowns(origin.frames.iter().copied().chain([hit_frame]));
@@ -2750,18 +3103,6 @@ impl<'p> Solver<'p> {
             precision,
             unknowns,
         })
-    }
-
-    /// Whether a sink gets the value as one of the arguments the compiler makes a
-    /// list of. The call is written with the value itself.
-    fn is_packed(&self, function: FnId, hit: Hit) -> bool {
-        let function = self.program.function(function);
-        let StmtKind::Call { args, .. } = &function.stmts[hit.stmt as usize].kind else {
-            return false;
-        };
-        function.call_shape(hit.stmt).packed
-            && hit.argument.map(usize::from) == args.len().checked_sub(1)
-            && hit.fact.path.steps() == [Step::Elem]
     }
 
     /// Whether a frame holds a fact, or a shorter path that covers it.
@@ -2789,7 +3130,7 @@ impl<'p> Solver<'p> {
 
     /// Follows a fact in a traced frame back to its source, or to its body's
     /// entry in a summary's frame.
-    fn walk(&mut self, frame: usize, fact: Fact) -> Option<Walk> {
+    fn walk(&mut self, frame: usize, fact: Fact, mut read: Read) -> Option<Walk> {
         let mut steps = Vec::new();
         let mut frames = vec![frame];
         let mut precision = Precision::Exact;
@@ -2802,6 +3143,7 @@ impl<'p> Solver<'p> {
                 return None;
             }
             let (held, origin, _) = self.origin(current.0, current.1)?;
+            let followed = read.is_some();
             let pos = |stmt: u32| self.program.function(function).stmts[stmt as usize].pos;
             match origin {
                 Origin::Source(source) => {
@@ -2815,6 +3157,7 @@ impl<'p> Solver<'p> {
                         steps,
                         frames,
                         precision,
+                        read,
                     });
                 }
                 Origin::Entry => {
@@ -2825,11 +3168,13 @@ impl<'p> Solver<'p> {
                         steps,
                         frames,
                         precision,
+                        read,
                     });
                 }
                 Origin::Move { from, stmt } => {
                     precision = precision.max(self.move_precision(function, from, stmt));
                     push_step(&mut steps, (function, pos(stmt)));
+                    read = read.and_then(|read| self.read_before(function, stmt, from, held, read));
                     current = (current.0, from);
                 }
                 Origin::External { from, stmt } => {
@@ -2842,8 +3187,11 @@ impl<'p> Solver<'p> {
                 Origin::CallReturn { from, stmt } => {
                     precision = precision.max(self.call_precision(current.0, stmt));
                     // The steps inside the callee count too.
-                    if precision < Precision::Conservative && !self.origins {
-                        precision = precision.max(self.through_callee(function, from, stmt, held));
+                    if let Some(below) = read.take_if(|_| precision < Precision::Conservative) {
+                        let (inside, before) =
+                            self.through_callee(function, from, stmt, held, &below);
+                        precision = precision.max(inside);
+                        read = before;
                     }
                     push_step(&mut steps, (function, pos(stmt)));
                     current = (current.0, from);
@@ -2853,7 +3201,10 @@ impl<'p> Solver<'p> {
                     push_step(&mut steps, (function, pos(stmt)));
                     let traced = self.traced_top(frame);
                     frames.push(traced);
-                    current = (traced, self.fact_for_exit(traced, exit)?);
+                    let left = self.fact_for_exit(traced, exit)?;
+                    read = read
+                        .and_then(|read| Some(joined(&left.path, below_exit(&read, held, exit)?)));
+                    current = (traced, left);
                 }
                 Origin::Global { frame, fact } => {
                     precision = precision.max(Precision::Conservative);
@@ -2862,20 +3213,63 @@ impl<'p> Solver<'p> {
                     current = (traced, fact);
                 }
             }
+            if precision >= Precision::Conservative {
+                read = None;
+            } else if followed {
+                read = read.filter(|read| reads_below(read, &current.1.path));
+                if read.is_none() {
+                    precision = Precision::Conservative;
+                }
+            }
         }
         None
     }
 
+    /// What a sink reads: all of what reaches it. A question for values of unknown
+    /// origin does not ask how sure a path is.
+    fn whole(&self, fact: Fact) -> Read {
+        (!self.origins).then(|| fact.path.steps().to_vec())
+    }
+
+    /// What was read before a move inside a body, for what was read after it. None when
+    /// it is more or other than the fact that was moved.
+    fn read_before(&self, id: FnId, stmt: u32, from: Fact, to: Fact, read: Vec<Step>) -> Read {
+        let body = &self.index.bodies[id as usize];
+        let edges = |ids: &'p [u32]| {
+            let edges = ids.iter().map(|id| &body.edges[*id as usize]);
+            edges.filter(move |edge| edge.stmt == stmt)
+        };
+        let forward = edges(&body.by_src[from.slot as usize])
+            .filter(|edge| edge.dst == to.slot)
+            .map(|edge| (&edge.dst_path, &edge.src_path));
+        let back = edges(&body.by_dst[from.slot as usize])
+            .filter(|edge| edge.src == to.slot)
+            .map(|edge| (&edge.src_path, &edge.dst_path));
+        forward.chain(back).find_map(|(after, before)| {
+            let rest = read.get(after.len()..)?;
+            let moved = same_steps(&read, after.steps()).then(|| joined(before, rest))?;
+            reads_below(&moved, &from.path).then_some(moved)
+        })
+    }
+
     /// How sure the path inside a call's callee is, from the argument that holds
-    /// `from` to the exit that gave the caller `given`.
-    fn through_callee(&mut self, caller: FnId, from: Fact, stmt: u32, given: Fact) -> Precision {
+    /// `from` to the exit that gave the caller `given`, and what of the argument was
+    /// read for `read`.
+    fn through_callee(
+        &mut self,
+        caller: FnId,
+        from: Fact,
+        stmt: u32,
+        given: Fact,
+        read: &[Step],
+    ) -> (Precision, Read) {
         let program = self.program;
         let StmtKind::Call { callees, args, .. } =
             &program.function(caller).stmts[stmt as usize].kind
         else {
-            return Precision::Conservative;
+            return (Precision::Conservative, None);
         };
-        let mut best = Precision::Conservative;
+        let mut best = (Precision::Conservative, None);
         for callee in callees {
             let Callee::Body(target) = callee else {
                 continue;
@@ -2900,8 +3294,14 @@ impl<'p> Solver<'p> {
                     if self
                         .exit_into_caller(caller, stmt, *target, exit)
                         .contains(&given)
+                        && let Some(below) = below_exit(read, given, exit)
                     {
-                        best = best.min(self.exit_precision(key, exit));
+                        let (precision, before) = self.exit_precision(key, exit, below);
+                        // The callee was entered with a shorter path than `from`.
+                        let before = before.filter(|it| reads_below(it, &from.path));
+                        if precision < best.0 && before.is_some() {
+                            best = (precision, before);
+                        }
                     }
                 }
             }
@@ -2909,23 +3309,29 @@ impl<'p> Solver<'p> {
         best
     }
 
-    /// How sure a summary's path from its entry to one exit is.
-    fn exit_precision(&mut self, key: SummaryKey, exit: Exit) -> Precision {
-        if let Some(known) = self.exit_precisions.get(&(key, exit)) {
-            return *known;
+    /// How sure a summary's path from its entry to one exit is, for what is read below
+    /// the exit, and what of the entry that reads.
+    fn exit_precision(&mut self, key: SummaryKey, exit: Exit, below: &[Step]) -> (Precision, Read) {
+        let asked = (key, exit, below.to_vec());
+        if let Some(known) = self.exit_precisions.get(&asked) {
+            return known.clone();
         }
-        // What a recursive call asks for while it is computed.
-        self.exit_precisions
-            .insert((key, exit), Precision::Conservative);
-        let precision = self
+        // A recursive call is not followed while its own exit is.
+        if !self.exits_asked.insert((key, exit)) {
+            return (Precision::Conservative, None);
+        }
+        let found = self
             .traced_summary(key)
             .and_then(|frame| {
                 let fact = self.fact_for_exit(frame, exit)?;
-                self.walk(frame, fact)
+                self.walk(frame, fact, Some(joined(&fact.path, below)))
             })
-            .map_or(Precision::Conservative, |walk| walk.precision);
-        self.exit_precisions.insert((key, exit), precision);
-        precision
+            .map_or((Precision::Conservative, None), |walk| {
+                (walk.precision, walk.read)
+            });
+        self.exits_asked.remove(&(key, exit));
+        self.exit_precisions.insert(asked, found.clone());
+        found
     }
 
     /// How sure a move inside a body is. One property read as "some property",
@@ -3068,6 +3474,39 @@ fn pointed_to(function: &FlowFunction, slot: Slot, k: usize) -> impl Iterator<It
     places.iter().map(move |steps| Fact::new(slot, path(steps)))
 }
 
+/// The paths of a field of the object a slot refers to, or of what the field points to.
+fn field_paths(field: Sym, behind: bool, k: usize) -> [Path; 2] {
+    let object = [Step::Deref, Step::Field(field)];
+    let path = |last: Option<Step>| Path::limited(object.into_iter().chain(last), k);
+    if behind {
+        [path(Some(Step::Deref)), path(Some(Step::Elem))]
+    } else {
+        [path(None); 2]
+    }
+}
+
+/// Whether a path holds a part of a field of the object, or of all of it.
+fn in_field(path: &Path, field: Option<Sym>) -> bool {
+    field.is_none_or(|field| same_steps(path.steps(), &[Step::Deref, Step::Field(field)]))
+}
+
+/// Whether a move stores a value through the address of a part of an object. What the
+/// address has is what the part holds, also before the store: it does not say that this
+/// value came with the object.
+fn writes_to_part(body: &BodyIndex, function: &FlowFunction, origin: Origin) -> bool {
+    let Origin::Move { stmt, .. } = origin else {
+        return false;
+    };
+    let StmtKind::Store { target, path, .. } = &function.stmts[stmt as usize].kind else {
+        return false;
+    };
+    let address = target.slot().filter(|_| path.as_slice() == [Step::Deref]);
+    address.is_some_and(|slot| {
+        let mut into = body.by_dst[slot as usize].iter();
+        into.any(|edge| body.edges[*edge as usize].alias)
+    })
+}
+
 /// Whether a call can reach a function without a body, or none is known.
 fn is_external(callees: &[Callee]) -> bool {
     let external = |callee: &Callee| matches!(callee, Callee::External(_));
@@ -3142,6 +3581,27 @@ fn flow_order(flow: &Flow) -> (FnId, u32, u32, FnId, u32, &SinkSpec, &SourceSpec
         &flow.sink,
         &flow.source,
     )
+}
+
+/// A path and what was read below it.
+fn joined(path: &Path, below: &[Step]) -> Vec<Step> {
+    [path.steps(), below].concat()
+}
+
+/// Whether what was read is all below a path, and not too long to follow.
+fn reads_below(read: &[Step], path: &Path) -> bool {
+    (path.len()..=MAX_READ).contains(&read.len()) && same_steps(read, path.steps())
+}
+
+/// What was read below the exit of a callee that gave its caller `held`, or none when
+/// the path was cut there.
+fn below_exit(read: &[Step], held: Fact, exit: Exit) -> Option<&[Step]> {
+    let (Exit::Return(_, path)
+    | Exit::Param(_, path)
+    | Exit::Free(_, path)
+    | Exit::Global(_, path)) = exit;
+    held.path.steps().ends_with(path.steps()).then_some(())?;
+    read.get(held.path.len()..)
 }
 
 /// The path a summary is keyed on for a fact entering a body: the fact's steps
