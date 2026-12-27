@@ -1,7 +1,12 @@
-//! Answers data-flow questions with the taint solver over the Go program's flow
-//! bodies and the data-flow models.
+//! Answers data-flow questions with the taint solver over each language's flow
+//! program and data-flow models.
+
+#[cfg(all(test, feature = "lang-typescript"))]
+mod tests;
 
 use std::collections::BTreeMap;
+#[cfg(feature = "lang-typescript")]
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use crate::analysis_neutral::taint::ir::{FlowProgram, FnId, Pos, ValueKinds};
@@ -22,17 +27,23 @@ const UNIT_BUDGET: u64 = 2_000_000;
 /// How long one question may take.
 const DEADLINE: Duration = Duration::from_secs(120);
 
-/// A Go program can answer the Go part of a mixed scan. Record missing
-/// language coverage even if the question matches no Go models.
+/// The Go flows and then the TypeScript ones. Each scanned language without a
+/// program is recorded, even if the question matches none of its models.
 pub(crate) fn flows(db: &AnalysisDb, spec: &FlowSpec) -> FlowAnswer {
-    let program = db.go_flow_program();
-    let mut answer = FlowAnswer::default();
-    if db.files().iter().any(|file| {
-        file.language.is_ts_family() || (file.language == Language::Go && program.is_none())
-    }) {
-        answer.unknowns.push(FlowUnknown::NoProgram);
+    let mut answer = go_flows(db, spec);
+    if db.files().iter().any(|file| file.language.is_ts_family()) {
+        ts_flows(db, spec, &mut answer);
     }
-    let Some(program) = program else {
+    answer
+}
+
+/// The part of an answer the Go program gives.
+pub(crate) fn go_flows(db: &AnalysisDb, spec: &FlowSpec) -> FlowAnswer {
+    let mut answer = FlowAnswer::default();
+    let Some(program) = db.go_flow_program() else {
+        if db.files().iter().any(|file| file.language == Language::Go) {
+            answer.unknowns.push(FlowUnknown::NoProgram);
+        }
         return answer;
     };
     let models = db.go_flow_models().map(|loaded| &loaded.models);
@@ -42,21 +53,141 @@ pub(crate) fn flows(db: &AnalysisDb, spec: &FlowSpec) -> FlowAnswer {
     }
     let external = models.map(Models::external).unwrap_or_default();
     let output = solve(program.program(), program.index(), &external, &query);
+    add_output(db, program.program(), &output, &mut answer);
+    answer
+}
+
+#[cfg(not(feature = "lang-typescript"))]
+fn ts_flows(_: &AnalysisDb, _: &FlowSpec, answer: &mut FlowAnswer) {
+    if !answer.unknowns.contains(&FlowUnknown::NoProgram) {
+        answer.unknowns.push(FlowUnknown::NoProgram);
+    }
+}
+
+/// Adds the TypeScript and JavaScript part of an answer. It asks twice: which
+/// sinks the question's sources reach, and which other sinks get a value whose
+/// origin the program does not show. A sink of the second kind can hide a flow,
+/// also when the program has no source the question names.
+#[cfg(feature = "lang-typescript")]
+fn ts_flows(db: &AnalysisDb, spec: &FlowSpec, answer: &mut FlowAnswer) {
+    let models = db.ts_flow_models().map(|loaded| &loaded.models);
+    let missing = unmodelled_kinds(spec, models);
+    let missing = missing.map(|kind| FlowUnknown::NoModel { kind });
+    answer.unknowns.extend(missing);
+    let external = models.map(Models::external).unwrap_or_default();
+    let query = query(spec, models, Instant::now() + DEADLINE);
+    if query.sinks.is_empty() {
+        return;
+    }
+    let lowered = db.ts_flow_program();
+    let program = lowered.program();
+    let output = solve(program, lowered.index(), &external, &query);
+    add_output(db, program, &output, answer);
+
+    let origins = Query {
+        sources: vec![SourceSpec::UnknownOrigin],
+        // What the question calls a returned value is one its source's own
+        // body returns, so it has no sink without a source.
+        sinks: query
+            .sinks
+            .iter()
+            .filter(|sink| **sink != SinkSpec::Return)
+            .cloned()
+            .collect(),
+        ..query
+    };
+    let unknown = solve(program, lowered.index(), &external, &origins);
+    let reached: BTreeSet<(FnId, Pos)> = output
+        .flows
+        .iter()
+        .map(|flow| (flow.sink_function, flow.sink_pos))
+        .collect();
+    let mut unknowns: BTreeSet<FlowUnknown> = unknown
+        .flows
+        .iter()
+        .filter(|flow| !reached.contains(&(flow.sink_function, flow.sink_pos)))
+        .map(|flow| FlowUnknown::UnknownOrigin {
+            function: program.function(flow.sink_function).name.clone(),
+            line: flow.sink_pos.line,
+        })
+        .collect();
+    // An origin the second question did not get to is not shown either.
+    unknowns.extend(unknown.unknowns.iter().filter_map(|cut| match cut {
+        Unknown::UnitBudget(_) | Unknown::Deadline | Unknown::CallDepth(_) => {
+            Some(sdk_unknown(cut))
+        }
+        Unknown::UntrackedValue { construct, .. } if construct == solver::NO_PATH => {
+            Some(sdk_unknown(cut))
+        }
+        _ => None,
+    }));
+    unknowns.extend(
+        lowered
+            .unread()
+            .iter()
+            .map(|unread| FlowUnknown::UntrackedValue {
+                function: unread.file.clone(),
+                line: unread.line,
+                construct: unread.construct.clone(),
+            }),
+    );
+    for unknown in unknowns {
+        if !answer.unknowns.contains(&unknown) {
+            answer.unknowns.push(unknown);
+        }
+    }
+}
+
+/// The kinds a question names that the models have no source or sink of.
+#[cfg(feature = "lang-typescript")]
+fn unmodelled_kinds<'a>(
+    spec: &'a FlowSpec,
+    models: Option<&'a Models>,
+) -> impl Iterator<Item = String> + 'a {
+    let sources = spec.sources.iter().filter_map(move |source| {
+        let FlowSourceKind::Model(kind) = &source.kind else {
+            return None;
+        };
+        models
+            .is_none_or(|models| models.sources_of_kind(kind).is_empty())
+            .then_some(kind)
+    });
+    let sinks = spec.sinks.iter().filter_map(move |sink| {
+        let FlowSinkKind::Model(kind) = &sink.kind else {
+            return None;
+        };
+        models
+            .is_none_or(|models| models.sinks_of_kind(kind).is_empty())
+            .then_some(kind)
+    });
+    sources
+        .chain(sinks)
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+}
+
+/// Adds one program's flows and what limited the search for them.
+fn add_output(
+    db: &AnalysisDb,
+    program: &FlowProgram,
+    output: &solver::QueryOutput,
+    answer: &mut FlowAnswer,
+) {
     let files: BTreeMap<&str, FileId> = db
         .files()
         .iter()
         .map(|file| (file.relative_path.as_str(), file.id))
         .collect();
-    let program = program.program();
-    answer.flows = output
-        .flows
-        .iter()
-        .map(|flow| sdk_flow(program, &files, flow))
-        .collect();
+    answer.flows.extend(
+        output
+            .flows
+            .iter()
+            .map(|flow| sdk_flow(program, &files, flow)),
+    );
     answer
         .unknowns
         .extend(output.unknowns.iter().map(sdk_unknown));
-    answer
 }
 
 fn solve(
@@ -74,6 +205,7 @@ fn solve(
         summaries = output.summaries_computed,
         recomputed = output.summaries_recomputed,
         steps = output.steps,
+        visits = output.visits,
         "data-flow question answered"
     );
     output
@@ -103,6 +235,7 @@ fn query(spec: &FlowSpec, models: Option<&Models>, deadline: Instant) -> Query {
                 function: None,
                 index: None,
                 type_name: Some(type_name.clone()),
+                fields: Vec::new(),
             }),
             FlowSourceKind::Named(names) => sources.push(SourceSpec::Named {
                 names: names.clone(),
@@ -175,9 +308,12 @@ fn sdk_flow(program: &FlowProgram, files: &BTreeMap<&str, FileId>, flow: &solver
         source: step(flow.source_function, flow.source_pos),
         sink: step(flow.sink_function, flow.sink_pos),
         sink_argument: flow.sink_argument.map(usize::from),
+        // A strict program's body without a file is one the analysis added. In
+        // Go it is a wrapper of the compiler, which the path names.
         steps: flow
             .steps
             .iter()
+            .filter(|(id, _)| !program.strict || !program.function(*id).file.is_empty())
             .map(|(function, pos)| step(*function, *pos))
             .collect(),
         precision: match flow.precision {
@@ -200,6 +336,24 @@ fn sdk_unknown(unknown: &Unknown) -> FlowUnknown {
         Unknown::UnresolvedCall { function, line } => FlowUnknown::UnresolvedCall {
             function: function.clone(),
             line: *line,
+        },
+        Unknown::LeavesProgram {
+            function,
+            line,
+            callee,
+        } => FlowUnknown::LeavesProgram {
+            function: function.clone(),
+            line: *line,
+            callee: callee.clone(),
+        },
+        Unknown::UntrackedValue {
+            function,
+            line,
+            construct,
+        } => FlowUnknown::UntrackedValue {
+            function: function.clone(),
+            line: *line,
+            construct: construct.clone(),
         },
     }
 }

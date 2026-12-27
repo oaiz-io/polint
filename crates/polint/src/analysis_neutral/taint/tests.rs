@@ -3,8 +3,9 @@ use crate::analysis_neutral::taint::ir::{
     Algorithm, CallMode, Callee, FlowFunction, FlowProgram, Operand, Pos, Slot, Step, Stmt,
     StmtKind,
 };
+use crate::analysis_neutral::taint::models::Target;
 use crate::analysis_neutral::taint::solver::{
-    Arguments, ExternalModels, Matcher, Query, SinkSpec, Solver, SourceSpec,
+    Arguments, Exit, ExternalModels, Matcher, Query, SinkSpec, Solver, SourceSpec,
 };
 
 /// Builds one body: named parameters first, then statements.
@@ -558,4 +559,123 @@ fn precompute_summarizes_every_parameter() {
     assert!(exits(1, 0).is_empty());
     assert_eq!(exits(2, 0).len(), 1);
     assert!(exits(2, 1).is_empty());
+}
+
+/// set(value) { current = value }; outer(value) { set(value) }: outside a strict
+/// program a callee's write of a global is an exit of its callers too.
+#[test]
+fn a_global_a_callee_writes_leaves_its_callers() {
+    let mut set = Body::new("app.set", &["value"]);
+    let current = set.slot();
+    set.function
+        .globals
+        .insert(current, "app.current".to_string());
+    set.push(StmtKind::Store {
+        target: s(current),
+        path: vec![Step::Deref],
+        value: s(0),
+    });
+    set.ret(&[]);
+    let mut outer = Body::new("app.outer", &["value"]);
+    outer.call("app.set", &[s(0)]);
+    outer.ret(&[]);
+    let program = program(vec![set, outer]);
+    let index = ProgramIndex::new(&program);
+    let models = ExternalModels::default();
+    let query = Query::default();
+    let output = Solver::new(&program, &index, &models, &query).precompute(&[0, 1]);
+    for ((function, _), exits) in &output.exits {
+        let written = exits
+            .iter()
+            .filter(|exit| matches!(exit, Exit::Global(..)))
+            .count();
+        assert_eq!(written, 1, "body {function}");
+    }
+}
+
+/// on(callback) with a closure literal: parameter 1 of the closure is its second.
+#[test]
+fn a_callback_parameter_is_the_closures_own_position() {
+    let mut callback = Body::new("app.outer$1", &["first", "second"]);
+    callback.call("app.sink", &[s(1)]);
+    callback.ret(&[]);
+    let mut outer = Body::new("app.outer", &[]);
+    let closure = outer.slot();
+    outer.push(StmtKind::Closure {
+        dst: closure,
+        function: Some(Callee::External("app.outer$1".to_string())),
+        bindings: Vec::new(),
+    });
+    outer.call("lib.On", &[s(closure)]);
+    outer.ret(&[]);
+    let program = program(vec![callback, outer]);
+    let asked = |parameter| {
+        let source = SourceSpec::CallbackParameter {
+            callee: Matcher::name("lib.On"),
+            argument: 0,
+            parameter,
+        };
+        flows(&program, &query(vec![source], "sink", &[]))
+    };
+    assert_eq!((asked(0), asked(1)), (0, 1));
+}
+
+/// A name's brackets are type arguments outside a strict program, whatever a
+/// model writes.
+#[test]
+fn a_model_that_names_a_generic_instance_matches_no_call() {
+    let target = |name: &str| Target {
+        function: Some(name.to_string()),
+        ..Target::default()
+    };
+    assert!(target("app.Identity").matches("app.Identity[string]", false));
+    assert!(!target("app.Identity[string]").matches("app.Identity[string]", false));
+    assert!(target("app/[id]/route.ts#GET").matches("app/[id]/route.ts#GET", true));
+}
+
+/// `p := Get(); Put(p); return *p`, where `Put` writes the mark through its
+/// parameter: a write below what another call returned.
+#[test]
+fn a_write_through_a_parameter_reaches_what_another_call_returned() {
+    let mut input = Body::new("app.Input", &[]);
+    input.ret(&[Operand::Const(0)]);
+    let mut get = Body::new("app.Get", &[]);
+    let made = get.slot();
+    get.push(StmtKind::Alloc { dst: made });
+    get.ret(&[s(made)]);
+    let mut put = Body::new("app.Put", &["p"]);
+    let mark = put.call("app.Input", &[]);
+    put.push(StmtKind::Store {
+        target: s(0),
+        path: vec![Step::Deref],
+        value: s(mark),
+    });
+    put.ret(&[]);
+    let mut run_body = Body::new("app.Run", &[]);
+    let pointer = run_body.call("app.Get", &[]);
+    run_body.call("app.Put", &[s(pointer)]);
+    let value = run_body.slot();
+    run_body.push(StmtKind::Load {
+        dst: value,
+        base: s(pointer),
+        step: Step::Deref,
+    });
+    run_body.ret(&[s(value)]);
+    let program = program(vec![input, get, put, run_body]);
+    let query = Query {
+        sources: vec![SourceSpec::CallResult {
+            callee: Matcher::name("Input"),
+            result: None,
+        }],
+        sinks: vec![SinkSpec::Return],
+        ..Query::default()
+    };
+    let output = run(&program, &query);
+    let sinks: Vec<&str> = output
+        .flows
+        .iter()
+        .map(|flow| program.function(flow.sink_function).name.as_str())
+        .collect();
+    assert_eq!(sinks, ["app.Run"]);
+    assert!(output.unknowns.is_empty());
 }

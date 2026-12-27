@@ -257,10 +257,9 @@ impl FunctionLowering<'_> {
                     unsupported,
                     false,
                 ) {
-                    iterable.projections.push(PlaceProjection::IndexUnknown {
-                        evidence: "iterator element".into(),
-                    });
-                    element = Some(ValueDraft::PlaceKey(self.insert_shape(places, &iterable)));
+                    iterable.projections.push(iterated());
+                    iterable.key = self.insert_shape(places, &iterable);
+                    element = Some(iterable);
                 }
                 (&s.body, None, Some(&s.left))
             }
@@ -273,7 +272,15 @@ impl FunctionLowering<'_> {
                     "for-in",
                     (Vec::new(), ConservativeAction::HavocAffectedPlaces),
                 );
-                self.lower_expression(interner, &s.right, places, operations, unsupported, false);
+                let object = self.lower_expression(
+                    interner,
+                    &s.right,
+                    places,
+                    operations,
+                    unsupported,
+                    false,
+                );
+                element = self.part(places, object.as_ref(), names());
                 (&s.body, None, Some(&s.left))
             }
             _ => unreachable!("only loop statements reach this method"),
@@ -292,15 +299,18 @@ impl FunctionLowering<'_> {
                     span,
                     OperationKindDraft::Suspend {
                         kind: SuspendKind::Await,
-                        value: element.clone(),
+                        value: element
+                            .as_ref()
+                            .map(|shape| ValueDraft::PlaceKey(shape.key.clone())),
                     },
                     MirStatus::Partial,
                 );
             }
             self.push_branch(interner, operations, span, ControlShape::Guard(exit));
-            let value = element.unwrap_or_else(|| ValueDraft::Unknown {
-                evidence: "iteration value".into(),
-            });
+            if matches!(statement, Statement::ForOfStatement(s) if s.r#await) && self.values {
+                element = self.part(places, element.as_ref(), PlaceProjection::AwaitResult);
+            }
+            let value = moved(element.as_ref(), "iteration value");
             match left {
                 ForStatementLeft::VariableDeclaration(variable) => {
                     for declarator in &variable.declarations {
@@ -320,6 +330,19 @@ impl FunctionLowering<'_> {
                                 value.clone(),
                                 AssignMode::DeclarationBinding,
                             );
+                        } else if self.values {
+                            for id in declarator.id.get_binding_identifiers() {
+                                let lexical = !variable.kind.is_var();
+                                self.insert_local(places, &id.name, id.span, lexical, None);
+                            }
+                            self.lower_binding_pattern_expressions(
+                                interner,
+                                &declarator.id,
+                                element.clone(),
+                                places,
+                                operations,
+                                unsupported,
+                            );
                         } else {
                             self.lower_variable_declarator(
                                 interner,
@@ -335,6 +358,7 @@ impl FunctionLowering<'_> {
                     if let Some(target) = self.assignment_target_shape(
                         interner,
                         left.to_assignment_target(),
+                        element.clone(),
                         places,
                         operations,
                         unsupported,
@@ -532,6 +556,7 @@ impl FunctionLowering<'_> {
                     self.lower_binding_pattern_expressions(
                         interner,
                         &param.pattern,
+                        None,
                         places,
                         operations,
                         unsupported,

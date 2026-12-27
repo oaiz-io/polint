@@ -1054,9 +1054,14 @@ impl<'a> DataFlow<'a> {
     /// struct field or element that once held a tracked value keeps it. Each
     /// package has a step budget and each question a deadline; what they cut
     /// is in [`FlowAnswer::unknowns`] and on the flows they affect.
-    /// Scanning TypeScript or JavaScript adds [`FlowUnknown::NoProgram`] and
-    /// makes [`FlowAnswer::is_complete`] false. A mixed scan still returns
-    /// the Go flows it found. See `docs/facts/data-flow.md`.
+    ///
+    /// TypeScript and JavaScript are answered by the same solver over their own
+    /// flow program, which the first call lowers: callees from the refined call
+    /// graph, and models in `[[ts_flow_*]]` tables. A value the program does
+    /// not follow to its end, or a sink whose value it cannot trace back, is an
+    /// unknown and makes [`FlowAnswer::is_complete`] false. A plain JavaScript
+    /// handler is recognised by its parameters' names, so its flows are
+    /// [`FlowPrecision::Heuristic`]. See `docs/facts/data-flow.md`.
     pub fn flows(self, spec: &FlowSpec) -> FlowAnswer {
         #[cfg(feature = "engine")]
         {

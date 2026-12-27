@@ -108,11 +108,6 @@ impl Path {
         self.steps().strip_prefix(prefix)
     }
 
-    /// Whether this path is a prefix of `steps` (so a fact on it covers them).
-    pub(crate) fn covers(&self, steps: &[Step]) -> bool {
-        steps.starts_with(self.steps())
-    }
-
     /// This path's first `len` steps.
     pub(crate) fn prefix(&self, len: usize) -> Path {
         let mut prefix = Path::EMPTY;

@@ -18,13 +18,16 @@
 //! provenance on: every summary they read is settled by then, so the re-run
 //! reaches the same facts.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
-use crate::analysis_neutral::taint::index::{FxHashMap, FxHashSet, ProgramIndex};
+use crate::analysis_neutral::taint::index::{
+    BodyIndex, FxHashMap, FxHashSet, ProgramIndex, Returned, SharedObjects, StoredAt,
+};
 use crate::analysis_neutral::taint::ir::{
     Algorithm, Callee, FlowFunction, FlowProgram, FnId, NO_BODY, Operand, Pos, Slot, Step,
-    StmtKind, ValueKinds,
+    StmtKind, Sym, UNUSED_NAME, ValueKinds,
 };
 use crate::analysis_neutral::taint::path::{Fact, Path};
 
@@ -70,12 +73,21 @@ impl Matcher {
         Matcher::Name(NamePattern(pattern.to_string()))
     }
 
-    pub(crate) fn matches(&self, qualified: &str) -> bool {
+    /// Whether it names a function, whose name has no type arguments when it is
+    /// `verbatim`.
+    pub(crate) fn matches(&self, qualified: &str, verbatim: bool) -> bool {
         match self {
             Matcher::Name(pattern) => pattern.matches(qualified),
-            Matcher::Target(target) => target.matches(qualified),
+            Matcher::Target(target) => target.matches(qualified, verbatim),
         }
     }
+}
+
+/// The ways to write a function's name that a matcher can mean.
+fn spellings(name: &str, strict: bool) -> impl Iterator<Item = Cow<'_, str>> {
+    // `child_process#exec` is also `exec` of `child_process`.
+    let dotted = (strict && name.contains('#')).then(|| Cow::Owned(name.replace('#', ".")));
+    std::iter::once(Cow::Borrowed(name)).chain(dotted)
 }
 
 /// Which arguments of a call are sinks (the receiver is never counted).
@@ -92,6 +104,14 @@ impl Arguments {
             Arguments::All => true,
             Arguments::Only(positions) => positions.contains(&position),
             Arguments::From(first) => position >= *first,
+        }
+    }
+
+    /// Whether some position from `first` on is one of them.
+    fn reaches(&self, first: u16) -> bool {
+        match self {
+            Arguments::All | Arguments::From(_) => true,
+            Arguments::Only(positions) => positions.iter().any(|position| *position >= first),
         }
     }
 }
@@ -111,7 +131,13 @@ pub(crate) enum SourceSpec {
         function: Option<Matcher>,
         index: Option<u16>,
         type_name: Option<String>,
+        /// The properties of the parameter that are sources; none means all of it.
+        fields: Vec<String>,
     },
+    /// A value whose origin the program does not show: a parameter of a body
+    /// code outside it may call, the result of a call that leaves it, or a name
+    /// it does not define.
+    UnknownOrigin,
     /// Values named like one of `names` (case-insensitive substring): parameters,
     /// address-taken locals, globals and struct-field loads.
     Named { names: Vec<String> },
@@ -145,9 +171,36 @@ pub(crate) struct ExternalModels {
     /// Callees through which taint does not flow at all (comparisons, tests):
     /// neither the result nor anything else gets it.
     pub(crate) opaque: Vec<Matcher>,
-    /// Callees that move taint from an argument (`None`: the receiver) to what
-    /// another argument points to (`json.Unmarshal(data, &v)`).
-    pub(crate) into_argument: Vec<(Matcher, Option<u16>, u16)>,
+    /// Callees that move taint from an argument to what another argument points
+    /// to (`json.Unmarshal(data, &v)`), or to their result.
+    pub(crate) propagators: Vec<Propagator>,
+    /// Callees a source or sink model names, whatever its kind.
+    pub(crate) known: Vec<Matcher>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Propagator {
+    pub(crate) callee: Matcher,
+    pub(crate) from: Taken,
+    pub(crate) to: Given,
+}
+
+/// Where a modelled move takes taint from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Taken {
+    Receiver,
+    Argument(u16),
+    Any,
+}
+
+/// Where a modelled move gives taint to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Given {
+    /// What the argument points to.
+    #[serde(skip)]
+    Argument(u16),
+    Result,
 }
 
 #[derive(Clone, Debug)]
@@ -158,9 +211,11 @@ pub(crate) struct Query {
     pub(crate) sanitizers: Vec<Matcher>,
     /// Field steps an access path keeps.
     pub(crate) k: usize,
-    /// The most calls a flow returns up through from its source.
+    /// The most calls a flow returns up through from its source, in a program
+    /// that is not strict.
     pub(crate) max_return_depth: usize,
-    /// The most nested callee summaries one summary may wait on.
+    /// The most nested callee summaries one summary may wait on. A strict
+    /// program's summary below that is computed later, and its callers again.
     pub(crate) max_call_depth: usize,
     /// Facts a unit (package) may process before its bodies stop.
     pub(crate) unit_budget: u64,
@@ -214,6 +269,20 @@ pub(crate) enum Unknown {
     CallDepth(String),
     /// A dynamic call had no known candidate.
     UnresolvedCall { function: String, line: u32 },
+    /// A tracked value went where the program does not show what happens to it:
+    /// into the named callee, or out of a body code outside the program calls.
+    LeavesProgram {
+        function: String,
+        line: u32,
+        callee: Option<String>,
+    },
+    /// A body that holds a tracked value uses a construct that can reach it
+    /// unseen.
+    UntrackedValue {
+        function: String,
+        line: u32,
+        construct: String,
+    },
 }
 
 /// Where a fact leaves a body.
@@ -236,6 +305,13 @@ type SummaryKey = (FnId, Entry);
 
 /// The most times one summary is recomputed in a query.
 const MAX_RECOMPUTES: u32 = 64;
+
+/// The construct of a sink that was reached by a path that cannot be rebuilt.
+pub(crate) const NO_PATH: &str = "a flow whose path is not known";
+
+/// The most covered writes of one body that are checked for a shared object.
+/// Those beyond it are reported without a check.
+const MAX_COVERED: usize = 1024;
 
 /// Field steps a summary's entry path keeps.
 const MAX_ENTRY_FIELDS: usize = 1;
@@ -278,6 +354,26 @@ struct Hit {
     argument: Option<u16>,
 }
 
+impl Frame {
+    fn lose(&mut self, construct: &'static str, line: u32) {
+        let first = self.lost.entry(construct).or_insert(line);
+        *first = line.min(*first);
+    }
+
+    /// Adds an exit; returns whether it is new.
+    fn leave(&mut self, exit: Exit) -> bool {
+        let new = self.exits.insert(exit);
+        if new {
+            self.fresh.push(exit);
+        }
+        new
+    }
+}
+
+/// What a write that is not followed was made to.
+const SHARED_OBJECT: &str = "a write to a shared object";
+const RETURNED_OBJECT: &str = "a write to what a call returned";
+
 /// A fact that entered a callee summary at a call, kept when the callee may
 /// reach a sink.
 #[derive(Clone, Copy, Debug)]
@@ -302,17 +398,37 @@ struct Frame {
     /// A top frame's starting facts with their origins and the return depth
     /// they arrived at.
     start: Vec<(Fact, Origin, u32)>,
+    /// Where facts leave the body. In a strict program a callee's writes of
+    /// globals are not included.
     exits: BTreeSet<Exit>,
-    /// A global a callee wrote, with the fact passed to that callee and the call.
-    global_writes: Vec<(Exit, Fact, u32)>,
+    /// The exits that were not returned to the callers yet.
+    fresh: Vec<Exit>,
+    /// The source facts of a top frame.
+    seeded: FxHashSet<Fact>,
+    /// The summaries a strict program's calls entered, each once, with the fact
+    /// first passed. A global they write reaches the global's users without
+    /// passing here.
+    entered: Vec<(SummaryKey, Fact)>,
+    entered_keys: FxHashSet<SummaryKey>,
+    /// The globals a callee wrote, with the fact passed to that callee.
+    global_writes: FxHashMap<Exit, Fact>,
     hits: Vec<Hit>,
     nested: Vec<Nested>,
     unknowns: BTreeSet<Unknown>,
+    /// Where the body hands a fact to code the program does not show: the line,
+    /// and the call or none for a return.
+    leaves: BTreeSet<(u32, Option<u32>)>,
+    /// The first line where the body writes a fact below an object another place
+    /// can share and that is not followed there, by what the object is.
+    lost: BTreeMap<&'static str, u32>,
 }
 
 struct Summary {
     frame: usize,
+    /// What its callers get. In a strict program the writes of globals are apart.
     exits: BTreeSet<Exit>,
+    /// The globals a strict program's body writes itself.
+    globals: BTreeSet<Exit>,
     done: bool,
     /// Whether a summary read it before its first computation finished (a
     /// recursive cycle), so that reader saw only part of it.
@@ -326,21 +442,47 @@ struct Summary {
 struct CallMatch {
     sinks: Vec<usize>,
     sources: Vec<usize>,
-    /// A sanitizer or an opaque function: nothing flows through the call.
+    /// A sanitizer or an opaque function: nothing flows through the call. In a
+    /// strict program that is every function it can reach.
     blocked: bool,
-    /// Modelled moves into an argument's pointee: (from argument or receiver, to).
-    propagators: Vec<(Option<u16>, u16)>,
+    /// The callees, by position, that are one where not all of them are.
+    cleaning: Vec<usize>,
+    /// The call can reach a function outside the program that no model or sink
+    /// names beside one that some does.
+    unmodelled: bool,
+    /// Modelled moves into an argument's pointee or the result.
+    propagators: Vec<(Taken, Given)>,
+    /// A source or sink model names the callee.
+    known: bool,
+    /// The sinks and sources that no certain name of a callee matches: only a
+    /// possible one, or the name written at the call.
+    possible_sinks: Vec<usize>,
+    possible_sources: Vec<usize>,
 }
 
 impl CallMatch {
-    fn of(name: &str, query: &Query, models: &ExternalModels) -> CallMatch {
+    fn of(name: &str, query: &Query, models: &ExternalModels, verbatim: bool) -> CallMatch {
+        CallMatch::by(query, models, |matcher| matcher.matches(name, verbatim))
+    }
+
+    /// What a name that is not certainly a function's own matches: a model's
+    /// names are of functions.
+    fn possible(name: &str, query: &Query) -> CallMatch {
+        CallMatch::by(
+            query,
+            &ExternalModels::default(),
+            |matcher| matches!(matcher, Matcher::Name(pattern) if spellings(name, true).any(|name| pattern.matches(&name))),
+        )
+    }
+
+    fn by(query: &Query, models: &ExternalModels, names: impl Fn(&Matcher) -> bool) -> CallMatch {
         CallMatch {
             sinks: query
                 .sinks
                 .iter()
                 .enumerate()
                 .filter(|(_, sink)| match sink {
-                    SinkSpec::CallArgument { callee, .. } => callee.matches(name),
+                    SinkSpec::CallArgument { callee, .. } => names(callee),
                     SinkSpec::Return => false,
                 })
                 .map(|(index, _)| index)
@@ -352,8 +494,10 @@ impl CallMatch {
                 .filter(|(_, source)| match source {
                     SourceSpec::CallResult { callee, .. }
                     | SourceSpec::CallArgumentPointee { callee, .. }
-                    | SourceSpec::CallbackParameter { callee, .. } => callee.matches(name),
-                    SourceSpec::Parameter { .. } | SourceSpec::Named { .. } => false,
+                    | SourceSpec::CallbackParameter { callee, .. } => names(callee),
+                    SourceSpec::Parameter { .. }
+                    | SourceSpec::UnknownOrigin
+                    | SourceSpec::Named { .. } => false,
                 })
                 .map(|(index, _)| index)
                 .collect(),
@@ -362,27 +506,89 @@ impl CallMatch {
                 .iter()
                 .chain(models.sanitizers.iter())
                 .chain(models.opaque.iter())
-                .any(|matcher| matcher.matches(name)),
+                .any(&names),
             propagators: models
-                .into_argument
+                .propagators
                 .iter()
-                .filter(|(matcher, _, _)| matcher.matches(name))
-                .map(|(_, from, to)| (*from, *to))
+                .filter(|propagator| names(&propagator.callee))
+                .map(|propagator| (propagator.from, propagator.to))
                 .collect(),
+            known: models.known.iter().any(names),
+            ..CallMatch::default()
         }
+    }
+
+    /// Adds the sinks and sources a possible name matches.
+    fn merge_possible(&mut self, other: &CallMatch) {
+        let new = |found: &[usize], known: &[usize]| {
+            let found = found.iter().filter(|at| !known.contains(at));
+            found.copied().collect::<Vec<_>>()
+        };
+        let (sinks, sources) = (
+            new(&other.sinks, &self.sinks),
+            new(&other.sources, &self.sources),
+        );
+        self.sinks.extend(&sinks);
+        self.sources.extend(&sources);
+        self.possible_sinks.extend(sinks);
+        self.possible_sources.extend(sources);
+    }
+
+    /// Decides what a call that can reach several functions does: a value is
+    /// only stopped when each of them stops it.
+    fn choose(&mut self, callees: &[Callee], targets: &[CallMatch], open: bool) {
+        // An open call can reach another function than its callees.
+        let other = open && !callees.is_empty();
+        let stops = targets.iter().all(|target| target.blocked);
+        if !callees.is_empty() {
+            self.blocked = stops && !other;
+        }
+        if !self.blocked {
+            let cleaning = (0..targets.len()).filter(|at| targets[*at].blocked);
+            self.cleaning = cleaning.collect();
+        }
+        // A function declared without a body is named by its declaration too.
+        let declares = |name: &str| {
+            callees.iter().any(|callee| match callee {
+                Callee::External(other) => name
+                    .strip_suffix(other.as_str())
+                    .is_some_and(|file| file.ends_with('#')),
+                Callee::Body(_) => false,
+            })
+        };
+        let unnamed = callees
+            .iter()
+            .zip(targets)
+            .filter(|(callee, target)| match callee {
+                Callee::External(name) => !target.settles() && !declares(name),
+                Callee::Body(_) => false,
+            });
+        // What a sink of an open call gets has arrived.
+        let moves = |target: &CallMatch| target.blocked || !target.propagators.is_empty();
+        self.unmodelled =
+            (other && targets.iter().any(moves)) || (targets.len() > 1 && unnamed.count() > 0);
+    }
+
+    /// Whether what a call does to a value is known from a name.
+    fn settles(&self) -> bool {
+        self.blocked || self.known || !self.propagators.is_empty() || !self.sinks.is_empty()
     }
 
     fn is_empty(&self) -> bool {
         self.sinks.is_empty()
             && self.sources.is_empty()
             && !self.blocked
+            && !self.known
             && self.propagators.is_empty()
+            && self.cleaning.is_empty()
+            && !self.unmodelled
     }
 
     fn merge(&mut self, other: &CallMatch) {
         self.sinks.extend(other.sinks.iter().copied());
         self.sources.extend(other.sources.iter().copied());
         self.blocked |= other.blocked;
+        self.known |= other.known;
         self.propagators.extend(other.propagators.iter().copied());
     }
 
@@ -405,8 +611,8 @@ pub(crate) struct Flow {
     pub(crate) sink: SinkSpec,
     pub(crate) sink_function: FnId,
     pub(crate) sink_pos: Pos,
-    /// The call argument the taint reaches the sink as (a method's receiver is
-    /// 0), or none when the sink is a return.
+    /// The argument the taint reaches the sink as, as written (a method's
+    /// receiver is 0), or none when the sink is a return.
     pub(crate) sink_argument: Option<u16>,
     /// The statements the taint passes, source to sink: (body, statement).
     pub(crate) steps: Vec<(FnId, Pos)>,
@@ -434,6 +640,9 @@ pub(crate) struct QueryOutput {
     pub(crate) summaries_recomputed: usize,
     /// Facts processed.
     pub(crate) steps: u64,
+    /// The work beside them: exits read at calls, facts handed to other bodies,
+    /// and statements looked at to rebuild paths.
+    pub(crate) visits: u64,
 }
 
 /// A fact followed back to where it began: its source (none when it entered a
@@ -461,6 +670,7 @@ pub(crate) struct Solver<'p> {
     exhausted: Vec<bool>,
     deadline_passed: bool,
     steps: u64,
+    visits: u64,
     stack: Vec<SummaryKey>,
     recompute: VecDeque<SummaryKey>,
     queued: FxHashSet<SummaryKey>,
@@ -470,13 +680,72 @@ pub(crate) struct Solver<'p> {
     /// Bodies a sink is reachable from (through calls, and through closures
     /// they create); a frame records the summaries it enters only for these.
     sink_reaching: Vec<bool>,
+    /// Whether the query asks for values of unknown origin.
+    origins: bool,
     /// Whether frames being computed record their facts' origins.
     tracing: bool,
     traced_tops: FxHashMap<usize, usize>,
     traced_summaries: FxHashMap<SummaryKey, usize>,
+    exit_precisions: FxHashMap<(SummaryKey, Exit), Precision>,
+    /// The summaries whose writes of globals a top frame has collected.
+    collected: FxHashSet<SummaryKey>,
     /// The batch of starting facts a traced top frame is closing.
     batch: u32,
+    /// Who uses which part of a value that many bodies get, in a strict program.
+    parts_used: FxHashMap<Shared, PartsUsed>,
+    /// The facts on globals that every user of the global has.
+    delivered: FxHashSet<(u32, Path)>,
+    /// Source facts of which it is only possible that the query means them.
+    possible: FxHashSet<(FnId, Fact)>,
+    /// Where each body first mentions its slots.
+    mentions: FxHashMap<FnId, FxHashMap<Slot, Pos>>,
 }
+
+/// A value that many bodies get.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Shared {
+    /// What a global holds, for the bodies in the index's list of its users.
+    Global(u32),
+    /// What a body returns, for the calls in the index's list of its callers.
+    Result(FnId),
+}
+
+/// The places that get a shared value, by position in their list.
+#[derive(Clone, Debug, Default)]
+struct PartsUsed {
+    /// Those that only use these properties of the object it is.
+    by_field: FxHashMap<Sym, Vec<u32>>,
+    /// Those that can use any part of it.
+    any: Vec<u32>,
+}
+
+impl PartsUsed {
+    fn new(uses: impl Iterator<Item = Option<BTreeSet<Sym>>>) -> PartsUsed {
+        let mut parts = PartsUsed::default();
+        for (at, fields) in uses.enumerate() {
+            let at = at as u32;
+            match fields {
+                Some(fields) => {
+                    for field in fields {
+                        parts.by_field.entry(field).or_default().push(at);
+                    }
+                }
+                None => parts.any.push(at),
+            }
+        }
+        parts
+    }
+
+    /// The places a property matters to.
+    fn of(&self, field: Sym) -> impl Iterator<Item = usize> {
+        let some = self.by_field.get(&field).into_iter().flatten();
+        some.chain(&self.any).map(|at| *at as usize)
+    }
+}
+
+/// A fact to close over, and the line of the call whose callee wrote it below
+/// the slot.
+type Arrival = (Fact, Option<u32>);
 
 impl<'p> Solver<'p> {
     pub(crate) fn new(
@@ -496,6 +765,7 @@ impl<'p> Solver<'p> {
             exhausted: vec![false; index.units.len()],
             deadline_passed: false,
             steps: 0,
+            visits: 0,
             stack: Vec::new(),
             recompute: VecDeque::new(),
             queued: FxHashSet::default(),
@@ -503,10 +773,17 @@ impl<'p> Solver<'p> {
             summaries_computed: 0,
             summaries_recomputed: 0,
             sink_reaching: Vec::new(),
+            origins: query.sources.contains(&SourceSpec::UnknownOrigin),
             tracing: false,
             traced_tops: FxHashMap::default(),
             traced_summaries: FxHashMap::default(),
+            exit_precisions: FxHashMap::default(),
+            collected: FxHashSet::default(),
             batch: 0,
+            parts_used: FxHashMap::default(),
+            delivered: FxHashSet::default(),
+            possible: FxHashSet::default(),
+            mentions: FxHashMap::default(),
         };
         solver.matches = solver.match_calls(models);
         solver.sink_reaching = solver.bodies_reaching_sinks();
@@ -526,6 +803,7 @@ impl<'p> Solver<'p> {
     fn match_calls(&self, models: &ExternalModels) -> FxHashMap<(FnId, u32), CallMatch> {
         let mut by_name: FxHashMap<&'p str, usize> = FxHashMap::default();
         let mut name_matches: Vec<CallMatch> = Vec::new();
+        let mut by_possible: FxHashMap<&'p str, CallMatch> = FxHashMap::default();
         let mut matches = FxHashMap::default();
         let program = self.program;
         for (id, function) in program.functions.iter().enumerate() {
@@ -540,16 +818,53 @@ impl<'p> Solver<'p> {
                     continue;
                 };
                 let mut call = CallMatch::default();
-                let names = callees
-                    .iter()
-                    .map(|callee| self.callee_name(callee))
-                    .chain(interface.as_deref());
-                for name in names {
+                let mut find = |name: &'p str| {
                     let entry = *by_name.entry(name).or_insert_with(|| {
-                        name_matches.push(CallMatch::of(name, self.query, models));
+                        let mut found = CallMatch::default();
+                        for name in spellings(name, program.strict) {
+                            let strict = program.strict;
+                            found.merge(&CallMatch::of(&name, self.query, models, strict));
+                        }
+                        name_matches.push(found);
                         name_matches.len() - 1
                     });
-                    call.merge(&name_matches[entry]);
+                    name_matches[entry].clone()
+                };
+                let mut targets: Vec<CallMatch> = Vec::new();
+                for callee in callees {
+                    let mut target = CallMatch::default();
+                    match callee {
+                        Callee::Body(id) => {
+                            let names = program.function(*id).known_names();
+                            names.for_each(|name| target.merge(&find(name)));
+                        }
+                        // A method outside the program is known by both names.
+                        Callee::External(name) => {
+                            let names = std::iter::once(name.as_str()).chain(interface.as_deref());
+                            names.for_each(|name| target.merge(&find(name)));
+                        }
+                    }
+                    targets.push(target);
+                }
+                if let Some(method) = interface {
+                    call.merge(&find(method));
+                }
+                targets.iter().for_each(|target| call.merge(target));
+                if program.strict {
+                    let stmt = stmt_index as u32;
+                    call.choose(callees, &targets, function.unsure.open.contains(&stmt));
+                    let bodies = callees.iter().filter_map(|callee| match callee {
+                        Callee::Body(id) => Some(&program.function(*id).possible_names),
+                        Callee::External(_) => None,
+                    });
+                    let written = function.unsure.called_as.get(&stmt);
+                    for name in bodies.flatten().chain(written) {
+                        let found = by_possible.entry(name);
+                        let found = found.or_insert_with(|| CallMatch::possible(name, self.query));
+                        call.merge_possible(found);
+                        // The reader of the call sees the sanitizer's name.
+                        call.blocked |= found.blocked && written == Some(name);
+                    }
                 }
                 if !call.is_empty() {
                     call.finish();
@@ -591,12 +906,13 @@ impl<'p> Solver<'p> {
         reaching
     }
 
-    /// Whether a call's candidates name a method, and whether some candidate has
-    /// no body (or no candidate is known).
+    /// Whether a call's candidates name a method (or every call has a receiver),
+    /// and whether some candidate has no body (or no candidate is known).
     fn call_shape(&self, callees: &'p [Callee], interface: &'p Option<String>) -> (bool, bool) {
-        let method = callees
-            .iter()
-            .any(|callee| is_method_name(self.callee_name(callee)))
+        let method = self.program.strict
+            || callees
+                .iter()
+                .any(|callee| is_method_name(self.callee_name(callee)))
             || interface.as_deref().is_some_and(is_method_name);
         let external = callees.is_empty()
             || callees
@@ -605,11 +921,24 @@ impl<'p> Solver<'p> {
         (method, external)
     }
 
+    /// Whether a call can reach a function without a body, beside those that stop
+    /// a value.
+    fn leaves_program(&self, callees: &[Callee], found: Option<&CallMatch>, any: bool) -> bool {
+        let Some(found) = found.filter(|found| !found.cleaning.is_empty()) else {
+            return any;
+        };
+        let passing = |(at, callee): (usize, &Callee)| {
+            matches!(callee, Callee::External(_)) && !found.cleaning.contains(&at)
+        };
+        callees.iter().enumerate().any(passing)
+    }
+
     /// Runs the query: seeds the sources, closes every source body, returns taint
     /// up to callers, and reports the flows that reach sinks.
     pub(crate) fn run(mut self) -> QueryOutput {
         let mut top_frames: BTreeMap<FnId, usize> = BTreeMap::new();
-        let mut pending: VecDeque<(usize, Vec<Fact>, usize)> = VecDeque::new();
+        let mut pending: VecDeque<(usize, Vec<Arrival>, usize)> = VecDeque::new();
+        self.possible = self.possible_sources();
         for (function, facts) in self.seeds() {
             let frame = self.new_frame(function);
             top_frames.insert(function, frame);
@@ -619,34 +948,42 @@ impl<'p> Solver<'p> {
                     self.frames[frame]
                         .start
                         .push((fact, Origin::Source(source), 0));
-                    fresh.push(fact);
+                    self.frames[frame].seeded.insert(fact);
+                    fresh.push((fact, None));
                 }
             }
             pending.push_back((frame, fresh, 0));
         }
-        let mut returned: BTreeSet<(usize, Exit)> = BTreeSet::new();
         while let Some((frame, facts, depth)) = pending.pop_front() {
             self.close(frame, facts, true);
             self.settle();
-            if depth >= self.query.max_return_depth {
+            self.collect_global_writes(frame);
+            // What a strict program returns is followed to its end: a body gets a
+            // fact once, so this stops.
+            if depth >= self.query.max_return_depth && !self.program.strict {
                 continue;
             }
             // Taint leaving a top body returns to every call of it, and taint in
             // a global reaches every body that uses the global.
-            let exits = self.frames[frame].exits.iter().copied().collect::<Vec<_>>();
+            let mut exits = std::mem::take(&mut self.frames[frame].fresh);
+            exits.sort_unstable();
             let function = self.frames[frame].function;
             for exit in exits {
-                if !returned.insert((frame, exit)) {
-                    continue;
+                if let Some(line) = self.leaving(frame, exit) {
+                    self.frames[frame].leaves.insert((line, None));
                 }
                 let mut targets: BTreeMap<FnId, Vec<(Fact, Origin)>> = BTreeMap::new();
                 if let Exit::Global(global, path) = exit {
+                    if self.delivered.contains(&(global, path)) {
+                        continue;
+                    }
                     let Some(writer) = self.fact_for_exit(frame, exit) else {
                         continue;
                     };
-                    for (user, slot) in &self.index.global_users[global as usize] {
-                        targets.entry(*user).or_default().push((
-                            Fact::new(*slot, path),
+                    self.delivered.insert((global, path));
+                    for (user, slot) in self.users_of(global, &path) {
+                        targets.entry(user).or_default().push((
+                            Fact::new(slot, path),
                             Origin::Global {
                                 frame,
                                 fact: writer,
@@ -654,20 +991,17 @@ impl<'p> Solver<'p> {
                         ));
                     }
                 } else {
-                    for (caller, stmt) in &self.index.callers[function as usize] {
-                        for fact in self.exit_into_caller(*caller, *stmt, function, exit) {
-                            targets.entry(*caller).or_default().push((
-                                fact,
-                                Origin::ReturnedFrom {
-                                    frame,
-                                    exit,
-                                    stmt: *stmt,
-                                },
-                            ));
+                    for (caller, stmt) in self.callers_of(function, exit) {
+                        for fact in self.exit_into_caller(caller, stmt, function, exit) {
+                            targets
+                                .entry(caller)
+                                .or_default()
+                                .push((fact, Origin::ReturnedFrom { frame, exit, stmt }));
                         }
                     }
                 }
                 for (target, facts) in targets {
+                    self.visits += facts.len() as u64;
                     let target_frame = match top_frames.get(&target) {
                         Some(existing) => *existing,
                         None => {
@@ -676,13 +1010,22 @@ impl<'p> Solver<'p> {
                             created
                         }
                     };
+                    let stmts = &self.program.function(target).stmts;
                     let mut fresh = Vec::new();
                     for (fact, origin) in facts {
                         if self.frames[target_frame].facts.insert(fact) {
                             self.frames[target_frame]
                                 .start
                                 .push((fact, origin, depth as u32 + 1));
-                            fresh.push(fact);
+                            let written = match origin {
+                                Origin::ReturnedFrom {
+                                    exit: Exit::Param(..),
+                                    stmt,
+                                    ..
+                                } => Some(stmts[stmt as usize].pos.line),
+                                _ => None,
+                            };
+                            fresh.push((fact, written));
                         }
                     }
                     if !fresh.is_empty() {
@@ -697,9 +1040,8 @@ impl<'p> Solver<'p> {
             steps: self.steps,
             ..QueryOutput::default()
         };
-        for frame in &self.frames {
-            output.unknowns.extend(frame.unknowns.iter().cloned());
-        }
+        output.unknowns = first_places(self.unknowns(0..self.frames.len()));
+        output.unknowns.extend(self.hidden_callbacks());
         for (unit, exhausted) in self.exhausted.iter().enumerate() {
             if *exhausted {
                 output
@@ -711,10 +1053,84 @@ impl<'p> Solver<'p> {
             output.unknowns.insert(Unknown::Deadline);
         }
         self.report(&top_frames, &mut output);
+        output.visits = self.visits;
         output
             .flows
             .sort_by(|left, right| flow_order(left).cmp(&flow_order(right)));
         output
+    }
+
+    /// Adds to a top frame the globals written below its calls, in the
+    /// summaries no top frame entered before. A summary is final once its cycle
+    /// has settled, and an earlier top frame has given its globals to their users.
+    fn collect_global_writes(&mut self, frame: usize) {
+        for (key, fact) in std::mem::take(&mut self.frames[frame].entered) {
+            let mut work = vec![key];
+            while let Some(key) = work.pop() {
+                if !self.collected.insert(key) {
+                    continue;
+                }
+                let summary = &self.summaries[&key];
+                let (written, below) = (summary.globals.clone(), summary.frame);
+                work.extend(self.frames[below].entered.iter().map(|(key, _)| *key));
+                for exit in written {
+                    let frame = &mut self.frames[frame];
+                    if !frame.exits.contains(&exit) && !frame.global_writes.contains_key(&exit) {
+                        frame.global_writes.insert(exit, fact);
+                        frame.fresh.push(exit);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The bodies a fact on a global can matter to, with the slot that stands
+    /// for the global there. One property of a shared object does not matter to
+    /// a body that only uses others.
+    fn users_of(&mut self, global: u32, path: &Path) -> Vec<(FnId, Slot)> {
+        let users = &self.index.global_users[global as usize];
+        let field = match path.steps() {
+            [Step::Deref, Step::Deref, Step::Field(field), ..] if self.program.strict => *field,
+            _ => return users.clone(),
+        };
+        let (program, index) = (self.program, self.index);
+        let uses = users.iter().map(|(user, slot)| {
+            let hidden = !program.function(*user).unsure.untracked.is_empty();
+            let body = &index.bodies[*user as usize];
+            body.fields_used(*slot, false).filter(|_| !hidden)
+        });
+        let parts = self
+            .parts_used
+            .entry(Shared::Global(global))
+            .or_insert_with(|| PartsUsed::new(uses));
+        parts.of(field).map(|at| users[at]).collect()
+    }
+
+    /// The calls of a body that something leaving it at `exit` can matter to.
+    fn callers_of(&mut self, function: FnId, exit: Exit) -> Vec<(FnId, u32)> {
+        let callers = &self.index.callers[function as usize];
+        let field = match &exit {
+            Exit::Return(_, path) if self.program.strict => match path.steps() {
+                [Step::Deref, Step::Field(field), ..] => *field,
+                _ => return callers.clone(),
+            },
+            _ => return callers.clone(),
+        };
+        let (program, index) = (self.program, self.index);
+        let uses = callers.iter().map(|(caller, stmt)| {
+            let function = program.function(*caller);
+            let StmtKind::Call { dst: Some(dst), .. } = &function.stmts[*stmt as usize].kind else {
+                return Some(BTreeSet::new());
+            };
+            let hidden = !function.unsure.untracked.is_empty();
+            let body = &index.bodies[*caller as usize];
+            body.fields_used(*dst, true).filter(|_| !hidden)
+        });
+        let parts = self
+            .parts_used
+            .entry(Shared::Result(function))
+            .or_insert_with(|| PartsUsed::new(uses));
+        parts.of(field).map(|at| callers[at]).collect()
     }
 
     /// Computes, in `order`, every body's summary for each of its parameters as
@@ -760,6 +1176,72 @@ impl<'p> Solver<'p> {
         precomputed
     }
 
+    /// The line where a top frame's exit goes to a caller the program does not show.
+    fn leaving(&self, frame: usize, exit: Exit) -> Option<u32> {
+        let id = self.frames[frame].function;
+        let function = self.program.function(id);
+        if !self.program.strict || !self.called_from_outside(id) {
+            return None;
+        }
+        let returned = match exit {
+            Exit::Return(position, _) => {
+                let returned = &self.index.bodies[id as usize].returned;
+                returned
+                    .iter()
+                    .find(|(_, _, at)| *at == position)
+                    .map(|(_, stmt, _)| *stmt)
+            }
+            Exit::Param(position, path) => {
+                // The source still on the object the caller passed did not leave.
+                let slot = function.params.get(position as usize)?;
+                if self.frames[frame].seeded.contains(&Fact::new(*slot, path)) {
+                    return None;
+                }
+                None
+            }
+            Exit::Free(..) | Exit::Global(..) => return None,
+        };
+        let stmt = returned
+            .and_then(|stmt| function.stmts.get(stmt as usize))
+            .or_else(|| function.stmts.first());
+        Some(stmt.map_or(0, |stmt| stmt.pos.line))
+    }
+
+    /// The unknowns of some frames.
+    fn unknowns(&self, frames: impl IntoIterator<Item = usize>) -> BTreeSet<Unknown> {
+        let mut unknowns = BTreeSet::new();
+        for frame in frames {
+            let frame = &self.frames[frame];
+            unknowns.extend(frame.unknowns.iter().cloned());
+            let function = self.program.function(frame.function);
+            unknowns.extend(
+                frame
+                    .leaves
+                    .iter()
+                    .map(|(line, call)| Unknown::LeavesProgram {
+                        function: function.name.clone(),
+                        line: *line,
+                        callee: call.and_then(|call| outside_callee(function, call)),
+                    }),
+            );
+            let lost = frame.lost.iter();
+            unknowns.extend(lost.map(|(construct, line)| Unknown::UntrackedValue {
+                function: function.name.clone(),
+                line: *line,
+                construct: (*construct).to_string(),
+            }));
+        }
+        unknowns
+    }
+
+    /// Whether code the program does not show may call a body.
+    fn called_from_outside(&self, id: FnId) -> bool {
+        let function = self.program.function(id);
+        // A body without a file is one the frontend added.
+        let written = !self.program.strict || !function.file.is_empty();
+        (written && self.index.callers[id as usize].is_empty()) || function.unsure.exposed
+    }
+
     fn new_frame(&mut self, function: FnId) -> usize {
         self.frames.push(Frame {
             function,
@@ -792,12 +1274,14 @@ impl<'p> Solver<'p> {
                 })
                 .into_iter()
                 .collect(),
-            Exit::Param(position, path) => args
-                .get(position as usize)
-                .and_then(|arg| arg.slot())
-                .map(|slot| Fact::new(slot, path))
-                .into_iter()
-                .collect(),
+            Exit::Param(position, path) => {
+                let callee = self.program.function(callee);
+                args[function.arguments_of(stmt, args.len(), callee, position)]
+                    .iter()
+                    .filter_map(|arg| arg.slot())
+                    .map(|slot| Fact::new(slot, path))
+                    .collect()
+            }
             Exit::Free(position, path) => closure
                 .map(|closure| {
                     Fact::new(
@@ -825,7 +1309,7 @@ impl<'p> Solver<'p> {
         for (source_index, source) in self.query.sources.iter().enumerate() {
             if !matches!(
                 source,
-                SourceSpec::Parameter { .. } | SourceSpec::Named { .. }
+                SourceSpec::Parameter { .. } | SourceSpec::UnknownOrigin | SourceSpec::Named { .. }
             ) {
                 continue;
             }
@@ -843,6 +1327,59 @@ impl<'p> Solver<'p> {
             facts.dedup_by_key(|(fact, _)| *fact);
         }
         seeds
+    }
+
+    /// The sources of which it is only possible that the query means them: the
+    /// call is known by the name it is written with, or a callback's parameter
+    /// where a spread can move the callback, the argument can hold another one,
+    /// or the call can be to another function.
+    fn possible_sources(&self) -> FxHashSet<(FnId, Fact)> {
+        let mut possible = FxHashSet::default();
+        let mut certain = FxHashSet::default();
+        for ((id, stmt), call) in &self.matches {
+            for source in &call.sources {
+                let function = self.program.function(*id);
+                let facts = self.call_source_facts(*id, *stmt, *source);
+                if call.possible_sources.contains(source) {
+                    possible.extend(facts);
+                    continue;
+                }
+                // One of several functions, or an open call to one of the program.
+                let open_call = function.unsure.open.contains(stmt);
+                let several = match &function.stmts[*stmt as usize].kind {
+                    StmtKind::Call { callees, .. } => {
+                        let body = |callee: &Callee| matches!(callee, Callee::Body(_));
+                        callees.iter().any(body) && (callees.len() > 1 || open_call)
+                    }
+                    _ => false,
+                };
+                let SourceSpec::CallbackParameter { argument, .. } = &self.query.sources[*source]
+                else {
+                    let filled = matches!(
+                        self.query.sources[*source],
+                        SourceSpec::CallArgumentPointee { .. }
+                    );
+                    let facts_of = if several && filled {
+                        &mut possible
+                    } else {
+                        &mut certain
+                    };
+                    facts_of.extend(facts);
+                    continue;
+                };
+                let position = argument.saturating_add(u16::from(self.program.strict));
+                let spread = function.call_shape(*stmt).spread;
+                let moved = spread.is_some_and(|first| position >= first);
+                let open = spread.is_none() && function.unsure.may.contains(stmt);
+                if moved || open || several || facts.len() > 1 {
+                    possible.extend(facts);
+                } else {
+                    certain.extend(facts);
+                }
+            }
+        }
+        possible.retain(|fact| !certain.contains(fact));
+        possible
     }
 
     /// The facts a call-matched source seeds at one call.
@@ -872,11 +1409,10 @@ impl<'p> Solver<'p> {
                 }
             }
             SourceSpec::CallArgumentPointee { argument, .. } => {
-                let position = *argument as usize + usize::from(method);
-                if let Some(Operand::Slot(slot)) = args.get(position) {
+                for slot in self.arguments_at(function, stmt, args, *argument, method) {
                     out.push((
                         function_id,
-                        Fact::new(*slot, Path::limited([Step::Deref], k)),
+                        Fact::new(slot, Path::limited([Step::Deref], k)),
                     ));
                 }
             }
@@ -885,26 +1421,124 @@ impl<'p> Solver<'p> {
                 parameter,
                 ..
             } => {
-                let position = *argument as usize + usize::from(method);
-                let body = &self.index.bodies[function_id as usize];
-                if let Some(Operand::Slot(slot)) = args.get(position)
-                    && let Some(closure_stmt) = body.closure_of[*slot as usize]
-                    && let StmtKind::Closure {
-                        function: Some(Callee::Body(target)),
-                        ..
-                    } = &function.stmts[closure_stmt as usize].kind
-                    && let Some(param) = self
-                        .program
-                        .function(*target)
-                        .params
-                        .get(*parameter as usize)
-                {
-                    out.push((*target, Fact::whole(*param)));
+                for slot in self.arguments_at(function, stmt, args, *argument, method) {
+                    for target in self.closures_in(function_id, slot).0 {
+                        let target = (target, self.program.function(target));
+                        // A strict program's parameters start with `this`.
+                        let hidden = u16::from(self.program.strict);
+                        let at = parameter.saturating_add(hidden);
+                        let at = target.1.unsure.rest.map_or(at, |rest| at.min(rest));
+                        if let Some(param) = target.1.params.get(at as usize) {
+                            out.push((target.0, Fact::whole(*param)));
+                        }
+                    }
                 }
             }
-            SourceSpec::Parameter { .. } | SourceSpec::Named { .. } => {}
+            SourceSpec::Parameter { .. } | SourceSpec::UnknownOrigin | SourceSpec::Named { .. } => {
+            }
         }
         out
+    }
+
+    /// The slots passed as written argument `argument` of a call, more than one
+    /// when a spread can move them.
+    fn arguments_at(
+        &self,
+        function: &FlowFunction,
+        stmt: u32,
+        args: &[Operand],
+        argument: u16,
+        method: bool,
+    ) -> Vec<Slot> {
+        let position = argument.saturating_add(u16::from(method));
+        let none = FlowFunction::default();
+        args[function.arguments_of(stmt, args.len(), &none, position)]
+            .iter()
+            .filter_map(|arg| arg.slot())
+            .collect()
+    }
+
+    /// The bodies a slot can hold as a closure, and whether that is all it can
+    /// hold. A strict program copies a closure before it passes it, and keeps a
+    /// declared function in a cell.
+    fn closures_in(&self, function: FnId, slot: Slot) -> (Vec<FnId>, bool) {
+        let mut found = Vec::new();
+        let mut all = true;
+        let mut seen = FxHashSet::default();
+        let mut work = vec![(function, slot)];
+        while let Some((id, slot)) = work.pop() {
+            if !seen.insert((id, slot)) {
+                continue;
+            }
+            let body = &self.index.bodies[id as usize];
+            let function = self.program.function(id);
+            if let Some(stmt) = body.closure_of[slot as usize] {
+                match &function.stmts[stmt as usize].kind {
+                    StmtKind::Closure {
+                        function: Some(Callee::Body(target)),
+                        ..
+                    } => found.push(*target),
+                    _ => all = false,
+                }
+                continue;
+            }
+            if !self.program.strict {
+                all = false;
+                continue;
+            }
+            let before = work.len();
+            for edge in &body.by_dst[slot as usize] {
+                let edge = &body.edges[*edge as usize];
+                match (
+                    &function.stmts[edge.stmt as usize].kind,
+                    body.global_of[edge.src as usize],
+                ) {
+                    (StmtKind::Copy { .. }, _) => work.push((id, edge.src)),
+                    (StmtKind::Load { .. }, Some(global)) => {
+                        for (user, cell) in &self.index.global_users[global as usize] {
+                            let body = &self.index.bodies[*user as usize];
+                            let written = body.by_dst[*cell as usize].iter();
+                            work.extend(
+                                written.map(|edge| (*user, body.edges[*edge as usize].src)),
+                            );
+                        }
+                    }
+                    _ => all = false,
+                }
+            }
+            all &= work.len() > before;
+        }
+        (found, all)
+    }
+
+    /// The calls whose callback the query asks about, when what they are given
+    /// may be a function the program does not show at the call.
+    fn hidden_callbacks(&self) -> Vec<Unknown> {
+        let mut hidden = Vec::new();
+        if !self.program.strict {
+            return hidden;
+        }
+        for ((id, stmt), call) in &self.matches {
+            let function = self.program.function(*id);
+            let StmtKind::Call { args, .. } = &function.stmts[*stmt as usize].kind else {
+                continue;
+            };
+            for source in &call.sources {
+                let SourceSpec::CallbackParameter { argument, .. } = &self.query.sources[*source]
+                else {
+                    continue;
+                };
+                let given = self.arguments_at(function, *stmt, args, *argument, true);
+                if given.iter().any(|slot| !self.closures_in(*id, *slot).1) {
+                    hidden.push(Unknown::UntrackedValue {
+                        function: function.name.clone(),
+                        line: function.stmts[*stmt as usize].pos.line,
+                        construct: "a callback that is not known".to_string(),
+                    });
+                }
+            }
+        }
+        hidden
     }
 
     /// The facts a parameter or named source seeds in one body.
@@ -921,12 +1555,17 @@ impl<'p> Solver<'p> {
                 function: pattern,
                 index,
                 type_name,
+                fields,
             } => {
-                if pattern
-                    .as_ref()
-                    .is_none_or(|pattern| pattern.matches(&function.name))
-                {
-                    let receiver = usize::from(function.is_method());
+                let strict = self.program.strict;
+                let named = |pattern: &Matcher| {
+                    function
+                        .known_names()
+                        .flat_map(|name| spellings(name, strict))
+                        .any(|name| pattern.matches(&name, strict))
+                };
+                if pattern.as_ref().is_none_or(named) {
+                    let receiver = usize::from(self.program.strict || function.is_method());
                     for (position, slot) in function.params.iter().enumerate() {
                         if position < receiver && index.is_some() {
                             continue;
@@ -937,11 +1576,75 @@ impl<'p> Solver<'p> {
                         }
                         if type_name.as_ref().is_some_and(|wanted| {
                             function.param_types.get(position) != Some(wanted)
+                                && function.unsure.guessed.get(slot) != Some(wanted)
                         }) {
                             continue;
                         }
-                        out.push(Fact::whole(*slot));
+                        if fields.is_empty() {
+                            out.push(Fact::whole(*slot));
+                        }
+                        // What takes the parameter as a whole, or a field by a
+                        // computed name, gets those no path names too.
+                        for field in fields {
+                            let field = self.program.known_symbol(field).unwrap_or(UNUSED_NAME);
+                            let path = Path::limited([Step::Deref, Step::Field(field)], k);
+                            out.push(Fact::new(*slot, path));
+                        }
                     }
+                }
+            }
+            SourceSpec::UnknownOrigin => {
+                if self.called_from_outside(id) {
+                    out.extend(function.params.iter().map(|slot| Fact::whole(*slot)));
+                }
+                out.extend(
+                    function
+                        .unsure
+                        .outside
+                        .iter()
+                        .map(|slot| Fact::whole(*slot)),
+                );
+                for (at, stmt) in function.stmts.iter().enumerate() {
+                    let StmtKind::Call {
+                        dst,
+                        callees,
+                        interface,
+                        args,
+                        builtin: None,
+                        ..
+                    } = &stmt.kind
+                    else {
+                        continue;
+                    };
+                    let at = at as u32;
+                    let (_, external) = self.call_shape(callees, interface);
+                    let found = self.matches.get(&(id, at));
+                    let external = self.leaves_program(callees, found, external);
+                    let shape = function.call_shape(at);
+                    if shape.translated || shape.settled {
+                        continue;
+                    }
+                    let modelled = found.is_some_and(|call| {
+                        call.blocked || (!call.propagators.is_empty() && !call.unmodelled)
+                    });
+                    if modelled || !(external || function.unsure.open.contains(&at)) {
+                        continue;
+                    }
+                    out.extend(dst.map(Fact::whole));
+                    if found.is_some_and(|call| call.known) {
+                        continue;
+                    }
+                    // An unknown callee can also fill an object it is given, and
+                    // those the object refers to.
+                    let any = Path::limited([Step::Deref, Step::Elem], k);
+                    let given = args.iter().filter_map(|arg| arg.slot()).collect();
+                    let slots = self.index.bodies[id as usize].stored_in(given);
+                    out.extend(
+                        slots
+                            .into_iter()
+                            .filter(|slot| !function.unsure.text.contains(slot))
+                            .map(|slot| Fact::new(slot, any)),
+                    );
                 }
             }
             SourceSpec::Named { names } => {
@@ -957,7 +1660,7 @@ impl<'p> Solver<'p> {
                     if function.free.contains(slot) || !matches(name) {
                         continue;
                     }
-                    let path = if function.params.contains(slot) {
+                    let path = if self.program.strict || function.params.contains(slot) {
                         Path::EMPTY
                     } else {
                         Path::limited([Step::Deref], k)
@@ -965,7 +1668,7 @@ impl<'p> Solver<'p> {
                     out.push(Fact::new(*slot, path));
                 }
                 for (slot, name) in &function.globals {
-                    let short = name.rsplit('.').next().unwrap_or(name);
+                    let short = name.rsplit(['.', '#']).next().unwrap_or(name);
                     if matches(short) {
                         out.push(Fact::new(*slot, Path::limited([Step::Deref], k)));
                     }
@@ -1035,14 +1738,16 @@ impl<'p> Solver<'p> {
         if fact.path.is_empty() && self.untracked(self.frames[frame].function, fact.slot) {
             return false;
         }
-        let frame = &mut self.frames[frame];
-        if (0..=fact.path.len()).any(|len| {
-            frame
-                .facts
-                .contains(&Fact::new(fact.slot, fact.path.prefix(len)))
-        }) {
+        if self.origins && !fact.path.is_empty() {
+            let function = self.program.function(self.frames[frame].function);
+            if function.unsure.text.contains(&fact.slot) {
+                return false;
+            }
+        }
+        if self.holds(frame, fact) {
             return false;
         }
+        let frame = &mut self.frames[frame];
         frame.facts.insert(fact);
         if let Some(origins) = frame.origins.as_mut() {
             origins.insert(fact, (origin, self.batch));
@@ -1053,12 +1758,23 @@ impl<'p> Solver<'p> {
     /// Closes a frame over new facts: every fact the body's moves, calls and
     /// returns derive from them. A traced re-run is not counted against the
     /// budgets: it repeats work the budgets already allowed.
-    fn close(&mut self, frame: usize, start: Vec<Fact>, top: bool) {
+    fn close(&mut self, frame: usize, start: Vec<Arrival>, top: bool) {
         let function_id = self.frames[frame].function;
         let index = self.index;
         let query = self.query;
         let body = &index.bodies[function_id as usize];
         let k = query.k;
+        let strict = self.program.strict;
+        if strict && !start.is_empty() {
+            let function = self.program.function(function_id);
+            for (line, construct) in &function.unsure.untracked {
+                self.frames[frame].unknowns.insert(Unknown::UntrackedValue {
+                    function: function.name.clone(),
+                    line: *line,
+                    construct: construct.clone(),
+                });
+            }
+        }
         let return_sink = if top {
             query
                 .sinks
@@ -1067,8 +1783,15 @@ impl<'p> Solver<'p> {
         } else {
             None
         };
-        let mut work: VecDeque<Fact> = start.into();
         let mut derived: Vec<(Fact, Origin)> = Vec::new();
+        // Written facts that another fact of the slot covers.
+        let mut covered: FxHashMap<Fact, u32> = FxHashMap::default();
+        for (fact, written) in &start {
+            if let Some(line) = *written {
+                self.report_write(frame, function_id, *fact, None, line);
+            }
+        }
+        let mut work: VecDeque<Fact> = start.into_iter().map(|(fact, _)| fact).collect();
         while let Some(fact) = work.pop_front() {
             if !self.tracing && self.out_of_budget(function_id) {
                 let unknown = if self.deadline_passed {
@@ -1084,9 +1807,21 @@ impl<'p> Solver<'p> {
             // Moves out of the fact's slot.
             for edge_id in &body.by_src[slot] {
                 let edge = &body.edges[*edge_id as usize];
-                if let Some(path) =
-                    forward(&fact.path, edge.src_path.steps(), edge.dst_path.steps(), k)
-                {
+                if let Some(mut path) = forward(
+                    &fact.path,
+                    edge.src_path.steps(),
+                    edge.dst_path.steps(),
+                    k,
+                    strict,
+                ) {
+                    if strict
+                        && path.steps() == [Step::Deref]
+                        && body.global_of[edge.dst as usize].is_none()
+                    {
+                        // The properties of one object are copied to another,
+                        // not the objects they refer to.
+                        path = Path::limited([Step::Deref, Step::Elem], k);
+                    }
                     derived.push((
                         Fact::new(edge.dst, path),
                         Origin::Move {
@@ -1096,30 +1831,10 @@ impl<'p> Solver<'p> {
                     ));
                 }
             }
-            // Moves into the fact's slot: memory below the destination is shared
-            // with the source; an alias is the same place both ways.
-            for edge_id in &body.by_dst[slot] {
-                let edge = &body.edges[*edge_id as usize];
-                let path = if edge.alias {
-                    forward(&fact.path, edge.dst_path.steps(), edge.src_path.steps(), k)
-                } else {
-                    backward(&fact.path, edge.dst_path.steps(), edge.src_path.steps(), k)
-                };
-                if let Some(path) = path {
-                    derived.push((
-                        Fact::new(edge.src, path),
-                        Origin::Move {
-                            from: fact,
-                            stmt: edge.stmt,
-                        },
-                    ));
-                }
-            }
+            move_back(body, fact, k, strict, &mut derived);
             // Leaving the body.
             for (stmt, position) in &body.returns[slot] {
-                self.frames[frame]
-                    .exits
-                    .insert(Exit::Return(*position, fact.path));
+                self.frames[frame].leave(Exit::Return(*position, fact.path));
                 if let Some(sink) = return_sink {
                     self.frames[frame].hits.push(Hit {
                         sink,
@@ -1131,22 +1846,16 @@ impl<'p> Solver<'p> {
             }
             if fact.path.has_memory_step() {
                 if let Some(position) = body.param_of[slot] {
-                    self.frames[frame]
-                        .exits
-                        .insert(Exit::Param(position, fact.path));
+                    self.frames[frame].leave(Exit::Param(position, fact.path));
                 }
                 if let Some(position) = body.free_of[slot] {
-                    self.frames[frame]
-                        .exits
-                        .insert(Exit::Free(position, fact.path));
+                    self.frames[frame].leave(Exit::Free(position, fact.path));
                 }
             }
             if let Some(global) = body.global_of[slot]
                 && fact.path.steps().first() == Some(&Step::Deref)
             {
-                self.frames[frame]
-                    .exits
-                    .insert(Exit::Global(global, fact.path));
+                self.frames[frame].leave(Exit::Global(global, fact.path));
             }
             // Calls.
             for (stmt, position) in &body.arg_uses[slot] {
@@ -1163,9 +1872,236 @@ impl<'p> Solver<'p> {
                 self.call(frame, function_id, *stmt, None, fact, &mut derived);
             }
             for (fact, origin) in derived.drain(..) {
-                if self.add(frame, fact, origin) {
+                // Before the fact is added, and the lookup only for a write.
+                let written = (strict && !self.tracing)
+                    .then(|| self.written(function_id, fact, origin))
+                    .flatten()
+                    .filter(|_| !self.came_with(frame, fact));
+                let added = self.add(frame, fact, origin);
+                if added {
                     work.push_back(fact);
                 }
+                if let Some((line, stmt)) = written {
+                    self.report_write(frame, function_id, fact, stmt, line);
+                    if added {
+                        continue;
+                    }
+                    if covered.len() < MAX_COVERED {
+                        covered.entry(fact).or_insert(line);
+                    } else {
+                        self.frames[frame].lose(SHARED_OBJECT, line);
+                    }
+                }
+            }
+        }
+        self.report_covered(frame, covered);
+    }
+
+    /// Whether a slot has a fact already, as it is or, since anything can be
+    /// awaited, as a promise of it or without one.
+    fn came_with(&self, frame: usize, fact: Fact) -> bool {
+        let facts = &self.frames[frame].facts;
+        let other = match fact.path.steps() {
+            [Step::Settled, rest @ ..] => Path::join(&[], rest, self.query.k),
+            steps => Path::join(&[Step::Settled], steps, self.query.k),
+        };
+        facts.contains(&fact) || facts.contains(&Fact::new(fact.slot, other))
+    }
+
+    /// The line where a move wrote a fact below an object the slot refers to,
+    /// with the call that did, or none when the fact came with the slot's value.
+    fn written(&self, id: FnId, fact: Fact, origin: Origin) -> Option<(u32, Option<u32>)> {
+        if !fact.path.has_memory_step() {
+            return None;
+        }
+        let stmts = &self.program.function(id).stmts;
+        let (stmt, call) = match origin {
+            Origin::Move { from, stmt } => match &stmts[stmt as usize].kind {
+                StmtKind::Store { .. } => (stmt, None),
+                StmtKind::Load { dst, .. } | StmtKind::Copy { dst, .. } if *dst == from.slot => {
+                    (stmt, None)
+                }
+                _ => return None,
+            },
+            // What only went through the callee was there before.
+            Origin::CallReturn { from, stmt } if from.slot != fact.slot => (stmt, Some(stmt)),
+            _ => return None,
+        };
+        Some((stmts[stmt as usize].pos.line, call))
+    }
+
+    /// Reports a write of a fact below an object that another place can hold,
+    /// where the fact is not followed. `by` is the call that wrote it.
+    fn report_write(&mut self, frame: usize, id: FnId, fact: Fact, by: Option<u32>, line: u32) {
+        let index = self.index;
+        if let Some(shared) = &index.shared_objects {
+            self.write_to_results(shared, frame, id, fact, by, line);
+            self.write_below_arguments(shared, frame, id, fact, line);
+        }
+    }
+
+    /// Reports a write below what a call returned, unless call `by` gave the
+    /// fact: the callee can hold the same object, and so can code the program
+    /// does not show. Following the write there would multiply the facts of a
+    /// large program.
+    fn write_to_results(
+        &mut self,
+        shared: &SharedObjects,
+        frame: usize,
+        id: FnId,
+        fact: Fact,
+        by: Option<u32>,
+        line: u32,
+    ) {
+        let function = self.program.function(id);
+        // Below an object the returned one refers to.
+        let steps = fact.path.steps().iter();
+        let inside = steps.filter(|step| step.is_memory()).count() > 1;
+        for stmt in &self.index.bodies[id as usize].results[fact.slot as usize] {
+            let StmtKind::Call {
+                callees,
+                interface,
+                args,
+                builtin: None,
+                ..
+            } = &function.stmts[*stmt as usize].kind
+            else {
+                continue;
+            };
+            let shape = function.call_shape(*stmt);
+            if Some(*stmt) == by || shape.translated {
+                continue;
+            }
+            let kept = callees.iter().any(|callee| {
+                let Callee::Body(target) = callee else {
+                    return false;
+                };
+                match shared.returned(*target) {
+                    Returned::Shared => true,
+                    Returned::NewOutside => inside,
+                    Returned::New => false,
+                }
+            });
+            let (_, external) = self.call_shape(callees, interface);
+            let outside = external || function.unsure.open.contains(stmt);
+            let matched = self.matches.get(&(id, *stmt));
+            let passes = matched.is_some_and(|matched| !matched.propagators.is_empty());
+            let text = |arg: &Operand| {
+                arg.slot()
+                    .is_none_or(|slot| function.unsure.text.contains(&slot))
+            };
+            // A library function that returns a part of what it was given.
+            let part = passes && shape.shares && !args.iter().all(text);
+            if kept || part {
+                self.frames[frame].lose(RETURNED_OBJECT, line);
+            } else if outside
+                && !passes
+                && matched.is_none_or(|matched| !matched.known && !matched.blocked)
+                && !shape.settled
+            {
+                self.frames[frame].leaves.insert((line, Some(*stmt)));
+            }
+        }
+    }
+
+    /// Reports covered writes to an object that no fact reaches where the slot
+    /// got it from: the slot can hold the tracked value or that object.
+    fn report_covered(&mut self, frame: usize, covered: FxHashMap<Fact, u32>) {
+        let id = self.frames[frame].function;
+        let body = &self.index.bodies[id as usize];
+        let text = &self.program.function(id).unsure.text;
+        let mut derived = Vec::new();
+        let mut first: Option<u32> = None;
+        for (fact, line) in covered {
+            move_back(body, fact, self.query.k, true, &mut derived);
+            let unseen = derived
+                .drain(..)
+                .any(|(fact, _)| !text.contains(&fact.slot) && !self.holds(frame, fact));
+            if unseen {
+                first = Some(first.map_or(line, |first| first.min(line)));
+            }
+        }
+        if let Some(line) = first {
+            self.frames[frame].lose(SHARED_OBJECT, line);
+        }
+    }
+
+    /// Reports a write below a property where a callee may have stored an object
+    /// of its own arguments: its summary is told the property only.
+    fn write_below_arguments(
+        &mut self,
+        shared: &SharedObjects,
+        frame: usize,
+        id: FnId,
+        fact: Fact,
+        line: u32,
+    ) {
+        let kept = entry_path(fact.path.steps());
+        let below = fact.path.steps()[kept.len()..].iter();
+        let Some(step) = kept
+            .steps()
+            .last()
+            .filter(|_| below.clone().any(|step| step.is_memory()))
+        else {
+            return;
+        };
+        let at = StoredAt::of(*step);
+        let function = self.program.function(id);
+        for (stmt, position) in &self.index.bodies[id as usize].arg_uses[fact.slot as usize] {
+            let StmtKind::Call { callees, .. } = &function.stmts[*stmt as usize].kind else {
+                continue;
+            };
+            let stored = callees.iter().any(|callee| {
+                let Callee::Body(target) = callee else {
+                    return false;
+                };
+                let callee = self.program.function(*target);
+                let mut parameters = function.parameters_of(*stmt, *position, callee);
+                parameters.any(|position| shared.stores_at(*target, position, at))
+            });
+            if stored {
+                self.frames[frame].lose(SHARED_OBJECT, line);
+                return;
+            }
+        }
+    }
+
+    /// A fact enters a callee's summary at a call, and what leaves it comes back.
+    fn enter(
+        &mut self,
+        frame: usize,
+        caller: FnId,
+        stmt: u32,
+        fact: Fact,
+        key: SummaryKey,
+        derived: &mut Vec<(Fact, Origin)>,
+    ) {
+        let (target, entry) = key;
+        let Some(exits) = self.summary_exits(target, entry, Some(frame)) else {
+            return;
+        };
+        if self.sink_reaching[target as usize] {
+            self.frames[frame].nested.push(Nested {
+                stmt,
+                fact,
+                callee: target,
+                entry,
+                heuristic: false,
+            });
+        }
+        if self.program.strict && self.frames[frame].entered_keys.insert(key) {
+            self.frames[frame].entered.push((key, fact));
+        }
+        self.visits += exits.len() as u64;
+        for exit in exits {
+            if let Exit::Global(..) = exit {
+                if self.frames[frame].leave(exit) {
+                    self.frames[frame].global_writes.insert(exit, fact);
+                }
+                continue;
+            }
+            for out in self.exit_into_caller(caller, stmt, target, exit) {
+                derived.push((out, Origin::CallReturn { from: fact, stmt }));
             }
         }
     }
@@ -1212,7 +2148,7 @@ impl<'p> Solver<'p> {
                 && position == Some(1)
                 && let Some(Operand::Slot(target)) = args.first()
             {
-                let path = forward(&fact.path, &[Step::Elem], &[Step::Elem], k)
+                let path = forward(&fact.path, &[Step::Elem], &[Step::Elem], k, false)
                     .unwrap_or_else(|| Path::limited([Step::Elem], k));
                 derived.push((Fact::new(*target, path), Origin::Move { from: fact, stmt }));
             }
@@ -1220,6 +2156,12 @@ impl<'p> Solver<'p> {
         }
         let (method, external) = self.call_shape(callees, interface);
         let matched = self.matches.get(&(function_id, stmt));
+        let shape = function.call_shape(stmt);
+        // The first position a spread can move the argument to.
+        let moved = shape
+            .spread
+            .filter(|first| position.is_some_and(|position| position >= *first));
+        let line = function.stmts[stmt as usize].pos.line;
         // Sinks at this call.
         if let (Some(position), Some(matched)) = (position, matched) {
             for sink in &matched.sinks {
@@ -1231,8 +2173,10 @@ impl<'p> Solver<'p> {
                 else {
                     continue;
                 };
-                let hit = if method && position == 0 {
-                    *receiver
+                let hit = if let Some(first) = moved {
+                    arguments.reaches(first - 1)
+                } else if method && position == 0 {
+                    *receiver && !shape.bare
                 } else {
                     arguments.contains(if method { position - 1 } else { position })
                 };
@@ -1244,6 +2188,37 @@ impl<'p> Solver<'p> {
                         argument: Some(position),
                     });
                 }
+            }
+        }
+        if shape.translated {
+            return;
+        }
+        let modelled = matched.is_some_and(|matched| !matched.propagators.is_empty());
+        if shape.settled && !modelled {
+            return;
+        }
+        if shape.by_name {
+            // The object may be another one than the model means. What it is
+            // given then leaves, and an unknown object gives an unknown value.
+            if position.is_some_and(|position| position > 0) {
+                self.frames[frame].leaves.insert((line, Some(stmt)));
+            } else if self.origins && position == Some(0) {
+                let any = Path::limited([Step::Deref, Step::Elem], k);
+                let filled = args[1..]
+                    .iter()
+                    .filter_map(|arg| arg.slot())
+                    .filter(|slot| !function.unsure.text.contains(slot))
+                    .map(|slot| Fact::new(slot, any));
+                let origin = Origin::External {
+                    from: fact,
+                    stmt,
+                    modelled: false,
+                };
+                derived.extend(
+                    filled
+                        .chain(dst.map(Fact::whole))
+                        .map(|fact| (fact, origin)),
+                );
             }
         }
         if matched.is_some_and(|matched| matched.blocked) {
@@ -1258,12 +2233,31 @@ impl<'p> Solver<'p> {
                 line: function.stmts[stmt as usize].pos.line,
             });
         }
-        for callee in callees {
+        let external =
+            self.leaves_program(callees, matched, external) || function.unsure.open.contains(&stmt);
+        let unmodelled = matched.is_some_and(|matched| matched.unmodelled);
+        // What a sink of the question gets has arrived, and a strict program's
+        // modelled source or sink gives a value of its own.
+        let known = matched.is_some_and(|matched| matched.known);
+        let own_result = program.strict && known;
+        let arrives = known || matched.is_some_and(|matched| !matched.sinks.is_empty());
+        if program.strict && external && (unmodelled || (propagators.is_empty() && !arrives)) {
+            self.frames[frame].leaves.insert((line, Some(stmt)));
+        }
+        let cleaning = matched.map(|matched| matched.cleaning.clone());
+        let cleaning = cleaning.unwrap_or_default();
+        for (at, callee) in callees.iter().enumerate() {
             let Callee::Body(target) = callee else {
                 continue;
             };
+            if cleaning.contains(&at) {
+                continue;
+            }
             let entries: Vec<Entry> = match (position, closure) {
-                (Some(position), _) => vec![Entry::Param(position, entry_path(fact.path.steps()))],
+                (Some(position), _) => function
+                    .parameters_of(stmt, position, program.function(*target))
+                    .map(|position| Entry::Param(position, entry_path(fact.path.steps())))
+                    .collect(),
                 (None, Some(_)) => match fact.path.steps().first() {
                     // Taint in this closure's bindings enters its free variable.
                     Some(Step::Capture(body, index)) if body == target => {
@@ -1278,29 +2272,7 @@ impl<'p> Solver<'p> {
                 (None, None) => Vec::new(),
             };
             for entry in entries {
-                let Some(exits) = self.summary_exits(*target, entry, Some(frame)) else {
-                    continue;
-                };
-                if self.sink_reaching[*target as usize] {
-                    self.frames[frame].nested.push(Nested {
-                        stmt,
-                        fact,
-                        callee: *target,
-                        entry,
-                        heuristic: false,
-                    });
-                }
-                for exit in exits {
-                    if let Exit::Global(..) = exit {
-                        if self.frames[frame].exits.insert(exit) {
-                            self.frames[frame].global_writes.push((exit, fact, stmt));
-                        }
-                        continue;
-                    }
-                    for out in self.exit_into_caller(function_id, stmt, *target, exit) {
-                        derived.push((out, Origin::CallReturn { from: fact, stmt }));
-                    }
-                }
+                self.enter(frame, function_id, stmt, fact, (*target, entry), derived);
             }
         }
         if !external {
@@ -1310,24 +2282,37 @@ impl<'p> Solver<'p> {
         // into what another argument points to, or else its result carries its
         // arguments (and its receiver).
         for (from, to) in &propagators {
-            let from_position = match from {
-                Some(argument) => *argument as usize + usize::from(method),
-                None => 0,
+            let taken = match from {
+                Taken::Argument(argument) => {
+                    let wanted = argument.saturating_add(u16::from(method));
+                    position == Some(wanted) || moved.is_some_and(|first| wanted >= first)
+                }
+                Taken::Receiver => position == Some(0),
+                Taken::Any => position.is_some(),
             };
-            if position.map(usize::from) == Some(from_position)
-                && let Some(Operand::Slot(target)) = args.get(*to as usize + usize::from(method))
-            {
-                derived.push((
-                    Fact::new(*target, Path::limited([Step::Deref], k)),
+            if !taken {
+                continue;
+            }
+            let given = match to {
+                Given::Argument(to) => self
+                    .arguments_at(function, stmt, args, *to, method)
+                    .into_iter()
+                    .map(|target| Fact::new(target, Path::limited([Step::Deref], k)))
+                    .collect::<Vec<_>>(),
+                Given::Result => dst.iter().map(|dst| Fact::whole(*dst)).collect(),
+            };
+            derived.extend(given.into_iter().map(|given| {
+                (
+                    given,
                     Origin::External {
                         from: fact,
                         stmt,
                         modelled: true,
                     },
-                ));
-            }
+                )
+            }));
         }
-        if propagators.is_empty()
+        if (unmodelled || (propagators.is_empty() && !own_result))
             && let Some(dst) = dst
             && position.is_some()
         {
@@ -1393,7 +2378,8 @@ impl<'p> Solver<'p> {
         if self.tracing {
             return None;
         }
-        if self.stack.len() >= self.query.max_call_depth {
+        let too_deep = self.stack.len() >= self.query.max_call_depth;
+        if too_deep && !self.program.strict {
             if let Some(asking_frame) = asking_frame {
                 let name = self.program.function(target).name.clone();
                 self.frames[asking_frame]
@@ -1408,11 +2394,21 @@ impl<'p> Solver<'p> {
             Summary {
                 frame,
                 exits: BTreeSet::new(),
+                globals: BTreeSet::new(),
                 done: false,
                 read_partial: false,
                 dependents: asking.into_iter().collect(),
             },
         );
+        if too_deep {
+            // The caller reads it as part of a cycle, and is computed again.
+            self.summaries
+                .entry(key)
+                .and_modify(|it| it.read_partial = true);
+            self.queued.insert(key);
+            self.recompute.push_back(key);
+            return Some(Vec::new());
+        }
         self.compute(key);
         if self.stack.is_empty() {
             self.settle();
@@ -1449,13 +2445,23 @@ impl<'p> Solver<'p> {
         {
             self.frames[frame].facts.insert(fact);
             self.stack.push(key);
-            self.close(frame, vec![fact], false);
+            self.close(frame, vec![(fact, None)], false);
             self.stack.pop();
         }
         let exits = std::mem::take(&mut self.frames[frame].exits);
         self.frames[frame].facts = FxHashSet::default();
-        self.frames[frame].global_writes = Vec::new();
+        self.frames[frame].entered_keys = FxHashSet::default();
+        self.frames[frame].fresh = Vec::new();
+        self.frames[frame].global_writes = FxHashMap::default();
+        // A write of a global that travels through the callers multiplies the
+        // work in a cycle of functions. A Go answer depends on what is computed
+        // again when it does.
+        let strict = self.program.strict;
+        let (globals, exits): (BTreeSet<_>, BTreeSet<_>) = exits
+            .into_iter()
+            .partition(|exit| strict && matches!(exit, Exit::Global(..)));
         let summary = self.summaries.get_mut(&key).expect("summary exists");
+        summary.globals = globals;
         let first = !summary.done;
         summary.done = true;
         let changed = summary.exits != exits;
@@ -1470,7 +2476,9 @@ impl<'p> Solver<'p> {
         };
         if stale {
             for dependent in &summary.dependents {
-                if *dependent != key && self.queued.insert(*dependent) {
+                // A Go summary that read its own unfinished result is not
+                // computed again for that alone.
+                if (*dependent != key || strict) && self.queued.insert(*dependent) {
                     self.recompute.push_back(*dependent);
                 }
             }
@@ -1538,10 +2546,14 @@ impl<'p> Solver<'p> {
         let mut start = self.frames[frame].start.clone();
         start.sort_by_key(|(_, _, depth)| *depth);
         let unknowns = self.frames[frame].unknowns.clone();
+        let leaves = self.frames[frame].leaves.clone();
+        let lost = self.frames[frame].lost.clone();
         let tracing = std::mem::replace(&mut self.tracing, true);
         let traced = self.new_frame(function);
         self.traced_tops.insert(frame, traced);
         self.frames[traced].unknowns = unknowns;
+        self.frames[traced].leaves = leaves;
+        self.frames[traced].lost = lost;
         let mut index = 0;
         while index < start.len() {
             let depth = start[index].2;
@@ -1555,7 +2567,7 @@ impl<'p> Solver<'p> {
                     if let Some(origins) = self.frames[traced].origins.as_mut() {
                         origins.insert(fact, (origin, depth));
                     }
-                    facts.push(fact);
+                    facts.push((fact, None));
                 }
             }
             self.close(traced, facts, true);
@@ -1571,18 +2583,20 @@ impl<'p> Solver<'p> {
             return Some(*traced);
         }
         let fact = self.entry_fact(key.0, key.1)?;
-        let unknowns = self.frames[self.summaries.get(&key)?.frame]
-            .unknowns
-            .clone();
+        let computed = &self.frames[self.summaries.get(&key)?.frame];
+        let (unknowns, leaves) = (computed.unknowns.clone(), computed.leaves.clone());
+        let lost = computed.lost.clone();
         let tracing = std::mem::replace(&mut self.tracing, true);
         let traced = self.new_frame(key.0);
         self.traced_summaries.insert(key, traced);
         self.frames[traced].unknowns = unknowns;
+        self.frames[traced].leaves = leaves;
+        self.frames[traced].lost = lost;
         self.frames[traced].facts.insert(fact);
         if let Some(origins) = self.frames[traced].origins.as_mut() {
             origins.insert(fact, (Origin::Entry, 0));
         }
-        self.close(traced, vec![fact], false);
+        self.close(traced, vec![(fact, None)], false);
         self.tracing = tracing;
         Some(traced)
     }
@@ -1615,6 +2629,7 @@ impl<'p> Solver<'p> {
             }
         }
         let mut reported: BTreeSet<(FnId, u32, usize)> = BTreeSet::new();
+        let mut pathless = BTreeSet::new();
         for frame in top_frames.values().copied() {
             let function = self.frames[frame].function;
             for hit in self.frames[frame].hits.clone() {
@@ -1625,6 +2640,8 @@ impl<'p> Solver<'p> {
                 if let Some(flow) = self.top_flow(frame, hit) {
                     reported.insert(site);
                     output.flows.push(flow);
+                } else {
+                    pathless.insert(site);
                 }
             }
         }
@@ -1639,7 +2656,20 @@ impl<'p> Solver<'p> {
                 if let Some(flow) = self.summary_flow(key, hit, &entered) {
                     reported.insert(site);
                     output.flows.push(flow);
+                } else {
+                    pathless.insert(site);
                 }
+            }
+        }
+        // A strict program's sink that was reached is never left out in silence.
+        if self.program.strict {
+            for (function, stmt, _) in pathless.difference(&reported) {
+                let function = self.program.function(*function);
+                output.unknowns.insert(Unknown::UntrackedValue {
+                    function: function.name.clone(),
+                    line: function.stmts[*stmt as usize].pos.line,
+                    construct: NO_PATH.to_string(),
+                });
             }
         }
     }
@@ -1717,10 +2747,19 @@ impl<'p> Solver<'p> {
         steps.push((sink_function, sink_pos));
         steps.dedup();
         let source_pos = steps.first().map(|(_, pos)| *pos).unwrap_or_default();
-        let mut unknowns = BTreeSet::new();
-        for frame in origin.frames.iter().chain([&hit_frame]) {
-            unknowns.extend(self.frames[*frame].unknowns.iter().cloned());
+        let mut precision = precision.max(origin.precision);
+        if self.program.strict {
+            // The sink is only possible, or gets something that holds the value.
+            precision = precision.max(self.call_precision(hit_frame, hit.stmt));
+            let call = self.matches.get(&(sink_function, hit.stmt));
+            if call.is_some_and(|call| call.possible_sinks.contains(&hit.sink)) {
+                precision = precision.max(Precision::Conservative);
+            }
+            if !hit.fact.path.is_empty() {
+                precision = precision.max(Precision::Conservative);
+            }
         }
+        let unknowns = self.unknowns(origin.frames.iter().copied().chain([hit_frame]));
         Some(Flow {
             source: self.query.sources[source].clone(),
             source_function: origin.function,
@@ -1728,9 +2767,12 @@ impl<'p> Solver<'p> {
             sink: self.query.sinks[hit.sink].clone(),
             sink_function,
             sink_pos,
-            sink_argument: hit.argument,
+            sink_argument: hit.argument.map(|position| {
+                let shape = self.program.function(sink_function).call_shape(hit.stmt);
+                position - u16::from(shape.bare)
+            }),
             steps,
-            precision: precision.max(origin.precision),
+            precision,
             unknowns,
         })
     }
@@ -1768,6 +2810,7 @@ impl<'p> Solver<'p> {
         let mut visited: FxHashSet<(usize, Fact)> = FxHashSet::default();
         for _ in 0..MAX_TRACE {
             let function = self.frames[current.0].function;
+            self.visits += 1;
             if !visited.insert(current) {
                 return None;
             }
@@ -1775,8 +2818,10 @@ impl<'p> Solver<'p> {
             let pos = |stmt: u32| self.program.function(function).stmts[stmt as usize].pos;
             match origin {
                 Origin::Source(source) => {
+                    precision = precision.max(self.source_precision(current.0, held));
                     steps.reverse();
-                    steps.insert(0, (function, self.source_pos(function, held)));
+                    let at = self.source_pos(function, held);
+                    steps.insert(0, (function, at));
                     return Some(Walk {
                         source: Some(source),
                         function,
@@ -1796,6 +2841,7 @@ impl<'p> Solver<'p> {
                     });
                 }
                 Origin::Move { from, stmt } => {
+                    precision = precision.max(self.move_precision(function, from, stmt));
                     push_step(&mut steps, (function, pos(stmt)));
                     current = (current.0, from);
                 }
@@ -1804,7 +2850,9 @@ impl<'p> Solver<'p> {
                     stmt,
                     modelled,
                 } => {
-                    if !modelled {
+                    // A strict program's library functions give a new value, which
+                    // need not hold what went in.
+                    if !modelled || self.program.strict {
                         precision = precision.max(Precision::Conservative);
                     }
                     push_step(&mut steps, (function, pos(stmt)));
@@ -1812,6 +2860,11 @@ impl<'p> Solver<'p> {
                 }
                 Origin::CallReturn { from, stmt } => {
                     precision = precision.max(self.call_precision(current.0, stmt));
+                    // The steps inside the callee count too. The answer for Go
+                    // names only the call.
+                    if self.program.strict && precision < Precision::Conservative && !self.origins {
+                        precision = precision.max(self.through_callee(function, from, stmt, held));
+                    }
                     push_step(&mut steps, (function, pos(stmt)));
                     current = (current.0, from);
                 }
@@ -1833,8 +2886,111 @@ impl<'p> Solver<'p> {
         None
     }
 
+    /// How sure the path inside a call's callee is, from the argument that holds
+    /// `from` to the exit that gave the caller `given`.
+    fn through_callee(&mut self, caller: FnId, from: Fact, stmt: u32, given: Fact) -> Precision {
+        let program = self.program;
+        let StmtKind::Call { callees, args, .. } =
+            &program.function(caller).stmts[stmt as usize].kind
+        else {
+            return Precision::Conservative;
+        };
+        let mut best = Precision::Conservative;
+        for callee in callees {
+            let Callee::Body(target) = callee else {
+                continue;
+            };
+            let positions = args
+                .iter()
+                .enumerate()
+                .filter(|(_, arg)| arg.slot() == Some(from.slot))
+                .map(|(position, _)| position as u16);
+            for position in positions {
+                let rest = program.function(*target).unsure.rest;
+                let position = rest.map_or(position, |rest| position.min(rest));
+                let key = (
+                    *target,
+                    Entry::Param(position, entry_path(from.path.steps())),
+                );
+                let exits = self
+                    .summaries
+                    .get(&key)
+                    .map(|summary| summary.exits.clone());
+                for exit in exits.into_iter().flatten() {
+                    if self
+                        .exit_into_caller(caller, stmt, *target, exit)
+                        .contains(&given)
+                    {
+                        best = best.min(self.exit_precision(key, exit));
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    /// How sure a summary's path from its entry to one exit is.
+    fn exit_precision(&mut self, key: SummaryKey, exit: Exit) -> Precision {
+        if let Some(known) = self.exit_precisions.get(&(key, exit)) {
+            return *known;
+        }
+        // What a recursive call asks for while it is computed.
+        self.exit_precisions
+            .insert((key, exit), Precision::Conservative);
+        let precision = self
+            .traced_summary(key)
+            .and_then(|frame| {
+                let fact = self.fact_for_exit(frame, exit)?;
+                self.walk(frame, fact)
+            })
+            .map_or(Precision::Conservative, |walk| walk.precision);
+        self.exit_precisions.insert((key, exit), precision);
+        precision
+    }
+
+    /// How sure a move inside a body is. One property read as "some element", or
+    /// the other way round, is only possible.
+    fn move_precision(&self, function: FnId, from: Fact, stmt: u32) -> Precision {
+        let function = self.program.function(function);
+        let other_property = match &function.stmts[stmt as usize].kind {
+            StmtKind::Load { step, .. } => {
+                matches!(step, Step::Field(_) | Step::Elem)
+                    && from.path.steps().first().is_some_and(|held| held != step)
+            }
+            _ => false,
+        };
+        if function.unsure.may.contains(&stmt) || (self.program.strict && other_property) {
+            Precision::Conservative
+        } else {
+            Precision::Exact
+        }
+    }
+
+    /// How sure it is that a strict program's source is one: a parameter can be
+    /// guessed from its name, and a source call can have several callees.
+    fn source_precision(&self, frame: usize, source: Fact) -> Precision {
+        if !self.program.strict {
+            return Precision::Exact;
+        }
+        let id = self.frames[frame].function;
+        if self.possible.contains(&(id, source)) {
+            return Precision::Conservative;
+        }
+        let function = self.program.function(id);
+        let results = &self.index.bodies[id as usize].results;
+        match results[source.slot as usize].first() {
+            Some(stmt) if function.call_shape(*stmt).guessed => Precision::Heuristic,
+            Some(stmt) => self.call_precision(frame, *stmt),
+            None if function.unsure.guessed.contains_key(&source.slot) => Precision::Heuristic,
+            None => Precision::Exact,
+        }
+    }
+
     fn call_precision(&self, frame: usize, stmt: u32) -> Precision {
         let function = self.program.function(self.frames[frame].function);
+        if function.unsure.may.contains(&stmt) || function.unsure.open.contains(&stmt) {
+            return Precision::Conservative;
+        }
         match &function.stmts[stmt as usize].kind {
             StmtKind::Call { algorithm, .. } => match algorithm {
                 Algorithm::Static => Precision::Exact,
@@ -1855,11 +3011,10 @@ impl<'p> Solver<'p> {
         match exit {
             // In a traced frame, the returned fact derived from the earliest batch.
             Exit::Return(position, path) => body
-                .returns
+                .returned
                 .iter()
-                .enumerate()
-                .filter(|(_, uses)| uses.iter().any(|(_, at)| *at == position))
-                .map(|(slot, _)| Fact::new(slot as Slot, path))
+                .filter(|(_, _, at)| *at == position)
+                .map(|(slot, _, _)| Fact::new(*slot, path))
                 .filter(|fact| self.holds(frame, *fact))
                 .min_by_key(|fact| {
                     self.origin(frame, *fact)
@@ -1874,36 +3029,38 @@ impl<'p> Solver<'p> {
                 .get(position as usize)
                 .map(|slot| Fact::new(*slot, path)),
             Exit::Global(global, path) => body
-                .global_of
-                .iter()
-                .position(|candidate| *candidate == Some(global))
-                .map(|slot| Fact::new(slot as Slot, path))
-                .or_else(|| {
-                    self.frames[frame]
-                        .global_writes
-                        .iter()
-                        .find(|(written, _, _)| *written == exit)
-                        .map(|(_, fact, _)| *fact)
-                }),
+                .global_slots
+                .get(&global)
+                .map(|slot| Fact::new(*slot, path))
+                // A body can use the global a callee wrote: its own slot then
+                // has the taint from the global, not the other way round.
+                .filter(|fact| !self.program.strict || self.holds(frame, *fact))
+                .or_else(|| self.frames[frame].global_writes.get(&exit).copied()),
         }
     }
 
     /// Where a source fact is introduced: its call, its load, or the body start.
-    fn source_pos(&self, function: FnId, fact: Fact) -> Pos {
+    fn source_pos(&mut self, function: FnId, fact: Fact) -> Pos {
         let body = self.program.function(function);
-        for stmt in &body.stmts {
-            match &stmt.kind {
-                StmtKind::Call { dst: Some(dst), .. } if *dst == fact.slot => return stmt.pos,
-                StmtKind::Call { args, .. } if args.contains(&Operand::Slot(fact.slot)) => {
-                    return stmt.pos;
+        let mentions = self.mentions.entry(function).or_insert_with(|| {
+            self.visits += body.stmts.len() as u64;
+            let mut mentions = FxHashMap::default();
+            for stmt in &body.stmts {
+                let (dst, args) = match &stmt.kind {
+                    StmtKind::Call { dst, args, .. } => (*dst, args.as_slice()),
+                    StmtKind::Load { dst, .. } | StmtKind::Alias { dst, .. } => {
+                        (Some(*dst), &[][..])
+                    }
+                    _ => continue,
+                };
+                for slot in args.iter().filter_map(|arg| arg.slot()).chain(dst) {
+                    mentions.entry(slot).or_insert(stmt.pos);
                 }
-                StmtKind::Load { dst, .. } | StmtKind::Alias { dst, .. } if *dst == fact.slot => {
-                    return stmt.pos;
-                }
-                _ => {}
             }
-        }
-        body.stmts.first().map(|stmt| stmt.pos).unwrap_or_default()
+            mentions
+        });
+        let first = || body.stmts.first().map(|stmt| stmt.pos).unwrap_or_default();
+        mentions.get(&fact.slot).copied().unwrap_or_else(first)
     }
 }
 
@@ -1912,6 +3069,46 @@ impl<'p> Solver<'p> {
 enum Parent {
     Top(usize),
     Summary(SummaryKey),
+}
+
+/// The name of the function without a body that a call can reach.
+fn outside_callee(function: &FlowFunction, call: u32) -> Option<String> {
+    let StmtKind::Call {
+        callees, interface, ..
+    } = &function.stmts[call as usize].kind
+    else {
+        return None;
+    };
+    let named = callees.iter().find_map(|callee| match callee {
+        Callee::External(name) => Some(name.clone()),
+        Callee::Body(_) => None,
+    });
+    named.or_else(|| interface.clone())
+}
+
+/// The unknowns with one place for each function and the outside function it
+/// calls. A model of that function settles its other places too.
+fn first_places(unknowns: BTreeSet<Unknown>) -> BTreeSet<Unknown> {
+    let mut seen = BTreeSet::new();
+    let mut first = BTreeSet::new();
+    // In order, so the first line of a function comes first.
+    for unknown in unknowns {
+        let new = match &unknown {
+            Unknown::LeavesProgram {
+                function, callee, ..
+            } => seen.insert((function.clone(), callee.clone())),
+            Unknown::UntrackedValue {
+                function,
+                construct,
+                ..
+            } => seen.insert((function.clone(), Some(construct.clone()))),
+            _ => true,
+        };
+        if new {
+            first.insert(unknown);
+        }
+    }
+    first
 }
 
 fn push_step(steps: &mut Vec<(FnId, Pos)>, step: (FnId, Pos)) {
@@ -1939,9 +3136,29 @@ fn flow_order(flow: &Flow) -> (FnId, u32, u32, FnId, u32, &SinkSpec, &SourceSpec
 fn entry_path(steps: &[Step]) -> Path {
     let cut = steps
         .iter()
-        .position(|step| !matches!(step, Step::Deref))
-        .map_or(steps.len(), |index| index + 1);
+        .take_while(|step| **step == Step::Deref)
+        .count();
+    let cut = (cut + 1).min(steps.len());
     Path::limited(steps[..cut].iter().copied(), MAX_ENTRY_FIELDS)
+}
+
+/// The steps of a path after `prefix`, when it begins with it.
+fn below<'a>(path: &'a Path, prefix: &[Step], any_property: bool) -> Option<&'a [Step]> {
+    let steps = path.steps();
+    (steps.len() >= prefix.len() && same_steps(steps, prefix, any_property))
+        .then(|| &steps[prefix.len()..])
+}
+
+/// Whether two paths name the same place as far as the shorter one goes.
+fn same_steps(left: &[Step], right: &[Step], any_property: bool) -> bool {
+    left.iter().zip(right).all(|(left, right)| {
+        left == right
+            || (any_property
+                && matches!(
+                    (left, right),
+                    (Step::Elem, Step::Field(_)) | (Step::Field(_), Step::Elem)
+                ))
+    })
 }
 
 /// A method's qualified name is `(T).M` or `(*T).M`.
@@ -1951,21 +3168,63 @@ pub(crate) fn is_method_name(name: &str) -> bool {
 
 /// The path a fact on `fact_path` gives the destination of a move from
 /// `src_path` to `dst_path`: the rest below the source prefix, or the whole
-/// destination prefix when the fact covers the source prefix.
-fn forward(fact_path: &Path, src_path: &[Step], dst_path: &[Step], k: usize) -> Option<Path> {
-    if let Some(rest) = fact_path.strip(src_path) {
+/// destination prefix when the fact covers the source prefix. With `any_property`
+/// an element stands for every property.
+fn forward(
+    fact_path: &Path,
+    src_path: &[Step],
+    dst_path: &[Step],
+    k: usize,
+    any_property: bool,
+) -> Option<Path> {
+    if let Some(rest) = below(fact_path, src_path, any_property) {
         return Some(Path::join(dst_path, rest, k));
     }
-    if fact_path.covers(src_path) {
+    if fact_path.len() <= src_path.len() && same_steps(fact_path.steps(), src_path, any_property) {
         return Some(Path::limited(dst_path.iter().copied(), k));
     }
     None
 }
 
+/// Moves into a fact's slot, backwards: memory below the destination is shared
+/// with the source; an alias is the same place both ways.
+fn move_back(
+    body: &BodyIndex,
+    fact: Fact,
+    k: usize,
+    strict: bool,
+    derived: &mut Vec<(Fact, Origin)>,
+) {
+    for edge_id in &body.by_dst[fact.slot as usize] {
+        let edge = &body.edges[*edge_id as usize];
+        let (dst, src) = (edge.dst_path.steps(), edge.src_path.steps());
+        let path = if edge.alias {
+            forward(&fact.path, dst, src, k, strict)
+        } else {
+            backward(&fact.path, dst, src, k, strict)
+        };
+        if let Some(path) = path {
+            derived.push((
+                Fact::new(edge.src, path),
+                Origin::Move {
+                    from: fact,
+                    stmt: edge.stmt,
+                },
+            ));
+        }
+    }
+}
+
 /// The path at the source of a move for a fact below a memory step of its
 /// destination, which both now share.
-fn backward(fact_path: &Path, dst_path: &[Step], src_path: &[Step], k: usize) -> Option<Path> {
-    let rest = fact_path.strip(dst_path)?;
+fn backward(
+    fact_path: &Path,
+    dst_path: &[Step],
+    src_path: &[Step],
+    k: usize,
+    any_property: bool,
+) -> Option<Path> {
+    let rest = below(fact_path, dst_path, any_property)?;
     if !rest.iter().any(|step| step.is_memory()) {
         return None;
     }

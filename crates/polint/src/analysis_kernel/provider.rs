@@ -1047,6 +1047,7 @@ impl Provider for DataFlowProvider {
     fn run(&self, ctx: &mut ProviderCtx<'_>) -> ProviderRunResult {
         let mut ctx = CtxHandle::from_ctx(ctx);
         let input_snapshot = ctx.ensure_input_snapshot();
+        let model_problems = load_ts_flow_models(&mut ctx);
         let graph = graph_data_flow_requested(&ctx.plan, ctx.db);
         let derivation = crate::analysis::data_flow::provider::derive_data_flow_with_cache_stats(
             ctx.db,
@@ -1062,14 +1063,54 @@ impl Provider for DataFlowProvider {
             ctx.dependency_digest("polint.extensions"),
             graph,
         );
+        let mut diagnostics = derivation.diagnostics;
+        diagnostics.extend(
+            model_problems
+                .iter()
+                .map(|problem| crate::flow_models::problem_diagnostic(problem)),
+        );
+        let output_digest = match (derivation.output_digest, ctx.db.ts_flow_models()) {
+            (Some(digest), Some(models)) => Some(Digest::from_parts(
+                digest.kind,
+                "ts-flow-models",
+                &[&digest.to_string(), &models.digest],
+            )),
+            (digest, _) => digest,
+        };
         ProviderRunResult {
             counts: Default::default(),
-            diagnostics: derivation.diagnostics,
+            diagnostics,
             cache_stats: derivation.cache_stats,
-            output_digest: derivation.output_digest,
+            output_digest,
             execution: derivation.execution,
         }
     }
+}
+
+/// Loads the TypeScript data-flow models when a rule reads data flow over such
+/// files. Returns what could not be used and the Go models did not report.
+#[cfg(feature = "lang-typescript")]
+fn load_ts_flow_models(ctx: &mut CtxHandle<'_>) -> Vec<String> {
+    let scanned = ctx
+        .db
+        .files()
+        .iter()
+        .any(|file| file.language.is_ts_family());
+    if !scanned || !ctx.plan.requests_capability("dataflow") {
+        return Vec::new();
+    }
+    let models = crate::ts::flow::load_flow_models(&ctx.loaded.root);
+    let mut problems = models.problems.clone();
+    if let Some(go) = ctx.db.go_flow_models() {
+        problems.retain(|problem| !go.problems.contains(problem));
+    }
+    ctx.db.set_ts_flow_models(models);
+    problems
+}
+
+#[cfg(not(feature = "lang-typescript"))]
+fn load_ts_flow_models(_: &mut CtxHandle<'_>) -> Vec<String> {
+    Vec::new()
 }
 
 pub(crate) struct EvidenceProvider;

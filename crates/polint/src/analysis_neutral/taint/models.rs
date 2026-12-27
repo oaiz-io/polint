@@ -5,7 +5,7 @@
 use serde::Deserialize;
 
 use crate::analysis_neutral::taint::solver::{
-    Arguments, ExternalModels, Matcher, SinkSpec, SourceSpec,
+    Arguments, ExternalModels, Given, Matcher, Propagator, SinkSpec, SourceSpec, Taken,
 };
 
 /// Names functions: by qualified name (`os/exec.Command`), or as methods of
@@ -24,12 +24,23 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    pub(crate) fn matches(&self, qualified: &str) -> bool {
+    /// Whether it names a function. With `verbatim` a bracket in a name is part
+    /// of it (`app/[id]/route.ts#GET`), and otherwise the start of its type
+    /// arguments.
+    pub(crate) fn matches(&self, qualified: &str, verbatim: bool) -> bool {
+        let name = |name: &str| {
+            if verbatim {
+                name.to_string()
+            } else {
+                strip_type_args(name)
+            }
+        };
         if let Some((receiver, method)) = split_method(qualified) {
+            let receiver = name(receiver);
             return self.methods.iter().any(|wanted| wanted == method)
                 && self.receivers.iter().any(|wanted| wanted == &receiver);
         }
-        let name = strip_type_args(qualified);
+        let name = name(qualified);
         self.function.as_deref() == Some(name.as_str())
             || self.functions.iter().any(|wanted| wanted == &name)
     }
@@ -39,17 +50,17 @@ impl Target {
     }
 }
 
-/// `(*pkg/path.Type[T]).Method` → (`pkg/path.Type`, `Method`).
-pub(crate) fn split_method(qualified: &str) -> Option<(String, &str)> {
+/// `(*pkg/path.Type[T]).Method` → (`pkg/path.Type[T]`, `Method`).
+fn split_method(qualified: &str) -> Option<(&str, &str)> {
     let rest = qualified.strip_prefix('(')?;
     let close = rest.find(").")?;
     let receiver = rest[..close].trim_start_matches('*');
     let method = &rest[close + 2..];
-    Some((strip_type_args(receiver), method))
+    Some((receiver, method))
 }
 
 /// A name without its generic type arguments (`pkg.F[int]` → `pkg.F`).
-pub(crate) fn strip_type_args(name: &str) -> String {
+fn strip_type_args(name: &str) -> String {
     match name.find('[') {
         Some(open) => name[..open].to_string(),
         None => name.to_string(),
@@ -69,6 +80,9 @@ pub(crate) struct SourceModel {
     /// A parameter of this type is a source.
     #[serde(default)]
     pub(crate) parameter_type: Option<String>,
+    /// The properties of such a parameter that are sources; none means all of it.
+    #[serde(default)]
+    pub(crate) fields: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -84,21 +98,39 @@ pub(crate) struct SinkModel {
     pub(crate) arguments_from: Option<u16>,
 }
 
-/// Where a propagator takes taint from: an argument position, or the receiver.
+/// Where a propagator takes taint from: an argument position, the receiver, or
+/// any of them.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum PropagatorFrom {
     Argument(u16),
-    /// `"receiver"`.
+    /// `"receiver"` or `"any"`.
     Named(String),
 }
 
 impl PropagatorFrom {
-    /// The argument position, or `None` for the receiver.
-    pub(crate) fn argument(&self) -> Option<u16> {
+    pub(crate) fn taken(&self) -> Taken {
         match self {
-            PropagatorFrom::Argument(position) => Some(*position),
-            PropagatorFrom::Named(_) => None,
+            PropagatorFrom::Argument(position) => Taken::Argument(*position),
+            PropagatorFrom::Named(name) if name == "any" => Taken::Any,
+            PropagatorFrom::Named(_) => Taken::Receiver,
+        }
+    }
+}
+
+/// Where a propagator gives taint to: what an argument points to, or the result.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum PropagatorTo {
+    Argument(u16),
+    Named(Given),
+}
+
+impl PropagatorTo {
+    pub(crate) fn given(&self) -> Given {
+        match self {
+            PropagatorTo::Argument(position) => Given::Argument(*position),
+            PropagatorTo::Named(given) => *given,
         }
     }
 }
@@ -108,8 +140,8 @@ pub(crate) struct PropagatorModel {
     #[serde(flatten)]
     pub(crate) target: Target,
     pub(crate) from: PropagatorFrom,
-    /// The argument whose pointee gets the taint.
-    pub(crate) to: u16,
+    /// The argument whose pointee gets the taint, or `"result"`.
+    pub(crate) to: PropagatorTo,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -152,6 +184,7 @@ impl Models {
                         function: None,
                         index: None,
                         type_name: Some(type_name.clone()),
+                        fields: model.fields.clone(),
                     }
                 } else if model.output.as_deref() == Some("argument") {
                     SourceSpec::CallArgumentPointee {
@@ -194,10 +227,21 @@ impl Models {
         ExternalModels {
             sanitizers: self.sanitizers.iter().map(target).collect(),
             opaque: self.opaque.iter().map(target).collect(),
-            into_argument: self
+            propagators: self
                 .propagators
                 .iter()
-                .map(|model| (target(&model.target), model.from.argument(), model.to))
+                .map(|model| Propagator {
+                    callee: target(&model.target),
+                    from: model.from.taken(),
+                    to: model.to.given(),
+                })
+                .collect(),
+            known: self
+                .sources
+                .iter()
+                .map(|model| &model.target)
+                .chain(self.sinks.iter().map(|model| &model.target))
+                .map(target)
                 .collect(),
         }
     }

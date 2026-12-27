@@ -182,6 +182,8 @@ struct FactViewIndexes {
     go_types_by_file: OnceLock<DenseFileIndex>,
     call_graph: OnceLock<CallGraphIndex>,
     go_types: OnceLock<GoTypesIndex>,
+    #[cfg(feature = "lang-typescript")]
+    ts_flow_program: OnceLock<Arc<crate::ts::flow::TsFlowProgram>>,
 }
 
 /// Projected deferred `SourceFile` metadata fields used for fallback source
@@ -216,6 +218,8 @@ pub struct AnalysisDb {
     /// Whether the metric facts were replaced while metadata was deferred, so
     /// their metadata is not recorded yet.
     deferred_metric_metadata: bool,
+    /// The TypeScript data-flow models, when the run's plan reads data flow.
+    ts_flow_models: Option<Arc<crate::flow_models::FlowModels>>,
     defer_syntax_metadata: bool,
     /// Whether deep in-memory derived providers skip recording per-fact
     /// [`FactMeta`] rows (only set on rule checks when metadata validation,
@@ -248,6 +252,7 @@ impl Clone for AnalysisDb {
             changeset: self.changeset.clone(),
             deferred_syntax_metadata: self.deferred_syntax_metadata.clone(),
             deferred_metric_metadata: self.deferred_metric_metadata,
+            ts_flow_models: self.ts_flow_models.clone(),
             defer_syntax_metadata: self.defer_syntax_metadata,
             skip_deep_fact_metadata: self.skip_deep_fact_metadata,
             skip_in_memory_digests: self.skip_in_memory_digests,
@@ -386,6 +391,7 @@ impl Default for AnalysisDb {
             path_contexts: None,
             changeset: None,
             deferred_syntax_metadata: Vec::new(),
+            ts_flow_models: None,
             deferred_metric_metadata: false,
             defer_syntax_metadata: false,
             skip_deep_fact_metadata: false,
@@ -1950,9 +1956,29 @@ impl AnalysisDb {
         self.go_semantic_store().output().flow.as_deref()
     }
 
+    /// The TypeScript and JavaScript flow program, lowered when the first
+    /// data-flow question asks for it and shared by every later one.
+    #[cfg(feature = "lang-typescript")]
+    pub(crate) fn ts_flow_program(&self) -> &crate::ts::flow::TsFlowProgram {
+        self.fact_view_indexes()
+            .ts_flow_program
+            .get_or_init(|| Arc::new(crate::ts::flow::lower_ts_flow_program(self)))
+    }
+
+    /// The data-flow models the run's TypeScript questions use, when its plan
+    /// reads data flow.
+    pub(crate) fn ts_flow_models(&self) -> Option<&crate::flow_models::FlowModels> {
+        self.ts_flow_models.as_deref()
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    pub(crate) fn set_ts_flow_models(&mut self, models: crate::flow_models::FlowModels) {
+        self.ts_flow_models = Some(Arc::new(models));
+    }
+
     /// The data-flow models the run's Go queries use, when its plan reads data
     /// flow.
-    pub(crate) fn go_flow_models(&self) -> Option<&crate::go::flow_models::GoFlowModels> {
+    pub(crate) fn go_flow_models(&self) -> Option<&crate::flow_models::FlowModels> {
         self.go_semantic_store().output().flow_models.as_deref()
     }
 

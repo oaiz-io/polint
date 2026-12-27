@@ -1,8 +1,10 @@
 //! The flow program the data-flow solver reads: per function body, numbered
 //! value slots and the statements that move values between them. A frontend
-//! lowers its own IR into this shape (Go: the semantic sidecar's SSA).
+//! lowers its own IR into this shape (Go: the semantic sidecar's SSA; TypeScript:
+//! its MIR, one slot per assignment).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 
 /// A function body's index in its [`FlowProgram`].
 pub(crate) type FnId = u32;
@@ -10,6 +12,10 @@ pub(crate) type FnId = u32;
 pub(crate) type Slot = u32;
 /// An interned struct field name.
 pub(crate) type Sym = u32;
+
+/// Stands for every field name that no path of the program uses. What reads a
+/// field without naming it treats them all alike.
+pub(crate) const UNUSED_NAME: Sym = Sym::MAX;
 
 /// One step of an access path below a slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -20,6 +26,10 @@ pub(crate) enum Step {
     Elem,
     /// What a pointer points to.
     Deref,
+    /// The value a promise settles to.
+    Settled,
+    /// The names of an object's properties.
+    Names,
     /// The Nth value of a tuple (a call with several results).
     Result(u16),
     /// The Nth free-variable binding of a closure of the body with this id
@@ -156,6 +166,10 @@ pub(crate) struct Stmt {
 pub(crate) struct FlowFunction {
     /// The qualified name (`example.com/app.F`, `(*example.com/app.T).M`).
     pub(crate) name: String,
+    /// The other names the body is written with, as qualified as `name`.
+    pub(crate) written_names: Vec<String>,
+    /// The names of places its value can be in.
+    pub(crate) possible_names: Vec<String>,
     /// The package (the unit) the body belongs to.
     pub(crate) unit: String,
     /// The file the body is written in, as the frontend names it.
@@ -174,6 +188,57 @@ pub(crate) struct FlowFunction {
     /// `n` a number, `.` anything else); empty when every slot is `.`.
     pub(crate) classes: Vec<u8>,
     pub(crate) stmts: Vec<Stmt>,
+    /// What the frontend could not settle; empty for Go.
+    pub(crate) unsure: Unsure,
+}
+
+/// What a frontend without a full type checker leaves unsure about a body.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Unsure {
+    /// Statements that may not move the value they name: a property write
+    /// another write replaces, or a call matched by its method's name.
+    pub(crate) may: BTreeSet<u32>,
+    /// Calls that may also reach a function that is not among their callees.
+    pub(crate) open: BTreeSet<u32>,
+    /// The parameter that takes every argument from its position on.
+    pub(crate) rest: Option<u16>,
+    /// Parameters whose type is guessed from their names.
+    pub(crate) guessed: BTreeMap<Slot, String>,
+    /// Slots whose value comes from code the program does not show.
+    pub(crate) outside: BTreeSet<Slot>,
+    /// Slots that hold text or a number, which no callee can change.
+    pub(crate) text: BTreeSet<Slot>,
+    /// Code the program does not show may call the body.
+    pub(crate) exposed: bool,
+    /// Constructs that can use any value of the body unseen, with their lines.
+    pub(crate) untracked: BTreeSet<(u32, String)>,
+    /// The name a call is written with (`api.read`), by its statement.
+    pub(crate) called_as: BTreeMap<u32, String>,
+    /// What is particular about a call, by its statement.
+    pub(crate) calls: BTreeMap<u32, CallShape>,
+}
+
+/// What a frontend knows about how a call is written.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CallShape {
+    /// The first argument a spread can move: the ones from here on take any
+    /// position from here on.
+    pub(crate) spread: Option<u16>,
+    /// Argument 0 is not written: a function called by its name, or the object
+    /// `new` creates.
+    pub(crate) bare: bool,
+    /// The callee is known by the name of a method only, on an object that may
+    /// have another method of that name.
+    pub(crate) by_name: bool,
+    /// The type of the object the method is called on is guessed.
+    pub(crate) guessed: bool,
+    /// Other statements already move what the call moves. It only names the
+    /// function.
+    pub(crate) translated: bool,
+    /// Other statements move what the call moves, but for a model's propagators.
+    pub(crate) settled: bool,
+    /// The result can be, or hold, a part of an argument.
+    pub(crate) shares: bool,
 }
 
 /// Kinds of values a query can declare unable to carry what it tracks: a value
@@ -211,6 +276,51 @@ impl FlowFunction {
     pub(crate) fn is_method(&self) -> bool {
         self.name.starts_with('(')
     }
+
+    /// The names that are the body's own, for a question and for a model.
+    pub(crate) fn known_names(&self) -> impl Iterator<Item = &str> {
+        let written = self.written_names.iter().map(String::as_str);
+        std::iter::once(self.name.as_str()).chain(written)
+    }
+
+    pub(crate) fn call_shape(&self, stmt: u32) -> CallShape {
+        self.unsure.calls.get(&stmt).copied().unwrap_or_default()
+    }
+
+    /// The parameters of `callee` that argument `position` of a call can be.
+    pub(crate) fn parameters_of(
+        &self,
+        stmt: u32,
+        position: u16,
+        callee: &FlowFunction,
+    ) -> Range<u16> {
+        let rest = callee.unsure.rest.unwrap_or(u16::MAX);
+        match self.call_shape(stmt).spread {
+            Some(first) if position >= first => first.min(rest)..callee.params.len() as u16,
+            _ => {
+                let position = position.min(rest);
+                position..position + 1
+            }
+        }
+    }
+
+    /// The arguments of a call with `count` of them that parameter `position`
+    /// of `callee` can hold.
+    pub(crate) fn arguments_of(
+        &self,
+        stmt: u32,
+        count: usize,
+        callee: &FlowFunction,
+        position: u16,
+    ) -> Range<usize> {
+        let first = self.call_shape(stmt).spread.unwrap_or(u16::MAX);
+        let from = usize::from(position.min(first)).min(count);
+        if position >= first || callee.unsure.rest == Some(position) {
+            from..count
+        } else {
+            from..(from + 1).min(count)
+        }
+    }
 }
 
 /// Every function body of a program, with the field names their paths use.
@@ -220,6 +330,10 @@ pub(crate) struct FlowProgram {
     pub(crate) by_name: BTreeMap<String, FnId>,
     pub(crate) symbols: Vec<String>,
     symbol_ids: BTreeMap<String, Sym>,
+    /// Every call has its receiver as argument 0, a value that leaves the
+    /// program is reported, an element may be any property, and an exact flow
+    /// is one whole value reaching a known sink.
+    pub(crate) strict: bool,
 }
 
 impl FlowProgram {
@@ -231,6 +345,11 @@ impl FlowProgram {
         self.symbols.push(name.to_string());
         self.symbol_ids.insert(name.to_string(), id);
         id
+    }
+
+    /// The symbol of a name some path uses.
+    pub(crate) fn known_symbol(&self, name: &str) -> Option<Sym> {
+        self.symbol_ids.get(name).copied()
     }
 
     pub(crate) fn symbol_name(&self, sym: Sym) -> &str {

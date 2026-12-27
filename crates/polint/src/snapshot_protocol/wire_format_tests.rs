@@ -23,7 +23,7 @@ use serde::de::{self, DeserializeOwned, Visitor};
 use super::SNAPSHOT_PROTOCOL_VERSION;
 
 /// The protocol version the pins below were taken at.
-const PINNED_PROTOCOL_VERSION: u32 = 3;
+const PINNED_PROTOCOL_VERSION: u32 = 4;
 
 const WIRE_FORMAT_CHANGED: &str =
     "the snapshot wire format changed; bump SNAPSHOT_PROTOCOL_VERSION and update this pin";
@@ -1394,9 +1394,9 @@ mod messages {
         ("host/Done", "fdcff3f8314366400f8b9153259f1be8"),
         ("engine/Violations", "f005e96d660282529bc762e98ae139ad"),
         ("engine/Outcomes", "fa410b286cfa15a308009623d2246a86"),
-        ("engine/Flows", "10b11ae40f0142293332090ec485275f"),
-        ("host-info/Embedded", "1e88ab06630eda07db5deca165e84d5f"),
-        ("host-info/ThinSdk", "d8eb9363392f2532adac37b58fd1cad3"),
+        ("engine/Flows", "d50734ea4bb15ca9acdabeeeaedec9b0"),
+        ("host-info/Embedded", "bcb381deea9f723f2c24c253a25830ea"),
+        ("host-info/ThinSdk", "56e51597f24e065fda763da12e40b626"),
     ];
 
     fn evidence() -> StructuredEvidenceV1 {
@@ -1660,6 +1660,23 @@ mod messages {
                 line: 12,
             },
             FlowUnknown::NoProgram,
+            FlowUnknown::LeavesProgram {
+                function: "src/app.ts#handle".to_string(),
+                line: 13,
+                callee: Some("some-package#clean".to_string()),
+            },
+            FlowUnknown::UnknownOrigin {
+                function: "src/app.ts#handle".to_string(),
+                line: 14,
+            },
+            FlowUnknown::UntrackedValue {
+                function: "src/app.ts#handle".to_string(),
+                line: 15,
+                construct: "eval".to_string(),
+            },
+            FlowUnknown::NoModel {
+                kind: "sql".to_string(),
+            },
         ])
     }
 
