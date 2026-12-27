@@ -48,18 +48,6 @@ const PROTOTYPE: &str = "__proto__";
 /// argument can be any of them.
 const PLATFORM_ARGUMENTS: usize = 8;
 
-/// Members of modules and globals that only group functions.
-const NAMESPACES: &[&str] = &[
-    "default",
-    "posix",
-    "promises",
-    "prototype",
-    "strict",
-    "subtle",
-    "types",
-    "win32",
-];
-
 /// What a name written in a body means there.
 enum Binding<'db> {
     /// A variable of this body or of one around it.
@@ -638,35 +626,13 @@ fn enclosing(shapes: &[BodyShape]) -> Vec<Option<usize>> {
     parents
 }
 
-/// Whether a member is called on something that only groups functions, such as
-/// `fs.promises` or a class, and not on a value such as `process.argv`.
-fn is_namespace_member(place: &PlaceFact) -> bool {
-    let (PlaceRoot::Unknown { evidence: root }
-    | PlaceRoot::Global { name: root, .. }
-    | PlaceRoot::Local { name: root, .. }) = &place.root
-    else {
-        return false;
-    };
-    let mut holders = vec![root.as_str()];
-    let before = place
-        .projections
-        .split_last()
-        .map_or(&[][..], |(_, before)| before);
-    for projection in before {
-        let (PlaceProjection::Property(name) | PlaceProjection::IndexKnown(name)) = projection
-        else {
-            return false;
-        };
-        holders.push(name);
-    }
-    if holders.iter().any(|name| matches!(*name, "argv" | "env")) {
-        return false;
-    }
-    let holder = holders[holders.len() - 1];
-    // `Uri` and not `MAX_SIZE`.
-    let class = holder.starts_with(|first: char| first.is_uppercase())
-        && holder.contains(|letter: char| letter.is_lowercase());
-    class || NAMESPACES.contains(&holder) || (root == "globalThis" && holders.len() == 2)
+/// Whether an outside callee, by the name its import resolves to, is a method of
+/// a value of the process: `process.argv.slice`, whatever the file calls it.
+fn is_process_value_method(name: &str) -> bool {
+    let member = name
+        .strip_prefix("process.")
+        .or_else(|| name.strip_prefix("process#"));
+    member.is_some_and(|member| member.starts_with("argv.") || member.starts_with("env."))
 }
 
 fn declared_name(root: &PlaceRoot) -> Option<(crate::internal_core::FunctionId, &str)> {
@@ -1832,7 +1798,6 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         };
         let external = place.and_then(|place| file.external(self.at, place));
         let mut args = vec![self.receiver(place, external.is_some())];
-        let on_value = args[0] != NOTHING && !place.is_some_and(is_namespace_member);
         let mut spread = None;
         for argument in arguments {
             let value = self.read(*argument);
@@ -1910,7 +1875,11 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         let unknown = name.is_some() && named && receiver == "?" && !plain;
         let shape = CallShape {
             spread,
-            bare: creates || method.is_none() || (external.is_some() && !on_value),
+            bare: creates
+                || method.is_none()
+                || external
+                    .as_ref()
+                    .is_some_and(|external| !is_process_value_method(&external.name)),
             by_name: unknown,
             guessed,
             translated,

@@ -801,3 +801,129 @@ fn a_method_of_a_process_value_has_it_as_receiver() {
         assert_eq!(ask(text, given(), sink), [Some(argument)], "{text}");
     }
 }
+
+#[test]
+fn an_import_keeps_its_argument_numbers_under_any_name() {
+    let file = || FlowSink::model("file");
+    let call = FlowSink::call;
+    let cases = [
+        // A module, a class and a package group functions, whatever their name.
+        (
+            "import { promises } from \"node:fs\";",
+            "promises.readFile(input());",
+            file(),
+            0,
+        ),
+        (
+            "import { promises as fs } from \"node:fs\";",
+            "fs.readFile(input());",
+            file(),
+            0,
+        ),
+        (
+            "import * as fs from \"node:fs\";",
+            "fs.promises.readFile(input());",
+            file(),
+            0,
+        ),
+        (
+            "const fs = require(\"fs\").promises;",
+            "fs.readFile(input());",
+            file(),
+            0,
+        ),
+        (
+            "const { promises: files } = require(\"fs\");",
+            "files.readFile(input());",
+            file(),
+            0,
+        ),
+        (
+            "import { posix as paths } from \"node:path\";",
+            "paths.join(input());",
+            call("join"),
+            0,
+        ),
+        (
+            "import { URL as Link } from \"node:url\";",
+            "Link.canParse(input());",
+            call("canParse"),
+            0,
+        ),
+        (
+            "import { Buffer as bytes } from \"node:buffer\";",
+            "bytes.from(input());",
+            call("from"),
+            0,
+        ),
+        (
+            "import { client as env } from \"some-package\";",
+            "env.query(input());",
+            call("query"),
+            0,
+        ),
+        (
+            "import * as argv from \"some-package\";",
+            "argv.tool.run(input());",
+            call("run"),
+            0,
+        ),
+        (
+            "import * as tool from \"some-package\";",
+            "tool.env.run(input());",
+            call("run"),
+            0,
+        ),
+        // The values of the process are objects with methods.
+        (
+            "",
+            "globalThis.process.argv.slice(input());",
+            call("slice"),
+            1,
+        ),
+        (
+            "import { argv as given } from \"node:process\";",
+            "given.slice(input());",
+            call("slice"),
+            1,
+        ),
+        (
+            "import * as node from \"process\";",
+            "node.argv.slice(input());",
+            call("slice"),
+            1,
+        ),
+        (
+            "import Tool from \"node:process\";",
+            "Tool.env.NAME.concat(input());",
+            call("concat"),
+            1,
+        ),
+        (
+            "const { env: MAP } = require(\"process\");",
+            "MAP.NAME.concat(input());",
+            call("concat"),
+            1,
+        ),
+    ];
+    for (import, text, sink, argument) in cases {
+        let answer = ask(
+            &[("app.ts".to_string(), format!("{import}\n{HEAD}{text}\n"))],
+            FlowSource::call_result("input"),
+            sink,
+        );
+        let arguments: Vec<_> = answer.flows.iter().map(|flow| flow.sink_argument).collect();
+        assert_eq!(arguments, [Some(argument)], "{import} {text}");
+    }
+    // A module is no input of its own functions.
+    let answer = ask(
+        &[(
+            "app.ts".to_string(),
+            "import { promises as fs } from \"node:fs\";\nfs.readFile(\"fixed\", \"utf-8\");\n"
+                .to_string(),
+        )],
+        FlowSource::call_result("fs#promises"),
+        FlowSink::call("readFile"),
+    );
+    assert!(answer.flows.is_empty());
+}
