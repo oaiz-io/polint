@@ -1220,7 +1220,9 @@ fn a_function_is_found_by_each_of_its_names() {
             );
             let found = summary(&answer);
             let found = found.trim_end_matches(", open");
-            (found != *expected).then(|| format!("{name}: {found} in {files:?}"))
+            let text = files.iter().map(|(_, text)| text.as_str());
+            let text = text.collect::<Vec<_>>().join("---\n");
+            (found != *expected).then(|| format!("{name}: {found} in\n{text}"))
         })
         .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
