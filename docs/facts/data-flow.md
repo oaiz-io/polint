@@ -241,10 +241,13 @@ SARIF output renders as a code flow.
   have one known callee.
 - `SetupAware`: the same, but variable-type analysis found the one callee of a call.
 - `Conservative`: the value can reach the sink. The path passes a library function,
-  a call with several or no known callees, or a place another write can change: a
-  field, an element, a package or captured variable, a part cut out of a text or a
-  list. So can a path on which more was tracked than the value: long access paths are
-  cut, and what is read below the cut need not be it.
+  a call with several or no known callees, or a place another write can have changed:
+  a field, an element, a package or captured variable, the bytes of a text, any list,
+  or a part cut out of one. A built-in function that picks one of its arguments, such
+  as `min`, gives no more either. So does a path on which more was tracked than the
+  value: long access paths are cut, and what is read below the cut need not be it.
+  In Go a field is no such place while nothing else can write to it, see
+  [below](#how-go-is-analysed).
 - `Heuristic`: the path enters a function that a library function is assumed to call
   because it was given it.
 
@@ -317,9 +320,10 @@ Go used to follow looser rules. Now:
 
 - **More flows.** Values are followed through buffers and builders, package variables,
   any number of returning functions, and what the library calls back.
-- **Lower tiers.** A flow through a library function, a field, an element or a
-  package variable was often `Exact` and is `Conservative`. A rule that keeps only
-  `Exact` and `SetupAware` flows reports less, so check that filter.
+- **Lower tiers.** A flow through a library function, an element, bytes or a package
+  variable was often `Exact` and is `Conservative`, and so is one through most fields.
+  A rule that keeps only `Exact` and `SetupAware` flows reports less, so check that
+  filter.
 - **`is_complete()` says more.** It was true even when a value was lost. Now it is
   false when a value goes where the analysis does not follow it, which is so for most
   questions about a server. See [what it cannot promise](#what-a-complete-answer-means).
@@ -354,8 +358,8 @@ tracked value keeps it after it is overwritten, and a map's keys and values
 share one place. Such a flow is `Conservative`. A field stays certain only where
 nothing can change it: in a local variable whose address goes nowhere, or when no
 statement assigns the field once its object is made, no library function gets the
-object, and no pointer to it is converted to another type. The bytes of a text stay
-certain until something can write to them.
+object, and no pointer to it is converted to another type. A flow through bytes or
+another list is never more than `Conservative`.
 
 What `append` adds counts as written into the array of its first list too, and what a
 library function gives back shares memory with what it got, unless a table says that it
@@ -366,9 +370,17 @@ object (`fmt.Fprintf` calls the `Write` of its writer). The value is followed th
 as a `Heuristic` flow when the call shows which function or type it is. When it shows
 only an interface (an `io.Writer` parameter, an `any`), the answer has a
 `LeavesProgram` if such a method can keep the value or reach a sink of the question.
-The same holds for a method or function a template calls by name. A log line counts as
+The same holds for a method or function a template calls by name. What such a function
+returns goes where the table of the library function sends what it is given. Without a
+table it goes into the results of that call and the object it is a method of, and the
+answer has a `LeavesProgram`. A log line counts as
 arrived: a logger the program sets with `log.SetOutput` or `slog.SetDefault` is not
 followed. A function the program exports and also calls counts as called only there.
+
+A call of a function value enters every function the program is seen to store in its
+variable or field. Where something else can write there (through a pointer, a `select`, a
+converted struct), or nothing was seen to, a tracked value that goes into the call or
+that the function captured is a `LeavesProgram`.
 
 Questions are answered at rule time, a few seconds each on a program of hundreds of
 packages; each package has a step budget of two million facts per question and each

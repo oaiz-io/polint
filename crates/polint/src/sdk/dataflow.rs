@@ -229,7 +229,8 @@ pub enum FlowPrecision {
     SetupAware,
     /// The value can reach the sink. The path passes a library function, a call
     /// with several or no known callees, or a place that another write can
-    /// change: a field, an element, a package or captured variable.
+    /// have changed: most fields, an element, any list or bytes, a package or
+    /// captured variable.
     Conservative,
     /// The path enters a function that a library function is assumed to call,
     /// because it was given it, or starts at a TypeScript parameter that is a
