@@ -53,7 +53,7 @@ func pick(s string) string { p := P{a: s}; p.a = "x"; return p.a }
 func Run() {
 	Sink(pick(Input()))
 }
-=== a package variable a setter writes | reached | none
+=== a package variable a setter writes | reached | conservative
 var current string
 func set(s string)  { current = s }
 func show(s string) { Sink(s) }

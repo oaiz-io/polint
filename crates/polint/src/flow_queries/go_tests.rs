@@ -49,7 +49,6 @@ const WRONG: &[&str] = &[
     "a list of functions of which one cleans",
     "a value returned through twelve functions",
     "a helper that drops the value",
-    "a package variable a setter writes",
     "a field of an object a function returns",
     "a field of an inner object a function returns",
     "an object a constructor keeps",

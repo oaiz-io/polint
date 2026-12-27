@@ -5,7 +5,7 @@ use crate::analysis_neutral::taint::ir::{
 };
 use crate::analysis_neutral::taint::models::Target;
 use crate::analysis_neutral::taint::solver::{
-    Arguments, Exit, ExternalModels, Matcher, Query, SinkSpec, Solver, SourceSpec,
+    Arguments, ExternalModels, Matcher, Query, SinkSpec, Solver, SourceSpec,
 };
 
 /// Builds one body: named parameters first, then statements.
@@ -524,73 +524,6 @@ fn a_summary_read_before_its_cycle_finished_is_recomputed() {
     let output = run(&program, &query(named("token"), "sink", &[]));
     assert_eq!(output.flows.len(), 1);
     assert_eq!(output.summaries_recomputed, 1);
-}
-
-/// The eager pass summarizes every parameter of every body; a carrying helper's
-/// parameter reaches its result, a cleaning one's does not.
-#[test]
-fn precompute_summarizes_every_parameter() {
-    let mut carry = Body::new("app.carry", &["value"]);
-    carry.ret(&[s(0)]);
-    let mut clean = Body::new("app.clean", &["value"]);
-    clean.ret(&[Operand::Const(0)]);
-    clean.function.consts.push("safe".to_string());
-    let mut entry = Body::new("app.entry", &["token", "other"]);
-    let carried = entry.call("app.carry", &[s(0)]);
-    entry.ret(&[s(carried)]);
-    let program = program(vec![carry, clean, entry]);
-    let index = ProgramIndex::new(&program);
-    let models = ExternalModels::default();
-    let query = Query::default();
-    let order = [0, 1, 2];
-    let output = Solver::new(&program, &index, &models, &query).precompute(&order);
-    assert_eq!(output.summaries, 4);
-    let exits = |function: u32, param: u16| {
-        output.exits[&(
-            function,
-            crate::analysis_neutral::taint::solver::Entry::Param(
-                param,
-                crate::analysis_neutral::taint::path::Path::EMPTY,
-            ),
-        )]
-            .clone()
-    };
-    assert_eq!(exits(0, 0).len(), 1);
-    assert!(exits(1, 0).is_empty());
-    assert_eq!(exits(2, 0).len(), 1);
-    assert!(exits(2, 1).is_empty());
-}
-
-/// set(value) { current = value }; outer(value) { set(value) }: outside a strict
-/// program a callee's write of a global is an exit of its callers too.
-#[test]
-fn a_global_a_callee_writes_leaves_its_callers() {
-    let mut set = Body::new("app.set", &["value"]);
-    let current = set.slot();
-    set.function
-        .globals
-        .insert(current, "app.current".to_string());
-    set.push(StmtKind::Store {
-        target: s(current),
-        path: vec![Step::Deref],
-        value: s(0),
-    });
-    set.ret(&[]);
-    let mut outer = Body::new("app.outer", &["value"]);
-    outer.call("app.set", &[s(0)]);
-    outer.ret(&[]);
-    let program = program(vec![set, outer]);
-    let index = ProgramIndex::new(&program);
-    let models = ExternalModels::default();
-    let query = Query::default();
-    let output = Solver::new(&program, &index, &models, &query).precompute(&[0, 1]);
-    for ((function, _), exits) in &output.exits {
-        let written = exits
-            .iter()
-            .filter(|exit| matches!(exit, Exit::Global(..)))
-            .count();
-        assert_eq!(written, 1, "body {function}");
-    }
 }
 
 /// on(callback) with a closure literal: parameter 1 of the closure is its second.

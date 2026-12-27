@@ -399,16 +399,14 @@ struct Frame {
     /// A top frame's starting facts with their origins and the return depth
     /// they arrived at.
     start: Vec<(Fact, Origin, u32)>,
-    /// Where facts leave the body. In a strict program a callee's writes of
-    /// globals are not included.
+    /// Where facts leave the body, without its callees' writes of globals.
     exits: BTreeSet<Exit>,
     /// The exits that were not returned to the callers yet.
     fresh: Vec<Exit>,
     /// The source facts of a top frame.
     seeded: FxHashSet<Fact>,
-    /// The summaries a strict program's calls entered, each once, with the fact
-    /// first passed. A global they write reaches the global's users without
-    /// passing here.
+    /// The summaries the body's calls entered, each once, with the fact first
+    /// passed. A global they write reaches the global's users without passing here.
     entered: Vec<(SummaryKey, Fact)>,
     entered_keys: FxHashSet<SummaryKey>,
     /// The globals a callee wrote, with the fact passed to that callee.
@@ -426,9 +424,10 @@ struct Frame {
 
 struct Summary {
     frame: usize,
-    /// What its callers get. In a strict program the writes of globals are apart.
+    /// What its callers get. The writes of globals are apart: carried through the
+    /// callers they would multiply the work in a cycle of functions.
     exits: BTreeSet<Exit>,
-    /// The globals a strict program's body writes itself.
+    /// The globals the body writes itself.
     globals: BTreeSet<Exit>,
     done: bool,
     /// Whether a summary read it before its first computation finished (a
@@ -621,16 +620,6 @@ pub(crate) struct Flow {
     pub(crate) unknowns: BTreeSet<Unknown>,
 }
 
-/// The eager pass's result: every summary it computed, by (body, entry).
-#[derive(Debug, Default)]
-pub(crate) struct Precomputed {
-    pub(crate) exits: BTreeMap<(FnId, Entry), Vec<Exit>>,
-    pub(crate) summaries: usize,
-    pub(crate) recomputed: usize,
-    pub(crate) steps: u64,
-    pub(crate) unknowns: BTreeSet<Unknown>,
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct QueryOutput {
     pub(crate) flows: Vec<Flow>,
@@ -692,7 +681,7 @@ pub(crate) struct Solver<'p> {
     collected: FxHashSet<SummaryKey>,
     /// The batch of starting facts a traced top frame is closing.
     batch: u32,
-    /// Who uses which part of a value that many bodies get, in a strict program.
+    /// Who uses which part of a value that many bodies get.
     parts_used: FxHashMap<Shared, PartsUsed>,
     /// The facts on globals that every user of the global has.
     delivered: FxHashSet<(u32, Path)>,
@@ -1056,7 +1045,7 @@ impl<'p> Solver<'p> {
     fn users_of(&mut self, global: u32, path: &Path) -> Vec<(FnId, Slot)> {
         let users = &self.index.global_users[global as usize];
         let field = match path.steps() {
-            [Step::Deref, Step::Deref, Step::Field(field), ..] if self.program.strict => *field,
+            [Step::Deref, Step::Deref, Step::Field(field), ..] => *field,
             _ => return users.clone(),
         };
         let (program, index) = (self.program, self.index);
@@ -1076,7 +1065,7 @@ impl<'p> Solver<'p> {
     fn callers_of(&mut self, function: FnId, exit: Exit) -> Vec<(FnId, u32)> {
         let callers = &self.index.callers[function as usize];
         let field = match &exit {
-            Exit::Return(_, path) if self.program.strict => match path.steps() {
+            Exit::Return(_, path) => match path.steps() {
                 [Step::Deref, Step::Field(field), ..] => *field,
                 _ => return callers.clone(),
             },
@@ -1097,49 +1086,6 @@ impl<'p> Solver<'p> {
             .entry(Shared::Result(function))
             .or_insert_with(|| PartsUsed::new(uses));
         parts.of(field).map(|at| callers[at]).collect()
-    }
-
-    /// Computes, in `order`, every body's summary for each of its parameters as
-    /// a whole tainted value: the query-independent part of the analysis (which
-    /// results, pointer parameters, closure bindings and globals each parameter
-    /// reaches). `order` is bottom-up, so a body's callees are summarized before
-    /// it and a body waits on a summary only inside a cycle.
-    pub(crate) fn precompute(mut self, order: &[FnId]) -> Precomputed {
-        for function in order {
-            if self.deadline_passed {
-                break;
-            }
-            let params = self.program.function(*function).params.len();
-            for position in 0..params {
-                let entry = Entry::Param(position as u16, Path::EMPTY);
-                if !self.summaries.contains_key(&(*function, entry)) {
-                    let _ = self.summary_exits(*function, entry, None);
-                }
-            }
-        }
-        let mut precomputed = Precomputed::default();
-        for frame in &self.frames {
-            precomputed.unknowns.extend(frame.unknowns.iter().cloned());
-        }
-        for (unit, exhausted) in self.exhausted.iter().enumerate() {
-            if *exhausted {
-                precomputed
-                    .unknowns
-                    .insert(Unknown::UnitBudget(self.index.units[unit].clone()));
-            }
-        }
-        if self.deadline_passed {
-            precomputed.unknowns.insert(Unknown::Deadline);
-        }
-        precomputed.summaries = self.summaries.len();
-        precomputed.recomputed = self.summaries_recomputed;
-        precomputed.steps = self.steps;
-        precomputed.exits = self
-            .summaries
-            .iter()
-            .map(|(key, summary)| (*key, summary.exits.iter().copied().collect()))
-            .collect();
-        precomputed
     }
 
     /// The line where a top frame's exit goes to a caller the program does not show.
@@ -2032,17 +1978,11 @@ impl<'p> Solver<'p> {
                 heuristic: false,
             });
         }
-        if self.program.strict && self.frames[frame].entered_keys.insert(key) {
+        if self.frames[frame].entered_keys.insert(key) {
             self.frames[frame].entered.push((key, fact));
         }
         self.visits += exits.len() as u64;
         for exit in exits {
-            if let Exit::Global(..) = exit {
-                if self.frames[frame].leave(exit) {
-                    self.frames[frame].global_writes.insert(exit, fact);
-                }
-                continue;
-            }
             for out in self.exit_into_caller(caller, stmt, target, exit) {
                 derived.push((out, Origin::CallReturn { from: fact, stmt }));
             }
@@ -2394,13 +2334,10 @@ impl<'p> Solver<'p> {
         self.frames[frame].entered_keys = FxHashSet::default();
         self.frames[frame].fresh = Vec::new();
         self.frames[frame].global_writes = FxHashMap::default();
-        // A write of a global that travels through the callers multiplies the
-        // work in a cycle of functions. A Go answer depends on what is computed
-        // again when it does.
         let strict = self.program.strict;
         let (globals, exits): (BTreeSet<_>, BTreeSet<_>) = exits
             .into_iter()
-            .partition(|exit| strict && matches!(exit, Exit::Global(..)));
+            .partition(|exit| matches!(exit, Exit::Global(..)));
         let summary = self.summaries.get_mut(&key).expect("summary exists");
         summary.globals = globals;
         let first = !summary.done;
@@ -2975,7 +2912,7 @@ impl<'p> Solver<'p> {
                 .map(|slot| Fact::new(*slot, path))
                 // A body can use the global a callee wrote: its own slot then
                 // has the taint from the global, not the other way round.
-                .filter(|fact| !self.program.strict || self.holds(frame, *fact))
+                .filter(|fact| self.holds(frame, *fact))
                 .or_else(|| self.frames[frame].global_writes.get(&exit).copied()),
         }
     }
