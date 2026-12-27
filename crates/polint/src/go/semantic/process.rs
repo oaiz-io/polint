@@ -57,6 +57,14 @@ const EMBEDDED_GO_FRONTEND_FILES: &[(&str, &str)] = &[
         include_str!("../../go-sidecar/polint-go-frontend/internal/semantic/flow.go"),
     ),
     (
+        "internal/semantic/flow_callbacks.go",
+        include_str!("../../go-sidecar/polint-go-frontend/internal/semantic/flow_callbacks.go"),
+    ),
+    (
+        "internal/semantic/flow_certain.go",
+        include_str!("../../go-sidecar/polint-go-frontend/internal/semantic/flow_certain.go"),
+    ),
+    (
         "internal/semantic/route_models.json",
         include_str!("../../go-sidecar/polint-go-frontend/internal/semantic/route_models.json"),
     ),

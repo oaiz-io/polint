@@ -8,9 +8,9 @@ use crate::analysis_neutral::taint::solver::{
     Arguments, ExternalModels, Given, Matcher, Propagator, SinkSpec, SourceSpec, Taken,
 };
 
-/// Names functions: by qualified name (`os/exec.Command`), or as methods of
-/// named types (`receivers` with `methods`; a pointer receiver, an interface
-/// method and a generic instance all match).
+/// Names functions: by qualified name (`os/exec.Command`), as methods of named
+/// types (`receivers` with `methods`; a pointer receiver, an interface method and
+/// a generic instance all match), or all those of `packages`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 pub(crate) struct Target {
     #[serde(default)]
@@ -21,11 +21,18 @@ pub(crate) struct Target {
     pub(crate) receivers: Vec<String>,
     #[serde(default)]
     pub(crate) methods: Vec<String>,
+    #[serde(default)]
+    pub(crate) packages: Vec<String>,
 }
 
 impl Target {
     /// Whether it names a function.
     pub(crate) fn matches(&self, qualified: &str) -> bool {
+        if self.names_packages() {
+            let receiver = split_method(qualified).map_or(qualified, |(receiver, _)| receiver);
+            let package = package_of(receiver);
+            return self.packages.iter().any(|wanted| wanted == package);
+        }
         if let Some((receiver, method)) = split_method(qualified) {
             let receiver = strip_type_args(receiver);
             return self.methods.iter().any(|wanted| wanted == method)
@@ -35,8 +42,10 @@ impl Target {
         self.function.as_deref() == Some(name) || self.functions.iter().any(|wanted| wanted == name)
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.function.is_none() && self.functions.is_empty() && self.methods.is_empty()
+    /// Whether it names whole packages. What another table says of one function
+    /// there goes first.
+    pub(crate) fn names_packages(&self) -> bool {
+        !self.packages.is_empty()
     }
 }
 
@@ -47,6 +56,20 @@ fn split_method(qualified: &str) -> Option<(&str, &str)> {
     let receiver = rest[..close].trim_start_matches('*');
     let method = &rest[close + 2..];
     Some((receiver, method))
+}
+
+/// The package or module of a function or a type: what comes before the `#`, or
+/// before the first dot after the last slash.
+fn package_of(name: &str) -> &str {
+    if let Some((module, _)) = name.split_once('#') {
+        return module;
+    }
+    let name = strip_type_args(name);
+    let last = name.rfind('/').map_or(0, |slash| slash + 1);
+    match name[last..].find('.') {
+        Some(dot) => &name[..last + dot],
+        None => name,
+    }
 }
 
 /// A name without its generic type arguments (`pkg.F[int]` → `pkg.F`). In a name
@@ -75,6 +98,9 @@ pub(crate) struct SourceModel {
     /// The properties of such a parameter that are sources; none means all of it.
     #[serde(default)]
     pub(crate) fields: Vec<String>,
+    /// The result of the call holds nothing of its arguments.
+    #[serde(default)]
+    pub(crate) own_result: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -88,6 +114,9 @@ pub(crate) struct SinkModel {
     /// Every argument from this position on is a sink.
     #[serde(default)]
     pub(crate) arguments_from: Option<u16>,
+    /// The result of the call holds nothing of its arguments.
+    #[serde(default)]
+    pub(crate) own_result: Option<bool>,
 }
 
 /// Where a propagator takes taint from: an argument position, the receiver, or
@@ -110,7 +139,8 @@ impl PropagatorFrom {
     }
 }
 
-/// Where a propagator gives taint to: what an argument points to, or the result.
+/// Where a propagator gives taint to: what an argument points to, what all of
+/// them or the receiver do, or the result.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
 pub(crate) enum PropagatorTo {
@@ -132,8 +162,16 @@ pub(crate) struct PropagatorModel {
     #[serde(flatten)]
     pub(crate) target: Target,
     pub(crate) from: PropagatorFrom,
-    /// The argument whose pointee gets the taint, or `"result"`.
+    /// The argument whose pointee gets the taint, `"arguments"`, `"receiver"` or
+    /// `"result"`.
     pub(crate) to: PropagatorTo,
+    /// Which of several results it is.
+    #[serde(default)]
+    pub(crate) result: Option<u16>,
+    /// The result works on what it was made from, or is a part of it: what is
+    /// written to the result reaches the arguments and the receiver too.
+    #[serde(default)]
+    pub(crate) shares: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -225,7 +263,11 @@ impl Models {
                 .map(|model| Propagator {
                     callee: target(&model.target),
                     from: model.from.taken(),
-                    to: model.to.given(),
+                    to: match (model.to.given(), model.result) {
+                        (Given::Result, Some(position)) => Given::OneResult(position),
+                        (given, _) => given,
+                    },
+                    shares: model.shares,
                 })
                 .collect(),
             known: self
@@ -235,6 +277,15 @@ impl Models {
                 .chain(self.sinks.iter().map(|model| &model.target))
                 .map(target)
                 .collect(),
+            own_results: {
+                let sources = self.sources.iter().map(|it| (&it.target, it.own_result));
+                let sinks = self.sinks.iter().map(|it| (&it.target, it.own_result));
+                sources
+                    .chain(sinks)
+                    .filter(|(_, own)| *own == Some(true))
+                    .map(|(it, _)| target(it))
+                    .collect()
+            },
         }
     }
 }

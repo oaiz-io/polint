@@ -3,7 +3,7 @@
 //! solver reads. Rows are lowered as they are decoded, so a large program never
 //! holds its rows and its flow program at once.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
 use serde::Deserialize;
@@ -79,6 +79,7 @@ impl GoFlowProgramBuilder {
         let hasher = self.hasher?;
         let mut program = self.program;
         program.link();
+        expose_given_functions(&mut program);
         let digest = hasher
             .finalize()
             .iter()
@@ -189,6 +190,10 @@ struct GoFlowStmtFrame {
     sb: u32,
     #[serde(default)]
     eb: u32,
+    #[serde(default)]
+    x: bool,
+    #[serde(default)]
+    va: bool,
 }
 
 /// Adds one `flow_body` row's body to `program`. A row without a body, or one
@@ -240,7 +245,9 @@ fn lower_flow_body(program: &mut FlowProgram, row: &GoFlowRowFrame) {
         consts: body.consts.clone(),
         classes: body.classes.as_bytes().to_vec(),
         unsure: Unsure {
-            calls: call_shapes(&stmts),
+            may: uncertain_moves(&body.stmts),
+            text: plain_values(&body.classes),
+            calls: call_shapes(&body.stmts, &stmts),
             ..Unsure::default()
         },
         stmts,
@@ -251,10 +258,32 @@ fn lower_flow_body(program: &mut FlowProgram, row: &GoFlowRowFrame) {
     }
 }
 
+/// The stores and loads of memory that another store can come between.
+fn uncertain_moves(rows: &[GoFlowStmtFrame]) -> BTreeSet<u32> {
+    let uncertain = |row: &GoFlowStmtFrame| match row.o.as_str() {
+        "store" => !row.x,
+        "load" => matches!(row.s.as_str(), "*" | "[]") && !row.x,
+        _ => false,
+    };
+    let rows = rows.iter().enumerate();
+    rows.filter(|(_, row)| uncertain(row))
+        .map(|(at, _)| at as u32)
+        .collect()
+}
+
+/// The slots of text, number and boolean type.
+fn plain_values(classes: &str) -> BTreeSet<Slot> {
+    let classes = classes.bytes().enumerate();
+    classes
+        .filter(|(_, class)| matches!(class, b's' | b'n' | b'b'))
+        .map(|(slot, _)| slot as Slot)
+        .collect()
+}
+
 /// What is particular about a body's calls.
-fn call_shapes(stmts: &[Stmt]) -> BTreeMap<u32, CallShape> {
+fn call_shapes(rows: &[GoFlowStmtFrame], stmts: &[Stmt]) -> BTreeMap<u32, CallShape> {
     let mut shapes = BTreeMap::new();
-    for (at, stmt) in stmts.iter().enumerate() {
+    for (at, (row, stmt)) in rows.iter().zip(stmts).enumerate() {
         let StmtKind::Call {
             callees, interface, ..
         } = &stmt.kind
@@ -265,11 +294,12 @@ fn call_shapes(stmts: &[Stmt]) -> BTreeMap<u32, CallShape> {
             Callee::External(name) => has_receiver(name),
             Callee::Body(_) => false,
         });
-        if named || interface.as_deref().is_some_and(has_receiver) {
-            let shape = CallShape {
-                receiver: true,
-                ..CallShape::default()
-            };
+        let shape = CallShape {
+            receiver: named || interface.as_deref().is_some_and(has_receiver),
+            packed: row.va,
+            ..CallShape::default()
+        };
+        if shape != CallShape::default() {
             shapes.insert(at as u32, shape);
         }
     }
@@ -285,6 +315,32 @@ fn has_receiver(name: &str) -> bool {
         .strip_prefix('(')
         .and_then(|name| name.rsplit_once(")."));
     method.is_some_and(|(_, method)| !method.contains('$'))
+}
+
+/// A function the library is given returns to the library too, whoever else calls
+/// it.
+fn expose_given_functions(program: &mut FlowProgram) {
+    let mut given = BTreeSet::new();
+    for function in &program.functions {
+        for stmt in &function.stmts {
+            if let StmtKind::Call {
+                callees,
+                algorithm: Algorithm::Assumed,
+                ..
+            } = &stmt.kind
+            {
+                given.extend(callees.iter().filter_map(|callee| match callee {
+                    Callee::Body(id) => Some(*id),
+                    Callee::External(_) => None,
+                }));
+            }
+        }
+    }
+    for id in given {
+        let function = &mut program.functions[id as usize];
+        // A body that stands for the library's own calls belongs to no package.
+        function.unsure.exposed = !function.unit.is_empty();
+    }
 }
 
 /// Every slot a body names is below its slot count, and its classes, when
@@ -418,6 +474,7 @@ fn lower_stmt(program: &mut FlowProgram, raw: &GoFlowStmtFrame) -> Option<Stmt> 
                 "static" => Algorithm::Static,
                 "vta" => Algorithm::Vta,
                 "cha" => Algorithm::Cha,
+                "assumed" => Algorithm::Assumed,
                 _ => Algorithm::Unknown,
             },
             builtin: (!raw.builtin.is_empty()).then(|| raw.builtin.clone()),

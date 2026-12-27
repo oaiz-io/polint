@@ -4,7 +4,9 @@
 # is left out), a global by its own name (`fetch`, `console.log`). `receivers`
 # names a written type (`express#Request`), or `?` for an object whose type the
 # program does not show. A value read from a global or a module is named the
-# same way (`process.argv`). See `docs/facts/data-flow.md`.
+# same way (`process.argv`). What a source or a sink returns is a value of its own
+# (`own_result`): the text of a request, a child process. See
+# `docs/facts/data-flow.md`.
 
 # Data a client controls.
 
@@ -15,32 +17,38 @@ fields = [
     "query", "params", "body", "headers", "rawHeaders", "cookies", "signedCookies", "url",
     "originalUrl", "path", "hostname", "host", "ip", "file", "files",
 ]
+own_result = true
 
 [[source]]
 kind = "http_request"
 receivers = ["express#Request"]
 methods = ["get", "header", "param"]
+own_result = true
 
 [[source]]
 kind = "http_request"
 parameter_type = "http#IncomingMessage"
 fields = ["url", "headers", "rawHeaders"]
+own_result = true
 
 [[source]]
 kind = "http_request"
 parameter_type = "Request"
 fields = ["url", "headers", "body"]
+own_result = true
 
 [[source]]
 kind = "http_request"
 receivers = ["Request"]
 methods = ["json", "text", "formData", "arrayBuffer", "blob"]
+own_result = true
 
 # Input of the process.
 
 [[source]]
 kind = "process_input"
 functions = ["process.argv", "process.env", "process#argv", "process#env"]
+own_result = true
 
 # Runs a command.
 
@@ -48,6 +56,7 @@ functions = ["process.argv", "process.env", "process#argv", "process#env"]
 kind = "exec"
 functions = ["child_process#exec", "child_process#execSync"]
 arguments = [0]
+own_result = true
 
 [[sink]]
 kind = "exec"
@@ -56,6 +65,7 @@ functions = [
     "child_process#execFileSync",
 ]
 arguments = [0, 1]
+own_result = true
 
 # Runs text as code.
 
@@ -63,10 +73,12 @@ arguments = [0, 1]
 kind = "code"
 functions = ["eval", "vm#runInThisContext", "vm#runInNewContext", "vm#runInContext"]
 arguments = [0]
+own_result = true
 
 [[sink]]
 kind = "code"
 functions = ["Function"]
+own_result = true
 
 # Opens a path.
 
@@ -83,6 +95,7 @@ functions = [
     "fs#promises.readdir",
 ]
 arguments = [0]
+own_result = true
 
 # Requests an address.
 
@@ -90,10 +103,12 @@ arguments = [0]
 kind = "url"
 functions = ["fetch", "http#get", "http#request", "https#get", "https#request"]
 arguments = [0]
+own_result = true
 
 [[sink]]
 kind = "log"
 functions = ["console.log", "console.info", "console.warn", "console.error", "console.debug", "console.trace"]
+own_result = true
 
 # The result is a number or a boolean, never text.
 

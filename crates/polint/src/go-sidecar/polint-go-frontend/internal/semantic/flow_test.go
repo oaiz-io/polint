@@ -236,7 +236,8 @@ func TestFlowBodiesOnlyOnRequest(t *testing.T) {
 }
 
 // Each slot carries the kind of value its type holds, so a query can declare
-// contexts, booleans or numbers unable to carry what it tracks.
+// contexts, booleans or numbers unable to carry what it tracks, and the solver
+// knows what no callee can change.
 func TestFlowBodiesClassifySlotsByValueKind(t *testing.T) {
 	root := writeFixture(t, map[string]string{
 		"go.mod": "module example.test/kinds\n\ngo 1.24\n",
@@ -251,7 +252,7 @@ type level int
 
 func kinds(ctx context.Context, ok bool, n int, d time.Duration, l level, s string, p *int) {}
 
-func plain(s string) string { return s }
+func plain(p *int) *int { return p }
 `,
 	})
 	rows, err := Emit(Config{Root: root, ModuleRoots: []string{"."}, Patterns: []string{"./..."}, Dataflow: true})
@@ -270,8 +271,8 @@ func plain(s string) string { return s }
 	for _, slot := range kinds.Params {
 		got.WriteByte(kinds.Classes[slot])
 	}
-	if got.String() != "cbnnn.." {
-		t.Errorf("parameter classes = %q, want %q", got.String(), "cbnnn..")
+	if got.String() != "cbnnns." {
+		t.Errorf("parameter classes = %q, want %q", got.String(), "cbnnns.")
 	}
 	if plain := bodies["example.test/kinds.plain"]; plain == nil || plain.Classes != "" {
 		t.Errorf("a body without classed slots omits its classes: %+v", plain)
@@ -386,5 +387,143 @@ func viaMethod() { holder{}.method() }
 	}
 	if algorithms["example.test/values.viaVariable"] != "vta" || algorithms["example.test/values.direct"] != "static" {
 		t.Errorf("flow call algorithms: %v", algorithms)
+	}
+}
+
+// flowOf emits the flow bodies of a package `p` with the given source.
+func flowOf(t *testing.T, source string) map[string]*flowBody {
+	t.Helper()
+	root := writeFixture(t, map[string]string{
+		"go.mod": "module example.test/p\n\ngo 1.24\n",
+		"p.go":   "package p\n" + source,
+	})
+	rows, err := Emit(Config{Root: root, ModuleRoots: []string{"."}, Patterns: []string{"./..."}, Dataflow: true})
+	if err != nil {
+		t.Fatalf("Emit failed: %v", err)
+	}
+	bodies := make(map[string]*flowBody)
+	for _, row := range rowsOfKind(rows, "flow_body") {
+		bodies[strings.ReplaceAll(row["function"].(string), "example.test/p.", "")] = row["flow"].(*flowBody)
+	}
+	return bodies
+}
+
+// uncertain counts the stores and loads through an address that can move another
+// value than the one they name.
+func uncertain(body *flowBody) (count int) {
+	for _, stmt := range body.Stmts {
+		through := stmt.Op == "store" && stmt.Step == "" || stmt.Op == "load" && stmt.Step == "*"
+		if through && !stmt.Certain {
+			count++
+		}
+	}
+	return count
+}
+
+// A move through memory is certain when no other store can come between, and only
+// then.
+func TestFlowMovesThroughMemoryAreCertainOnlyWhenNothingCanChangeThem(t *testing.T) {
+	const kept = "type T struct{ v string }\nfunc use(*T) {}\n"
+	const changed = kept + "func (t *T) set(s string) { t.v = s }\n"
+	cases := []struct {
+		name, source string
+		certain      bool
+	}{
+		{"a field of a local", kept + "func f(s string) string { t := T{v: s}; return t.v }", true},
+		{"a field that is set twice", kept + "func f(s string) string { t := T{v: s}; t.v = \"\"; return t.v }", false},
+		{"a field set in a branch", kept + "func f(s string, b bool) string { t := T{}; if b { t.v = s }; return t.v }", false},
+		{"a field read before it is set", kept + "func f(s string) (r string) { t := T{}; r = t.v; t.v = s; return }", false},
+		{"a struct that is replaced", kept + "func f(s string) string { t := T{v: s}; p := &t; *p = T{}; return t.v }", false},
+		{"a new object that is passed on", kept + "func f(s string) *T { t := &T{v: s}; use(t); return t }", true},
+		{"a new object with a field that changes", changed + "func f(s string) *T { t := &T{v: s}; use(t); return t }", false},
+		{"a field that never changes", kept + "func f(t *T) string { return t.v }", true},
+		{"a field another function sets", changed + "func f(t *T) string { return t.v }", false},
+		{"a field whose struct is replaced", kept + "func f(t *T) string { return t.v }\nfunc g(t *T) { *t = T{} }", false},
+		{"a field whose address is passed on", kept + "func f(t *T) string { return t.v }\nfunc h(*string) {}\nfunc g(t *T) { h(&t.v) }", false},
+		{"a field the library can fill", "import \"encoding/json\"\n" + kept + "func f(t *T) string { return t.v }\nfunc g(t *T) { json.Unmarshal(nil, t) }", false},
+		{"a variable whose address is kept", "func f(s string) func() { t := s; r := &t; return func() { _ = *r } }", false},
+		{"a pointer to text", "func f(p *string) string { return *p }", false},
+	}
+	for _, c := range cases {
+		body := flowOf(t, c.source)["f"]
+		if body == nil {
+			t.Fatalf("%s: no body", c.name)
+		}
+		if got := uncertain(body) == 0; got != c.certain {
+			t.Errorf("%s: certain %v, want %v\n%s", c.name, got, c.certain, strings.Join(render(body), "\n"))
+		}
+	}
+}
+
+func TestFlowMovesOfACapturedVariableAreCertainUntilItChanges(t *testing.T) {
+	const source = `
+func reads(s string) func() string { x := s; return func() string { return x } }
+func writes(s string) func() string { x := s; return func() string { x = ""; return x } }
+func later(s string) (f func() string) { x := s; f = func() string { return x }; x = ""; return }
+`
+	bodies := flowOf(t, source)
+	for name, want := range map[string]bool{"reads$1": true, "writes$1": false, "later": false} {
+		if got := uncertain(bodies[name]) == 0; got != want {
+			t.Errorf("%s: certain %v, want %v", name, got, want)
+		}
+	}
+}
+
+// What a function without a body can call is written as calls after its own.
+func TestFlowBodiesCallWhatTheLibraryIsGiven(t *testing.T) {
+	const source = `
+import (
+	"fmt"
+	"io"
+	"slices"
+	"strings"
+)
+
+type log struct{ last []byte }
+
+func (l *log) Write(p []byte) (int, error) { l.last = p; return len(p), nil }
+func (l *log) Other()                      {}
+
+type plain struct{}
+
+func literal(l []string) { slices.IndexFunc(l, func(s string) bool { return s == "" }) }
+func param(l []string, f func(string) bool) { slices.IndexFunc(l, f) }
+func object(s string) { fmt.Fprint(&log{}, s) }
+func unknown(w io.Writer, s string) { fmt.Fprint(w, s) }
+func none(s string) { fmt.Println(plain{}, s) }
+func failed(err error, v any) { fmt.Println(err, v) }
+type failure struct{}
+func (failure) Error() string { return "" }
+func fails() error { return failure{} }
+func inside(s string) { fmt.Println([]any{s}, struct{ f failure }{}) }
+func sequence(s string) { for v := range strings.SplitSeq(s, ",") { _ = v } }
+`
+	bodies := flowOf(t, source)
+	assumed := func(name string) (calls []string) {
+		for _, stmt := range bodies[name].Stmts {
+			if stmt.Algorithm == "assumed" {
+				calls = append(calls, strings.Join(stmt.Callees, "|")+stmt.Iface)
+			}
+		}
+		return calls
+	}
+	for name, want := range map[string]string{
+		"literal":                            "example.test/p.literal$1",
+		"param":                              "a function given to the library",
+		"object":                             "library calls on *example.test/p.log as io.Writer",
+		"unknown":                            "library calls on io.Writer",
+		"none":                               "",
+		"failed":                             "library calls on error, " + unseenObject,
+		"inside":                             unseenObject,
+		"sequence":                           "example.test/p.sequence$1",
+		"library calls on *log as io.Writer": "(*example.test/p.log).Write",
+		"library calls on io.Writer":         "(*example.test/p.log).Write",
+	} {
+		if bodies[name] == nil {
+			t.Fatalf("no body %q", name)
+		}
+		if got := strings.Join(assumed(name), ", "); got != want {
+			t.Errorf("%s calls %q, want %q", name, got, want)
+		}
 	}
 }

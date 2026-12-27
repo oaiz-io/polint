@@ -6,20 +6,21 @@
 use std::path::Path;
 
 use crate::analysis_neutral::taint::models::{
-    Models, PropagatorFrom, PropagatorModel, SinkModel, SourceModel, Target,
+    Models, PropagatorModel, PropagatorTo, SinkModel, SourceModel, Target,
 };
+use crate::analysis_neutral::taint::solver::Given;
 use crate::diagnostics::{Diagnostic, TextRange};
 use crate::go::model_files::{ModelFile, model_files};
 
 /// The keys a table of each kind may have.
-const TARGET_KEYS: &[&str] = &["function", "functions", "receivers", "methods"];
-const SOURCE_KEYS: &[&str] = &["kind", "output", "argument", "parameter_type"];
+const TARGET_KEYS: &[&str] = &["function", "functions", "receivers", "methods", "packages"];
+const SOURCE_KEYS: &[&str] = &["kind", "output", "argument", "parameter_type", "own_result"];
 /// A key only a TypeScript source has.
 const FIELDS_KEY: &str = "fields";
 /// What the names of Go's tables start with.
 pub(crate) const GO_PREFIX: &str = "go_flow_";
-const SINK_KEYS: &[&str] = &["kind", "arguments", "arguments_from"];
-const PROPAGATOR_KEYS: &[&str] = &["from", "to"];
+const SINK_KEYS: &[&str] = &["kind", "arguments", "arguments_from", "own_result"];
+const PROPAGATOR_KEYS: &[&str] = &["from", "to", "result", "shares"];
 
 /// The built-in models and a repository's own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -78,6 +79,15 @@ pub(crate) fn load(root: &Path, built_in: &str, prefix: &str) -> FlowModels {
                     problems.push(format!("{name}: {key} {index}: {problem}"));
                 }
             }
+        }
+        // What a TypeScript source or sink returns is its own, unless its table says
+        // otherwise. For Go it holds what went in, as for every other function.
+        let own_result = Some(prefix != GO_PREFIX);
+        for source in &mut read.sources {
+            source.own_result = source.own_result.or(own_result);
+        }
+        for sink in &mut read.sinks {
+            sink.own_result = sink.own_result.or(own_result);
         }
         if read != Models::default() {
             digest_parts.push(name);
@@ -162,15 +172,9 @@ fn read_table(
             }
         }
         _ => {
-            let mut model: PropagatorModel = entry.clone().try_into().map_err(parse_error)?;
-            if prefix == GO_PREFIX {
-                // Go moves taint into an argument, and from one or the receiver.
-                if let Some(to) = table.get("to") {
-                    to.clone().try_into::<u16>().map_err(parse_error)?;
-                }
-                if let PropagatorFrom::Named(from) = &mut model.from {
-                    *from = "receiver".to_string();
-                }
+            let model: PropagatorModel = entry.clone().try_into().map_err(parse_error)?;
+            if model.result.is_some() && model.to != PropagatorTo::Named(Given::Result) {
+                return Err("`result` needs `to = \"result\"`".to_string());
             }
             check_target(&model.target)?;
             models.propagators.push(model);
@@ -179,8 +183,8 @@ fn read_table(
     Ok(())
 }
 
-/// A model names functions by `function`/`functions`, or by both `receivers`
-/// and `methods`, not by both forms.
+/// A model names functions by `function`/`functions`, by both `receivers` and
+/// `methods`, or by `packages`, in one of these forms.
 fn check_target(target: &Target) -> Result<(), String> {
     let names_functions = target
         .function
@@ -188,6 +192,14 @@ fn check_target(target: &Target) -> Result<(), String> {
         .is_some_and(|function| !function.trim().is_empty())
         || !target.functions.is_empty();
     let names_methods = !target.receivers.is_empty() && !target.methods.is_empty();
+    let has_other = names_functions || !target.receivers.is_empty() || !target.methods.is_empty();
+    if target.names_packages() {
+        return if has_other {
+            Err("`packages` names every function there, and goes with no other name".to_string())
+        } else {
+            Ok(())
+        };
+    }
     match (names_functions, names_methods) {
         (true, true) => Err(
             "name either a `function` (or `functions`) or `receivers` and `methods`, not both"

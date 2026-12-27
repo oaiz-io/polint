@@ -15,6 +15,7 @@ pub(crate) fn load_flow_models(root: &Path) -> FlowModels {
 #[cfg(test)]
 mod tests {
     use super::load_flow_models;
+    use crate::analysis_neutral::taint::solver::{Given, Taken};
 
     fn write(root: &std::path::Path, name: &str, text: &str) {
         let directory = root.join(".polint/models");
@@ -190,36 +191,103 @@ function = "a.Compare"
         );
     }
 
-    /// What only TypeScript tables can say means nothing in a Go table.
+    fn moves(root: &std::path::Path, function: &str) -> Vec<(Taken, Given)> {
+        let external = load_flow_models(root).models.external();
+        let named = external.propagators.iter();
+        named
+            .filter(|propagator| propagator.callee.matches(function))
+            .map(|propagator| (propagator.from, propagator.to))
+            .collect()
+    }
+
     #[test]
-    fn keys_and_values_of_typescript_tables_are_no_part_of_go_ones() {
+    fn a_propagator_moves_from_any_argument_into_a_result_a_receiver_or_the_arguments() {
+        let root = tempfile::tempdir().unwrap();
+        let table = |function: &str, keys: &str| {
+            format!("[[go_flow_propagator]]\nfunction = \"app.{function}\"\n{keys}\n")
+        };
+        write(
+            root.path(),
+            "moves.toml",
+            &[
+                table("F", "from = 0\nto = \"result\""),
+                table("G", "from = \"any\"\nto = 1"),
+                table("H", "from = \"receiver\"\nto = \"arguments\""),
+                table("I", "from = \"any\"\nto = \"receiver\"\nshares = true"),
+                table("J", "from = \"any\"\nto = \"result\"\nresult = 1"),
+            ]
+            .concat(),
+        );
+        let problems = load_flow_models(root.path()).problems;
+        assert!(problems.is_empty(), "{}", problems.join("; "));
+        for (function, expected) in [
+            ("app.F", (Taken::Argument(0), Given::Result)),
+            ("app.G", (Taken::Any, Given::Argument(1))),
+            ("app.H", (Taken::Receiver, Given::Arguments)),
+            ("app.I", (Taken::Any, Given::Receiver)),
+            ("app.J", (Taken::Any, Given::OneResult(1))),
+        ] {
+            assert_eq!(moves(root.path(), function), [expected], "{function}");
+        }
+    }
+
+    #[test]
+    fn a_table_of_packages_names_each_function_and_method_there() {
         let root = tempfile::tempdir().unwrap();
         write(
             root.path(),
-            "mark.toml",
+            "packages.toml",
+            "[[go_flow_propagator]]\npackages = [\"example.com/v2/text\"]\nfrom = \"any\"\n\
+             to = \"result\"\n",
+        );
+        for name in [
+            "example.com/v2/text.F",
+            "example.com/v2/text.G[a/b.T]",
+            "(*example.com/v2/text.T).M",
+            "(example.com/v2/text.Box[a/b.T]).M",
+        ] {
+            assert_eq!(moves(root.path(), name).len(), 1, "{name}");
+        }
+        for name in ["example.com/v2/text/sub.F", "example.com/v2.F", "text.F"] {
+            assert!(moves(root.path(), name).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn keys_that_do_not_fit_are_reported() {
+        let root = tempfile::tempdir().unwrap();
+        write(
+            root.path(),
+            "bad.toml",
             "[[go_flow_source]]\nkind = \"mark\"\nparameter_type = \"*app.Row\"\n\
              fields = [\"Key\"]\n\
-             [[go_flow_propagator]]\nfunction = \"app.F\"\nfrom = 0\nto = \"result\"\n\
-             [[go_flow_propagator]]\nfunction = \"app.G\"\nfrom = \"any\"\nto = 1\n",
+             [[go_flow_opaque]]\npackages = [\"app\"]\nfunction = \"app.F\"\n\
+             [[go_flow_propagator]]\nfunction = \"app.G\"\nfrom = 0\nto = 1\nresult = 1\n\
+             [[go_flow_propagator]]\nfunction = \"app.H\"\nfrom = 0\nto = \"nowhere\"\n",
         );
-        let loaded = load_flow_models(root.path());
-        assert!(loaded.models.sources_of_kind("mark").is_empty());
-        assert_eq!(loaded.problems.len(), 2, "{}", loaded.problems.join("; "));
-        let said = |text: &str| loaded.problems.iter().any(|problem| problem.contains(text));
+        let problems = load_flow_models(root.path()).problems;
+        assert_eq!(problems.len(), 4, "{}", problems.join("; "));
+        let said = |text: &str| problems.iter().any(|problem| problem.contains(text));
+        // What a Go parameter's type has below it is not listed yet.
         assert!(said("unknown field `fields`"));
-        assert!(said("expected u16"));
-        let external = loaded.models.external();
-        let added: Vec<_> = external
-            .propagators
-            .iter()
-            .filter(|propagator| {
-                propagator.callee.matches("app.F") || propagator.callee.matches("app.G")
-            })
-            .map(|propagator| propagator.from)
-            .collect();
-        assert_eq!(
-            added,
-            [crate::analysis_neutral::taint::solver::Taken::Receiver]
+        assert!(said("`packages` names every function there"));
+        assert!(said("`result` needs"));
+        assert!(said("go_flow_propagator 1"));
+    }
+
+    /// For Go a modelled source or sink gives back what went in, unless its table
+    /// says that the result is its own.
+    #[test]
+    fn a_result_is_the_functions_own_only_when_its_table_says_so() {
+        let root = tempfile::tempdir().unwrap();
+        write(
+            root.path(),
+            "own.toml",
+            "[[go_flow_sink]]\nkind = \"sql\"\nfunction = \"app.F\"\n\
+             [[go_flow_sink]]\nkind = \"sql\"\nfunction = \"app.G\"\nown_result = true\n",
         );
+        let external = load_flow_models(root.path()).models.external();
+        let own = |name: &str| external.own_results.iter().any(|it| it.matches(name));
+        assert_eq!((own("app.F"), own("app.G")), (false, true));
     }
 }

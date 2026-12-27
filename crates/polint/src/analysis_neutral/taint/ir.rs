@@ -76,6 +76,10 @@ pub(crate) enum Algorithm {
     Vta,
     /// Class-hierarchy analysis.
     Cha,
+    /// A function without a body is given it, and is assumed to call it. Without
+    /// a candidate, `interface` says what it can be: the name of a body that calls
+    /// them all, or a description.
+    Assumed,
     /// No candidate is known.
     Unknown,
 }
@@ -197,15 +201,16 @@ pub(crate) struct FlowFunction {
     /// `.` anything else); empty when every slot is `.`.
     pub(crate) classes: Vec<u8>,
     pub(crate) stmts: Vec<Stmt>,
-    /// What the frontend could not settle; empty for Go.
+    /// What the frontend could not settle.
     pub(crate) unsure: Unsure,
 }
 
-/// What a frontend without a full type checker leaves unsure about a body.
+/// What a frontend leaves unsure about a body.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Unsure {
-    /// Statements that may not move the value they name: a property write
-    /// another write replaces, or a call matched by its method's name.
+    /// Statements that may not move the value they name: a write another write can
+    /// replace, a read that can see another value, or a call matched by its
+    /// method's name.
     pub(crate) may: BTreeSet<u32>,
     /// Calls that may also reach a function that is not among their callees.
     pub(crate) open: BTreeSet<u32>,
@@ -251,6 +256,9 @@ pub(crate) struct CallShape {
     pub(crate) settled: bool,
     /// The result can be, or hold, a part of an argument.
     pub(crate) shares: bool,
+    /// The last argument is a list the compiler makes of the arguments written
+    /// there.
+    pub(crate) packed: bool,
 }
 
 /// Kinds of values a query can declare unable to carry what it tracks: a value
