@@ -230,7 +230,8 @@ pub(crate) fn request_to_sql(ctx: &mut RuleCtx<'_>, flow: DataFlow<'_>) -> RuleR
 A `Flow` has its `source` and `sink` (`FlowStep`: file, path, line, column,
 function), the `sink_argument` it reaches (the written position from 0; a
 method's receiver is 0 and moves the others up by one; in a variadic call each
-argument keeps its own position), its `steps` source to
+argument keeps its own position, but not where a variadic method is called through a
+variable that holds it, `add := list.add; add(a, b)`), its `steps` source to
 sink, its `precision` and its `unknowns`. `flow.diagnostic(rule_id, message)` reports at
 the sink with the path as structured evidence, one located step per edge, which
 SARIF output renders as a code flow.
@@ -268,7 +269,8 @@ and the [unknown values](#unknown-values). With any of them but `UnresolvedCall`
 #### Unknown values
 
 An answer without flows can mean that there is none, or that the value was lost. The
-answer says which:
+answer names the places where the analysis saw that it lost one. There are
+[cases it does not see](#what-a-complete-answer-means).
 
 - `LeavesProgram`: a tracked value entered a function without a body or a model, or
   left a function that code outside the program can call. An answer names the first
@@ -300,19 +302,39 @@ question is still open. A model of a library function settles its places.
 
 #### What a complete answer means
 
-`is_complete()` without a flow says: every place the value went to was followed, and
-none was the sink. It rests on what the analysis knows of the language and of the
-library, so it is not a proof. It does not hold where
+`is_complete()` without a flow says that no value was seen to go where the analysis
+does not follow it, and none was seen to reach the sink. It is not a proof. In Go these
+cases are known in which a flow is missing and the answer is complete all the same:
 
-- a table says too much of a library function. The built-in ones follow the
-  documentation and the source of the Go standard library, and a repository can write
-  its own.
-- the value goes to a sink of the question that keeps it, such as a database, and
-  comes back from there.
-- `unsafe`, assembly or `cgo` moves it.
+- **A value is decoded into a struct or list that holds a pointer to the target**, as
+  when the data comes in an envelope. Decoding straight into the target is followed.
 
-So a complete answer is good evidence that there is no flow, and not the one check a
-security policy should rest on.
+  ```go
+  var u user
+  env := struct{ Data any }{&u}
+  json.Unmarshal(body, &env)
+  run(u.Name) // not found, and not reported
+  ```
+- **A function writes to a variable it captured, and is called out of a list, map,
+  struct or channel**: a list of hooks, a table of handlers, a queue of jobs. Calling
+  the function itself, or passing it alone, is followed.
+
+  ```go
+  var name string
+  hooks := []func(){func() { name = input() }}
+  runAll(hooks) // for _, hook := range hooks { hook() }
+  run(name)     // not found, and not reported
+  ```
+- **The program reads back what the default logger wrote**, after `log.SetOutput` or
+  `slog.SetDefault`. A logger of its own is followed.
+
+An answer also rests on what the tables say of library functions, and a table can say
+too much. The built-in ones follow the documentation and the source of the Go standard
+library, and a repository can write its own. Nothing is said of a value that goes to a
+sink of the question that keeps it, such as a database, and comes back from there, or
+that `unsafe`, assembly or `cgo` moves.
+
+There can be other cases. Do not let a security policy rest on a complete answer alone.
 
 #### What changed for a Go rule
 
@@ -328,7 +350,9 @@ Go used to follow looser rules. Now:
   false when a value goes where the analysis does not follow it, which is so for most
   questions about a server. See [what it cannot promise](#what-a-complete-answer-means).
 - **A variadic argument has its position.** `call_argument("record", 0)` no longer gets
-  what is passed as the second argument of `record(items ...string)`.
+  what is passed as the second argument of `record(items ...string)`. A variadic
+  method that is called through a variable (`add := list.add`) is the exception: a
+  value in one of its arguments counts for every position.
 - A path no longer lists functions the compiler made, which have no line.
 
 ### How Go is analysed

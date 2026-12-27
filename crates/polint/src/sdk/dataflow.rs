@@ -390,12 +390,16 @@ pub struct FlowAnswer {
 
 impl FlowAnswer {
     /// Whether every scanned source language had a program, no budget, deadline
-    /// or call depth limit cut the search short, every tracked value was followed
-    /// to its end, and, for TypeScript and JavaScript, every sink gets only values
-    /// whose origin the program shows. Only then does an empty answer say that
-    /// there is no flow, as far as the tables of library functions are right: it is
-    /// evidence, not a proof. Most answers about a real server are not complete: its
-    /// values go into databases, clients and other libraries.
+    /// or call depth limit cut the search short, no tracked value was seen to go
+    /// where it is not followed, and, for TypeScript and JavaScript, every sink gets
+    /// only values whose origin the program shows. Most answers about a real server
+    /// are not complete: its values go into databases, clients and other libraries.
+    ///
+    /// A complete answer without a flow is evidence, not a proof. In Go it can miss a
+    /// value that is decoded into a struct or list holding a pointer to the target, a
+    /// write to a captured variable by a function that is called out of a list, map,
+    /// struct or channel, and what the default logger writes after `log.SetOutput` or
+    /// `slog.SetDefault`. A table of library functions can be wrong, too.
     pub fn is_complete(&self) -> bool {
         !self.unknowns.iter().any(|unknown| {
             matches!(
