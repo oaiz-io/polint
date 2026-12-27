@@ -75,6 +75,9 @@ struct Lowering<'db> {
     program: FlowProgram,
     /// Each function's name in the flow program.
     names: HashMap<FunctionId, String>,
+    /// The written name of each function whose name in the flow program also
+    /// says where it is, because the file has another one of that name.
+    written_names: HashMap<String, String>,
     by_span: HashMap<(FileId, Bytes), FunctionId>,
     /// The call graph's rows for each call, by where the call is written.
     edges: HashMap<(FileId, Bytes, FunctionId), Vec<&'db RefinedCallEdgeFact>>,
@@ -94,6 +97,7 @@ struct Lowering<'db> {
     reads: Vec<PropertyRead>,
     writes: Vec<PropertyWrite>,
     lengths: Vec<(FnId, Length)>,
+    created: Vec<(FnId, Created)>,
     /// Properties some statement assigns, so a read may see the new value.
     assigned: BTreeSet<Sym>,
     /// Each class's methods, by the class's name.
@@ -147,6 +151,9 @@ struct PropertyRead {
 /// A read of `length`: the object, a slot for what it refers to, the result.
 type Length = (Operand, Slot, Slot, Pos);
 
+/// An object `new` creates, and the class or function it is created with.
+type Created = (Slot, Operand, Pos);
+
 struct PropertyWrite {
     function: FnId,
     base: Operand,
@@ -193,6 +200,7 @@ impl<'db> Lowering<'db> {
         let mut names = HashMap::new();
         let mut by_span = HashMap::new();
         let mut taken = BTreeSet::new();
+        let mut written_names = HashMap::new();
         for function in db.functions() {
             if !function.language.is_ts_family() {
                 continue;
@@ -205,11 +213,14 @@ impl<'db> Lowering<'db> {
             } else {
                 &function.name
             };
-            let mut name = format!("{path}#{short}");
-            if taken.contains(&name) {
+            let written = format!("{path}#{short}");
+            let mut name = written.clone();
+            while !taken.insert(name.clone()) {
                 name = format!("{name}@{}", function.span.start_byte);
             }
-            taken.insert(name.clone());
+            if name != written {
+                written_names.insert(name.clone(), written);
+            }
             names.insert(function.id, name);
             by_span
                 .entry((
@@ -331,6 +342,7 @@ impl<'db> Lowering<'db> {
         Lowering {
             program,
             names,
+            written_names,
             by_span,
             edges,
             requests,
@@ -344,10 +356,16 @@ impl<'db> Lowering<'db> {
             reads: Vec::new(),
             writes: Vec::new(),
             lengths: Vec::new(),
+            created: Vec::new(),
             assigned: BTreeSet::new(),
             methods: BTreeMap::new(),
             unread: Vec::new(),
         }
+    }
+
+    /// A function's name without what tells it from others of that name.
+    fn written_name<'n>(&'n self, name: &'n str) -> &'n str {
+        self.written_names.get(name).map_or(name, String::as_str)
     }
 
     /// Reports the parts of a file no body holds: what did not parse, and the
@@ -393,6 +411,7 @@ impl<'db> Lowering<'db> {
     fn finish(mut self) -> TsFlowProgram {
         self.mark_unwritten();
         self.read_lengths();
+        self.name_constructors();
         self.call_accessors();
         self.program.link();
         let index = ProgramIndex::new(&self.program);
@@ -423,6 +442,24 @@ impl<'db> Lowering<'db> {
                 let kind = StmtKind::Load { dst, base, step };
                 function.stmts.push(Stmt { kind, pos });
             }
+        }
+    }
+
+    /// An object's `constructor` is its class. Only a program that reads one by
+    /// that name needs it.
+    fn name_constructors(&mut self) {
+        let Some(constructor) = self.program.known_symbol("constructor") else {
+            return;
+        };
+        for (function, (object, class, pos)) in std::mem::take(&mut self.created) {
+            let function = &mut self.program.functions[function as usize];
+            function.unsure.may.insert(function.stmts.len() as u32);
+            let kind = StmtKind::Store {
+                target: Operand::Slot(object),
+                path: vec![Step::Deref, Step::Field(constructor)],
+                value: class,
+            };
+            function.stmts.push(Stmt { kind, pos });
         }
     }
 

@@ -1,8 +1,8 @@
 mod control;
 
 use super::values::{
-    FileSyntax, ITERATED, NAMES, Role, SPREAD, SPREAD_ARGUMENT, ValueMir, assigns, hoisted_names,
-    property_name, read_syntax,
+    FileSyntax, INHERITED, ITERATED, NAMES, Role, SPREAD, SPREAD_ARGUMENT, ValueMir, assigns,
+    hoisted_names, property_name, read_syntax,
 };
 use control::{Control, Label, Step};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2281,12 +2281,12 @@ impl<'source> FunctionLowering<'source> {
                 }
             }
             Statement::ClassDeclaration(class) => {
-                self.lower_class_definition(interner, class, places, operations, unsupported);
+                self.lower_class_declaration(interner, class, places, operations, unsupported);
             }
             // Exported declarations execute the same initializers as local ones.
             Statement::ExportNamedDeclaration(export) => {
                 if let Some(Declaration::ClassDeclaration(class)) = &export.declaration {
-                    self.lower_class_definition(interner, class, places, operations, unsupported);
+                    self.lower_class_declaration(interner, class, places, operations, unsupported);
                 } else if let Some(Declaration::VariableDeclaration(variable)) = &export.declaration
                 {
                     for declarator in &variable.declarations {
@@ -2302,7 +2302,7 @@ impl<'source> FunctionLowering<'source> {
             }
             Statement::ExportDefaultDeclaration(export) => {
                 if let ExportDefaultDeclarationKind::ClassDeclaration(class) = &export.declaration {
-                    self.lower_class_definition(interner, class, places, operations, unsupported);
+                    self.lower_class_declaration(interner, class, places, operations, unsupported);
                 } else if let Some(expression) = export.declaration.as_expression()
                     && let Some(shape) = self.lower_expression(
                         interner,
@@ -3751,6 +3751,7 @@ impl<'source> FunctionLowering<'source> {
         }
     }
 
+    /// Evaluates what a class definition runs, and gives the class it extends.
     fn lower_class_definition(
         &mut self,
         interner: &crate::internal_core::StableKeyInterner,
@@ -3758,9 +3759,9 @@ impl<'source> FunctionLowering<'source> {
         places: &mut PlaceTableBuilder,
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
-    ) {
+    ) -> Option<PlaceShape> {
         if class.declare {
-            return;
+            return None;
         }
 
         // Collect expressions in standard order. A stable sort by phase
@@ -3844,6 +3845,7 @@ impl<'source> FunctionLowering<'source> {
             boundaries = self.alternate_order(order);
         }
 
+        let mut parent = None;
         for index in 0..=steps.len() {
             let step = steps.get(index);
             let span = match step {
@@ -3876,7 +3878,15 @@ impl<'source> FunctionLowering<'source> {
                     );
                     done
                 });
-                self.lower_expression(interner, expr, places, operations, unsupported, false);
+                let value =
+                    self.lower_expression(interner, expr, places, operations, unsupported, false);
+                if class
+                    .super_class
+                    .as_ref()
+                    .is_some_and(|extended| extended.span() == expr.span())
+                {
+                    parent = value;
+                }
                 if let Some(done) = skip {
                     self.step(interner, operations, span, Step::Label(done));
                 }
@@ -3889,6 +3899,53 @@ impl<'source> FunctionLowering<'source> {
                 self.implicit_throw(interner, operations, span);
             }
         }
+        parent
+    }
+
+    /// A class declaration. Its value exists from the start of its block.
+    fn lower_class_declaration(
+        &mut self,
+        interner: &crate::internal_core::StableKeyInterner,
+        class: &Class<'_>,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        unsupported: &mut Vec<UnsupportedDraft>,
+    ) {
+        let parent = self.lower_class_definition(interner, class, places, operations, unsupported);
+        if self.values && class.super_class.is_some() {
+            let name = class.id.as_ref().map_or("default", |id| id.name.as_str());
+            let declared = self.lower_identifier(name, places, false);
+            self.inherit(
+                interner,
+                class,
+                declared.as_ref(),
+                parent,
+                places,
+                operations,
+            );
+        }
+    }
+
+    /// Reading a property a class does not have itself reads its parent's.
+    fn inherit(
+        &self,
+        interner: &crate::internal_core::StableKeyInterner,
+        class: &Class<'_>,
+        value: Option<&PlaceShape>,
+        parent: Option<PlaceShape>,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+    ) {
+        if let Some(inherited) = self.part(places, value, index_unknown(INHERITED)) {
+            self.push_assign(
+                interner,
+                operations,
+                class.body.span,
+                inherited.key,
+                moved(parent.as_ref(), "parent class"),
+                AssignMode::Overwrite,
+            );
+        }
     }
 
     fn lower_class_expression(
@@ -3899,7 +3956,7 @@ impl<'source> FunctionLowering<'source> {
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
     ) -> Option<PlaceShape> {
-        self.lower_class_definition(interner, class, places, operations, unsupported);
+        let parent = self.lower_class_definition(interner, class, places, operations, unsupported);
         let constructor = self.temporary_shape_typed(
             places,
             class.span,
@@ -3920,6 +3977,16 @@ impl<'source> FunctionLowering<'source> {
             value,
             AssignMode::Overwrite,
         );
+        if self.values && class.super_class.is_some() {
+            self.inherit(
+                interner,
+                class,
+                Some(&constructor),
+                parent,
+                places,
+                operations,
+            );
+        }
         Some(constructor)
     }
 

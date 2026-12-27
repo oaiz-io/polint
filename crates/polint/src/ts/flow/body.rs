@@ -3,8 +3,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::definitions::{Blocks, Definitions, Reaching, Var};
-use super::{Import, Length, Lowering, Module, PropertyRead, PropertyWrite};
-use crate::analysis_api::SourceFile;
+use super::{Created, Import, Length, Lowering, Module, PropertyRead, PropertyWrite};
+use crate::analysis_api::{ANONYMOUS_CALLABLE_PREFIX, SourceFile};
 use crate::analysis_neutral::calls::facts::{CallTargetStatus, ClaimTier};
 use crate::analysis_neutral::ids::{CallSiteId, MirOpId, PlaceId};
 use crate::analysis_neutral::mir_body::{MirBlock, MirBody, MirTerminatorKind, SuspendKind};
@@ -19,7 +19,8 @@ use crate::analysis_neutral::taint::ir::{
 use crate::internal_core::{FileId, Span};
 use crate::ts::constraints::platform::{self, Invocation, Method, Operation};
 use crate::ts::mir::{
-    BodyShape, Bytes, ClassShape, ITERATED, NAMES, Role, SPREAD, SPREAD_ARGUMENT, ValueMir,
+    BodyShape, Bytes, ClassShape, INHERITED, ITERATED, NAMES, Role, SPREAD, SPREAD_ARGUMENT,
+    ValueMir,
 };
 
 /// Written values that carry nothing a source could have put there.
@@ -75,6 +76,9 @@ struct File<'a, 'db> {
     /// By body, in the order of the lowered bodies.
     shapes: Vec<BodyShape>,
     names: Vec<String>,
+    /// The name each body is written with, when its name in the flow
+    /// program is another one.
+    written_names: Vec<Option<String>>,
     parents: Vec<Option<usize>>,
     /// The module's own body: the one no other surrounds.
     module: Option<usize>,
@@ -171,6 +175,21 @@ impl<'a, 'db> File<'a, 'db> {
                 name
             });
         }
+        let written_names = (0..names.len())
+            .map(|at| {
+                let name = &names[at];
+                let known = lowering.written_name(name);
+                let helper = mir.helpers.contains(&bodies[at].id);
+                let written = shapes[at].name.as_ref().filter(|_| {
+                    // The function facts name most of them, a method with its class.
+                    helper || known.contains(ANONYMOUS_CALLABLE_PREFIX)
+                });
+                match written {
+                    Some(written) => Some(format!("{}#{written}", source.relative_path)),
+                    None => (known != name).then(|| known.to_string()),
+                }
+            })
+            .collect();
         let mut file = File {
             id: source.id,
             path: &source.relative_path,
@@ -186,6 +205,7 @@ impl<'a, 'db> File<'a, 'db> {
             declared: vec![HashSet::new(); bodies.len()],
             shapes,
             names,
+            written_names,
             captured: HashSet::new(),
             shared: HashSet::new(),
             imports: HashMap::new(),
@@ -535,6 +555,7 @@ impl<'a, 'db> File<'a, 'db> {
         }
         let span = source.span_from_byte_range(class.0 as usize, class.1 as usize);
         let mut function = FlowFunction {
+            written_name: lowering.written_names.get(&name).cloned(),
             name,
             unit: self.path.to_string(),
             file: self.path.to_string(),
@@ -589,14 +610,14 @@ impl<'a, 'db> File<'a, 'db> {
 
     fn parent_class(&self, lowering: &Lowering<'_>, shape: &ClassShape) -> Option<String> {
         // Only a parent the file declares once is known by its name.
-        let parent = shape.parent.as_deref()?;
+        let parent = format!("{}#{}", self.path, shape.parent.as_deref()?);
         let mut found = self
             .mir
             .syntax
             .classes
             .keys()
             .filter_map(|class| self.class_name(lowering, *class))
-            .filter(|name| name.split_once('#').is_some_and(|(_, name)| name == parent));
+            .filter(|name| lowering.written_name(name) == parent);
         let name = found.next()?;
         found.next().is_none().then_some(name)
     }
@@ -751,6 +772,7 @@ struct Body<'l, 'db, 'a> {
     reads: Vec<PropertyRead>,
     writes: Vec<PropertyWrite>,
     lengths: Vec<Length>,
+    created: Vec<Created>,
     /// Writes to the prototype every object of a class reads from.
     prototypes: BTreeSet<(u32, String)>,
     this: Slot,
@@ -800,6 +822,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         let mut this = Body {
             out: FlowFunction {
                 name: file.names[at].clone(),
+                written_name: file.written_names[at].clone(),
                 unit: file.path.to_string(),
                 file: file.path.to_string(),
                 results: 1,
@@ -817,6 +840,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             reads: Vec::new(),
             writes: Vec::new(),
             lengths: Vec::new(),
+            created: Vec::new(),
             prototypes: BTreeSet::new(),
             this: 0,
             arguments: None,
@@ -1039,6 +1063,9 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         self.lowering
             .lengths
             .extend(self.lengths.into_iter().map(|length| (id, length)));
+        self.lowering
+            .created
+            .extend(self.created.into_iter().map(|created| (id, created)));
         self.lowering
             .reads
             .extend(self.reads.into_iter().map(|read| PropertyRead {
@@ -1566,6 +1593,12 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             self.write_root(&place.root, None, value);
             return;
         }
+        if matches!(last, PlaceProjection::IndexUnknown { evidence } if evidence == INHERITED) {
+            let class = self.read_part(place, before.len());
+            let inherited = self.load(value, Step::Deref);
+            self.put(class, vec![Step::Deref], inherited);
+            return;
+        }
         let prototype = |projection: Option<&PlaceProjection>| matches!(projection, Some(PlaceProjection::Property(name)) if name == "prototype");
         if (prototype(before.last()) || prototype(Some(last)))
             && !value
@@ -1813,6 +1846,12 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             let object = self.slot();
             self.push(StmtKind::Alloc { dst: object });
             args[0] = Operand::Slot(object);
+            if external.is_none()
+                && let Some(class) = place
+            {
+                let class = self.read_part(class, class.projections.len());
+                self.created.push((object, class, self.pos));
+            }
             self.copy(dst, Operand::Slot(object));
         }
         let mut targets = self.targets(operation, external.is_some());
@@ -2111,7 +2150,9 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         }
         let mut results = Vec::new();
         for call in &model.calls {
-            let mut given = vec![NOTHING];
+            let this = call.this.as_deref();
+            let this = this.map_or(NOTHING, |this| self.token(this, args, &results, dst));
+            let mut given = vec![this];
             for argument in &call.args {
                 given.push(self.token(argument, args, &results, dst));
             }

@@ -632,3 +632,50 @@ fn a_model_that_names_a_generic_instance_matches_no_call() {
     assert!(!target("app.Identity[string]").matches("app.Identity[string]", false));
     assert!(target("app/[id]/route.ts#GET").matches("app/[id]/route.ts#GET", true));
 }
+
+/// `p := Get(); Put(p); return *p`, where `Put` writes the mark through its
+/// parameter: a write below what another call returned.
+#[test]
+fn a_write_through_a_parameter_reaches_what_another_call_returned() {
+    let mut input = Body::new("app.Input", &[]);
+    input.ret(&[Operand::Const(0)]);
+    let mut get = Body::new("app.Get", &[]);
+    let made = get.slot();
+    get.push(StmtKind::Alloc { dst: made });
+    get.ret(&[s(made)]);
+    let mut put = Body::new("app.Put", &["p"]);
+    let mark = put.call("app.Input", &[]);
+    put.push(StmtKind::Store {
+        target: s(0),
+        path: vec![Step::Deref],
+        value: s(mark),
+    });
+    put.ret(&[]);
+    let mut run_body = Body::new("app.Run", &[]);
+    let pointer = run_body.call("app.Get", &[]);
+    run_body.call("app.Put", &[s(pointer)]);
+    let value = run_body.slot();
+    run_body.push(StmtKind::Load {
+        dst: value,
+        base: s(pointer),
+        step: Step::Deref,
+    });
+    run_body.ret(&[s(value)]);
+    let program = program(vec![input, get, put, run_body]);
+    let query = Query {
+        sources: vec![SourceSpec::CallResult {
+            callee: Matcher::name("Input"),
+            result: None,
+        }],
+        sinks: vec![SinkSpec::Return],
+        ..Query::default()
+    };
+    let output = run(&program, &query);
+    let sinks: Vec<&str> = output
+        .flows
+        .iter()
+        .map(|flow| program.function(flow.sink_function).name.as_str())
+        .collect();
+    assert_eq!(sinks, ["app.Run"]);
+    assert!(output.unknowns.is_empty());
+}

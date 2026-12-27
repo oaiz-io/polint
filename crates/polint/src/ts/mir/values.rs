@@ -5,14 +5,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use oxc_ast::ast::{
-    ArrowFunctionExpression, AssignmentExpression, CallExpression, Class, ClassElement, Expression,
-    FormalParameters, Function, IdentifierReference, ImportExpression, MethodDefinitionKind,
-    NewExpression, ObjectProperty, Program, PropertyKey, PropertyKind, Statement, TSType,
-    TSTypeName, TaggedTemplateExpression, UpdateExpression, VariableDeclaration,
+    ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, CallExpression, Class,
+    ClassElement, Expression, FormalParameters, Function, IdentifierReference, ImportExpression,
+    MethodDefinitionKind, NewExpression, ObjectProperty, Program, PropertyKey, PropertyKind,
+    Statement, TSType, TSTypeName, TaggedTemplateExpression, UpdateExpression, VariableDeclaration,
+    VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::ScopeFlags;
-use oxc_span::Span;
+use oxc_span::{GetSpan, Span};
 
 use super::lower::{call_site_for_span, property_init_function_span};
 use super::plain::plain_receivers;
@@ -32,6 +33,8 @@ pub(crate) const SPREAD_ARGUMENT: &str = "spread argument";
 pub(crate) const NAMES: &str = "property name";
 /// The projection of an iterable that stands for each value it yields.
 pub(crate) const ITERATED: &str = "iterator element";
+/// The projection of a class that stands for what it inherits from its parent.
+pub(crate) const INHERITED: &str = "inherited properties";
 
 /// A source span as byte offsets, the key bodies are found by.
 pub(crate) type Bytes = (u32, u32);
@@ -61,6 +64,9 @@ pub(crate) struct BodyShape {
     /// The function has a rest parameter, after every declared one.
     pub(crate) rest: bool,
     pub(crate) role: Role,
+    /// The function's own name, or that of the variable or property it is
+    /// written as the value of.
+    pub(crate) name: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -106,6 +112,7 @@ pub(super) fn read_syntax(program: &Program<'_>, source: &str) -> FileSyntax {
         source,
         out: FileSyntax::default(),
         key: None,
+        name: None,
         functions: Vec::new(),
     };
     reader.visit_program(program);
@@ -118,6 +125,8 @@ struct Reader<'s> {
     out: FileSyntax,
     /// The span and role of the member whose function is visited next.
     key: Option<(Span, Role)>,
+    /// The function that is the value of a variable or property, with its name.
+    name: Option<(Span, String)>,
     /// The enclosing functions, outermost first.
     functions: Vec<Bytes>,
 }
@@ -153,12 +162,25 @@ impl Reader<'_> {
                 .collect()
         });
         self.functions.push(bytes(key));
+        let name = self.name.take().filter(|(value, _)| *value == span);
         let shape = self.out.bodies.entry(bytes(key)).or_default();
         shape.scope = bytes(span);
         shape.role = role;
+        shape.name = name.map(|(_, name)| name);
         shape.parameters = types;
         shape.rest = parameters.is_some_and(|parameters| parameters.rest.is_some());
         shape
+    }
+
+    /// Notes the name a function gets from what it is the value of.
+    fn value_of(&mut self, name: Option<String>, value: &Expression<'_>) {
+        let value = value.get_inner_expression();
+        if matches!(
+            value,
+            Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_)
+        ) {
+            self.name = name.map(|name| (value.span(), name));
+        }
     }
 
     fn call(&mut self, span: Span) -> CallSiteId {
@@ -188,6 +210,9 @@ impl<'a> Visit<'a> for Reader<'_> {
             return;
         }
         let shape = self.enter(function.span, Some(&function.params));
+        if let Some(id) = &function.id {
+            shape.name.get_or_insert_with(|| id.name.to_string());
+        }
         shape.asynchronous = function.r#async;
         shape.generator = function.generator;
         walk::walk_function(self, function, flags);
@@ -200,6 +225,27 @@ impl<'a> Visit<'a> for Reader<'_> {
         shape.asynchronous = function.r#async;
         walk::walk_arrow_function_expression(self, function);
         self.functions.pop();
+    }
+
+    fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+        if let Some(value) = &declarator.init {
+            let name = declarator.id.get_identifier_name();
+            self.value_of(name.map(|name| name.to_string()), value);
+        }
+        walk::walk_variable_declarator(self, declarator);
+    }
+
+    fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
+        self.visit_assignment_target(&assignment.left);
+        let name = match &assignment.left {
+            AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.to_string()),
+            AssignmentTarget::StaticMemberExpression(member) => {
+                Some(member.property.name.to_string())
+            }
+            _ => None,
+        };
+        self.value_of(name, &assignment.right);
+        self.visit_expression(&assignment.right);
     }
 
     fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
@@ -220,10 +266,13 @@ impl<'a> Visit<'a> for Reader<'_> {
                 self.visit_property_key(&property.key);
                 self.key = key;
             }
+            self.value_of(name(), &property.value);
             self.visit_expression(&property.value);
             return;
         }
-        walk::walk_object_property(self, property);
+        self.visit_property_key(&property.key);
+        self.value_of(name(), &property.value);
+        self.visit_expression(&property.value);
     }
 
     fn visit_class(&mut self, class: &Class<'a>) {
@@ -294,6 +343,7 @@ impl<'a> Visit<'a> for Reader<'_> {
                         Role::Field(property_name(&property.key, property.computed)),
                     ));
                     self.enter(span, None);
+                    self.value_of(property_name(&property.key, property.computed), value);
                     self.visit_expression(value);
                     self.functions.pop();
                 }

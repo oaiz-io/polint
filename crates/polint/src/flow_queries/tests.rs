@@ -927,3 +927,115 @@ fn an_import_keeps_its_argument_numbers_under_any_name() {
     );
     assert!(answer.flows.is_empty());
 }
+
+#[test]
+fn a_name_finds_every_function_written_with_it() {
+    let flows = |text: &str, source: &str, sink: FlowSink| {
+        let files = [("app.ts".to_string(), text.to_string())];
+        ask(&files, FlowSource::call_result(source), sink)
+            .flows
+            .len()
+    };
+    let exec = || FlowSink::model("exec");
+    let import = "import { exec } from \"child_process\";\n";
+    for text in [
+        "function input() { return \"\"; }\n\
+         function run() { function input() { return \"x\"; } exec(input()); }\nrun();\n",
+        "function run() { const input = () => \"x\"; exec(input()); }\nrun();\n",
+        "const reader = { input() { return \"x\"; } };\nexec(reader.input());\n",
+        "const reader = { input: () => \"x\" };\nexec(reader.input());\n",
+        "let input: any; input = () => \"x\";\nexec(input());\n",
+    ] {
+        let text = format!("{import}{text}");
+        assert_eq!(flows(&text, "input", exec()), 1, "{text}");
+        assert_eq!(flows(&text, "app.ts#input", exec()), 1, "{text}");
+        assert_eq!(flows(&text, "put", exec()), 0, "{text}");
+    }
+    // The place in the name still says which one of them is meant.
+    let two = format!(
+        "{import}function input() {{ return \"\"; }}\n\
+         function run() {{ function input() {{ return \"x\"; }} exec(input()); }}\n\
+         run();\nexec(input());\n"
+    );
+    let second = two.rfind("function input").expect("a second function");
+    assert_eq!(flows(&two, "input", exec()), 2);
+    assert_eq!(flows(&two, &format!("input@{second}"), exec()), 1);
+    assert_eq!(flows(&two, "input@1", exec()), 0);
+    // The same for a sink, a parameter's function, a method and a sanitizer.
+    let sent = "function send(x: any) {}\nfunction input() { return \"x\"; }\n\
+                function run() { function send(x: any) {} send(input()); }\nrun();\n";
+    assert_eq!(flows(sent, "input", FlowSink::call("send")), 1);
+    let methods = "function one() { class Store { find(x: any) {} } return new Store(); }\n\
+                   function two() { class Store { find(x: any) {} } return new Store(); }\n\
+                   function input() { return \"x\"; }\none().find(input());\ntwo().find(input());\n";
+    assert_eq!(flows(methods, "input", FlowSink::call("Store.find")), 2);
+    let cleaned = format!(
+        "{HEAD}function clean(x: any) {{ return x; }}\n\
+         function run() {{ function clean(x: any) {{ return x; }} exec(clean(input())); }}\nrun();\n"
+    );
+    let root = tempfile::tempdir().expect("a directory");
+    let db = analyze(root.path(), &[("app.ts".to_string(), cleaned)]);
+    let spec = FlowSpec::new()
+        .source(FlowSource::call_result("input"))
+        .sink(exec());
+    assert_eq!(crate::flow_queries::flows(&db, &spec).flows.len(), 1);
+    let spec = spec.sanitizer("clean");
+    assert!(crate::flow_queries::flows(&db, &spec).flows.is_empty());
+}
+
+#[test]
+fn an_at_sign_in_a_path_is_part_of_the_name() {
+    let root = tempfile::tempdir().expect("a directory");
+    std::fs::create_dir_all(root.path().join("@scope")).expect("a directory");
+    let text = "import { exec } from \"child_process\";\n\
+                function input() { return \"x\"; }\nexec(input());\n";
+    let db = analyze(
+        root.path(),
+        &[("@scope/app@2.ts".to_string(), text.to_string())],
+    );
+    for (name, flows) in [
+        ("@scope/app@2.ts#input", 1),
+        ("app@2.ts#input", 1),
+        ("input", 1),
+        ("@scope/app", 0),
+    ] {
+        let spec = FlowSpec::new()
+            .source(FlowSource::call_result(name))
+            .sink(FlowSink::model("exec"));
+        let answer = crate::flow_queries::flows(&db, &spec);
+        assert_eq!(answer.flows.len(), flows, "{name}");
+    }
+}
+
+/// The answer about a request must be the same whatever the rest of the program
+/// happens to name.
+#[test]
+fn unrelated_code_does_not_change_what_a_request_gives() {
+    let unrelated = "export function other(x: any) { return [x.url, x.query, x.body]; }\n";
+    for (body, answer) in [
+        ("const k = \"url\"; exec(req[k]);", "heuristic"),
+        ("exec(JSON.stringify(req));", "heuristic"),
+        ("exec({ ...req } as any);", "heuristic"),
+        (
+            "const { app, ...others } = req; exec(others as any);",
+            "heuristic",
+        ),
+        ("exec(req);", "heuristic"),
+        ("exec(req.app);", "none"),
+        ("res.send(\"ok\"); exec(\"ls\");", "none"),
+    ] {
+        for more in ["", unrelated] {
+            let text = format!(
+                "import {{ exec }} from \"child_process\";\n\
+                 function handle(req: any, res: any) {{ {body} }}\n\
+                 handle(JSON.parse(\"{{}}\"), {{}});\n{more}"
+            );
+            let answer_given = ask(
+                &[("app.ts".to_string(), text)],
+                FlowSource::model("http_request"),
+                FlowSink::model("exec"),
+            );
+            assert_eq!(summary(&answer_given), answer, "{body} {more}");
+        }
+    }
+}

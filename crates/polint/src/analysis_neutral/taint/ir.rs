@@ -13,6 +13,10 @@ pub(crate) type Slot = u32;
 /// An interned struct field name.
 pub(crate) type Sym = u32;
 
+/// Stands for every field name that no path of the program uses. What reads a
+/// field without naming it treats them all alike.
+pub(crate) const UNUSED_NAME: Sym = Sym::MAX;
+
 /// One step of an access path below a slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum Step {
@@ -162,6 +166,9 @@ pub(crate) struct Stmt {
 pub(crate) struct FlowFunction {
     /// The qualified name (`example.com/app.F`, `(*example.com/app.T).M`).
     pub(crate) name: String,
+    /// The name as it is written, when `name` also says which of the file's
+    /// functions of that name this is.
+    pub(crate) written_name: Option<String>,
     /// The package (the unit) the body belongs to.
     pub(crate) unit: String,
     /// The file the body is written in, as the frontend names it.
@@ -265,6 +272,11 @@ impl FlowFunction {
     /// Whether the body is a method: its first parameter is the receiver.
     pub(crate) fn is_method(&self) -> bool {
         self.name.starts_with('(')
+    }
+
+    /// The names a question or a model finds the body by.
+    pub(crate) fn known_names(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.name.as_str()).chain(self.written_name.as_deref())
     }
 
     pub(crate) fn call_shape(&self, stmt: u32) -> CallShape {

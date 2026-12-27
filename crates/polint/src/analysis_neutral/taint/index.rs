@@ -459,10 +459,18 @@ pub(crate) struct ProgramIndex {
     pub(crate) unit_of: Vec<u32>,
     /// For each body, the bodies that create a closure of it.
     pub(crate) creators: Vec<Vec<FnId>>,
-    /// Where a strict program's bodies store an object below a parameter.
+    /// Which objects of a strict program more than one place can hold. Another
+    /// program has none of this, and nothing that needs it runs there.
+    pub(crate) shared_objects: Option<SharedObjects>,
+}
+
+/// The objects of a strict program that more than one place can hold.
+#[derive(Debug)]
+pub(crate) struct SharedObjects {
+    /// Where bodies store an object below a parameter.
     stored: StoredPlaces,
-    /// What a strict program's bodies return.
-    pub(crate) returned_objects: Vec<Returned>,
+    /// What each body returns.
+    returned: Vec<Returned>,
 }
 
 /// The first step to where a value is stored below an object.
@@ -534,15 +542,32 @@ fn stored_places(program: &FlowProgram, bodies: &[BodyIndex]) -> StoredPlaces {
     stored
 }
 
-impl ProgramIndex {
-    /// Whether a strict program's body may store an object at a place below a
-    /// parameter. A name that is not known can be any other.
+impl SharedObjects {
+    fn new(program: &FlowProgram, bodies: &[BodyIndex]) -> SharedObjects {
+        let functions = program.functions.iter().zip(bodies);
+        SharedObjects {
+            stored: stored_places(program, bodies),
+            returned: functions
+                .map(|(function, body)| body.returned_objects(function))
+                .collect(),
+        }
+    }
+
+    /// Whether the object a body returns can also be reached another way.
+    pub(crate) fn returned(&self, body: FnId) -> Returned {
+        self.returned[body as usize]
+    }
+
+    /// Whether a body may store an object at a place below a parameter. A name
+    /// that is not known can be any other.
     pub(crate) fn stores_at(&self, body: FnId, parameter: u16, at: StoredAt) -> bool {
         self.stored.get(&(body, parameter)).is_some_and(|places| {
             at == StoredAt::Element || places.contains(&at) || places.contains(&StoredAt::Element)
         })
     }
+}
 
+impl ProgramIndex {
     pub(crate) fn new(program: &FlowProgram) -> ProgramIndex {
         let mut global_ids = BTreeMap::new();
         for function in &program.functions {
@@ -580,16 +605,11 @@ impl ProgramIndex {
                 .map(|function| unit_ids[&function.unit])
                 .collect(),
             units,
-            stored: StoredPlaces::default(),
-            returned_objects: Vec::new(),
+            shared_objects: None,
         };
-        if program.strict {
-            index.stored = stored_places(program, &index.bodies);
-            let bodies = program.functions.iter().zip(&index.bodies);
-            index.returned_objects = bodies
-                .map(|(function, body)| body.returned_objects(function))
-                .collect();
-        }
+        index.shared_objects = program
+            .strict
+            .then(|| SharedObjects::new(program, &index.bodies));
         for (caller, function) in program.functions.iter().enumerate() {
             for (stmt_index, stmt) in function.stmts.iter().enumerate() {
                 match &stmt.kind {

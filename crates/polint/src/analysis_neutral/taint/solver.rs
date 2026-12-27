@@ -18,15 +18,16 @@
 //! provenance on: every summary they read is settled by then, so the re-run
 //! reaches the same facts.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Instant;
 
 use crate::analysis_neutral::taint::index::{
-    BodyIndex, FxHashMap, FxHashSet, ProgramIndex, Returned, StoredAt,
+    BodyIndex, FxHashMap, FxHashSet, ProgramIndex, Returned, SharedObjects, StoredAt,
 };
 use crate::analysis_neutral::taint::ir::{
     Algorithm, Callee, FlowFunction, FlowProgram, FnId, NO_BODY, Operand, Pos, Slot, Step,
-    StmtKind, Sym, ValueKinds,
+    StmtKind, Sym, UNUSED_NAME, ValueKinds,
 };
 use crate::analysis_neutral::taint::path::{Fact, Path};
 
@@ -80,6 +81,13 @@ impl Matcher {
             Matcher::Target(target) => target.matches(qualified, verbatim),
         }
     }
+}
+
+/// The ways to write a function's name that a matcher can mean.
+fn spellings(name: &str, strict: bool) -> impl Iterator<Item = Cow<'_, str>> {
+    // `child_process#exec` is also `exec` of `child_process`.
+    let dotted = (strict && name.contains('#')).then(|| Cow::Owned(name.replace('#', ".")));
+    std::iter::once(Cow::Borrowed(name)).chain(dotted)
 }
 
 /// Which arguments of a call are sinks (the receiver is never counted).
@@ -731,17 +739,21 @@ impl<'p> Solver<'p> {
                     continue;
                 };
                 let mut call = CallMatch::default();
-                let names = callees
-                    .iter()
-                    .map(|callee| self.callee_name(callee))
-                    .chain(interface.as_deref());
+                let bodies = callees.iter().filter_map(|callee| match callee {
+                    Callee::Body(id) => Some(program.function(*id).known_names()),
+                    Callee::External(_) => None,
+                });
+                let outside = callees.iter().filter_map(|callee| match callee {
+                    Callee::Body(_) => None,
+                    Callee::External(name) => Some(name.as_str()),
+                });
+                let names = bodies.flatten().chain(outside).chain(interface.as_deref());
                 for name in names {
                     let entry = *by_name.entry(name).or_insert_with(|| {
-                        let mut found = CallMatch::of(name, self.query, models, program.strict);
-                        // `child_process#exec` is also `exec` of `child_process`.
-                        if program.strict && name.contains('#') {
-                            let dotted = name.replace('#', ".");
-                            found.merge(&CallMatch::of(&dotted, self.query, models, true));
+                        let mut found = CallMatch::default();
+                        for name in spellings(name, program.strict) {
+                            let strict = program.strict;
+                            found.merge(&CallMatch::of(&name, self.query, models, strict));
                         }
                         name_matches.push(found);
                         name_matches.len() - 1
@@ -1403,10 +1415,14 @@ impl<'p> Solver<'p> {
                 type_name,
                 fields,
             } => {
-                if pattern
-                    .as_ref()
-                    .is_none_or(|pattern| pattern.matches(&function.name, self.program.strict))
-                {
+                let strict = self.program.strict;
+                let named = |pattern: &Matcher| {
+                    function
+                        .known_names()
+                        .flat_map(|name| spellings(name, strict))
+                        .any(|name| pattern.matches(&name, strict))
+                };
+                if pattern.as_ref().is_none_or(named) {
                     let receiver = usize::from(self.program.strict || function.is_method());
                     for (position, slot) in function.params.iter().enumerate() {
                         if position < receiver && index.is_some() {
@@ -1425,12 +1441,12 @@ impl<'p> Solver<'p> {
                         if fields.is_empty() {
                             out.push(Fact::whole(*slot));
                         }
-                        // A field no path reads cannot flow anywhere.
+                        // What takes the parameter as a whole, or a field by a
+                        // computed name, gets those no path names too.
                         for field in fields {
-                            if let Some(field) = self.program.known_symbol(field) {
-                                let path = Path::limited([Step::Deref, Step::Field(field)], k);
-                                out.push(Fact::new(*slot, path));
-                            }
+                            let field = self.program.known_symbol(field).unwrap_or(UNUSED_NAME);
+                            let path = Path::limited([Step::Deref, Step::Field(field)], k);
+                            out.push(Fact::new(*slot, path));
                         }
                     }
                 }
@@ -1628,8 +1644,7 @@ impl<'p> Solver<'p> {
         let mut covered: FxHashMap<Fact, u32> = FxHashMap::default();
         for (fact, written) in &start {
             if let Some(line) = *written {
-                self.write_to_results(frame, function_id, *fact, None, line);
-                self.write_below_arguments(frame, function_id, *fact, line);
+                self.report_write(frame, function_id, *fact, None, line);
             }
         }
         let mut work: VecDeque<Fact> = start.into_iter().map(|(fact, _)| fact).collect();
@@ -1723,8 +1738,7 @@ impl<'p> Solver<'p> {
                     work.push_back(fact);
                 }
                 if let Some((line, stmt)) = written {
-                    self.write_to_results(frame, function_id, fact, stmt, line);
-                    self.write_below_arguments(frame, function_id, fact, line);
+                    self.report_write(frame, function_id, fact, stmt, line);
                     if added {
                         continue;
                     }
@@ -1772,11 +1786,29 @@ impl<'p> Solver<'p> {
         Some((stmts[stmt as usize].pos.line, call))
     }
 
+    /// Reports a write of a fact below an object that another place can hold,
+    /// where the fact is not followed. `by` is the call that wrote it.
+    fn report_write(&mut self, frame: usize, id: FnId, fact: Fact, by: Option<u32>, line: u32) {
+        let index = self.index;
+        if let Some(shared) = &index.shared_objects {
+            self.write_to_results(shared, frame, id, fact, by, line);
+            self.write_below_arguments(shared, frame, id, fact, line);
+        }
+    }
+
     /// Reports a write below what a call returned, unless call `by` gave the
     /// fact: the callee can hold the same object, and so can code the program
     /// does not show. Following the write there would multiply the facts of a
     /// large program.
-    fn write_to_results(&mut self, frame: usize, id: FnId, fact: Fact, by: Option<u32>, line: u32) {
+    fn write_to_results(
+        &mut self,
+        shared: &SharedObjects,
+        frame: usize,
+        id: FnId,
+        fact: Fact,
+        by: Option<u32>,
+        line: u32,
+    ) {
         let function = self.program.function(id);
         // Below an object the returned one refers to.
         let steps = fact.path.steps().iter();
@@ -1800,7 +1832,7 @@ impl<'p> Solver<'p> {
                 let Callee::Body(target) = callee else {
                     return false;
                 };
-                match self.index.returned_objects[*target as usize] {
+                match shared.returned(*target) {
                     Returned::Shared => true,
                     Returned::NewOutside => inside,
                     Returned::New => false,
@@ -1852,7 +1884,14 @@ impl<'p> Solver<'p> {
 
     /// Reports a write below a property where a callee may have stored an object
     /// of its own arguments: its summary is told the property only.
-    fn write_below_arguments(&mut self, frame: usize, id: FnId, fact: Fact, line: u32) {
+    fn write_below_arguments(
+        &mut self,
+        shared: &SharedObjects,
+        frame: usize,
+        id: FnId,
+        fact: Fact,
+        line: u32,
+    ) {
         let kept = entry_path(fact.path.steps());
         let below = fact.path.steps()[kept.len()..].iter();
         let Some(step) = kept
@@ -1874,7 +1913,7 @@ impl<'p> Solver<'p> {
                 };
                 let callee = self.program.function(*target);
                 let mut parameters = function.parameters_of(*stmt, *position, callee);
-                parameters.any(|position| self.index.stores_at(*target, position, at))
+                parameters.any(|position| shared.stores_at(*target, position, at))
             });
             if stored {
                 self.frames[frame].lose(SHARED_OBJECT, line);

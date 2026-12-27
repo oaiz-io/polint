@@ -308,7 +308,11 @@ Functions and values outside the program are named like this, in `FlowSource`,
 | Any other method | `(?).trim` |
 | A function of the program | `src/db.ts#raw`, `src/db.ts#Store.find` |
 
-A last name (`exec`, `Store.find`) works too. `parameter_of_type` takes a written
+A last name (`exec`, `Store.find`) works too, and so does the name of the variable
+or property a function is written as the value of (`const send = (x) => ...`,
+`{ send() {} }`). A name finds every function written with it. When a file has
+several, a flow names the second one with its place, `src/db.ts#raw@120`, and that
+full name finds only this one. `parameter_of_type` takes a written
 type as `express#Request`, or `Request` for a global one.
 
 What each precision means:
@@ -383,7 +387,14 @@ no tracked value leaves the program. Test a rule on a flow you know.
   unknown key.
 - `throw`, `yield`, `new Promise`, `.call`, `.apply` and `.bind` are reported, not
   followed.
-- `length` is a number, unless the program writes a property of that name.
+- `length` is a number, unless the program writes a property of that name. One
+  written by a computed key (`o[key] = x`) or parsed from text is not seen.
+- A request read by a computed key, copied, listed or passed on as a whole gives a
+  possible flow, whether or not the key names data of the client.
+- A class has the static properties of the class it extends. One the child
+  replaces still counts, as a possible flow.
+- `arguments[0]` after its parameter was assigned, and a write into a copy that
+  has no name (`[...list][0].name = x`), are neither followed nor reported.
   An `enum` member is a value of unknown origin.
 - One case of such a write is neither followed nor reported: when the object got
   its place through a variable that holds the outer one. With `held = a` in one
