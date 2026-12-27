@@ -1033,6 +1033,12 @@ from = "any"
 to = "result"
 
 [[propagator]]
+functions = ["reflect.Append", "reflect.AppendSlice"]
+from = "any"
+to = 0
+fresh = true
+
+[[propagator]]
 receivers = ["reflect.Value", "reflect.MapIter"]
 methods = [
   "Addr", "Bool", "Bytes", "Complex", "Convert", "Elem", "Field", "FieldByIndex",
@@ -1070,8 +1076,8 @@ from = "receiver"
 to = "result"
 only = true
 
-# A request keeps its context apart from its headers and its body. A copy with another
-# context has the same headers, and a clone has its own.
+# A request keeps its context apart from its headers. A copy with another context has the
+# same headers, and a clone has its own. A body made of a text is also behind `GetBody`.
 
 [[propagator]]
 receivers = ["net/http.Request"]
@@ -1129,8 +1135,21 @@ to = "result"
 [[propagator]]
 function = "net/http.NewRequest"
 from = 2
+to = "result"
+result = 0
+fresh = true
+
+[[propagator]]
+function = "net/http.NewRequest"
+from = 2
 to = "result.Body"
 result = 0
+
+[[propagator]]
+function = "net/http/httptest.NewRequest"
+from = 2
+to = "result"
+fresh = true
 
 [[propagator]]
 function = "net/http/httptest.NewRequest"
@@ -1173,8 +1192,21 @@ to = "result"
 [[propagator]]
 function = "net/http.NewRequestWithContext"
 from = 3
+to = "result"
+result = 0
+fresh = true
+
+[[propagator]]
+function = "net/http.NewRequestWithContext"
+from = 3
 to = "result.Body"
 result = 0
+
+[[propagator]]
+function = "net/http/httptest.NewRequestWithContext"
+from = 3
+to = "result"
+fresh = true
 
 [[propagator]]
 function = "net/http/httptest.NewRequestWithContext"

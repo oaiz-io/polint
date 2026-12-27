@@ -19,7 +19,8 @@ import (
 // Statement kinds (field `o`):
 //   - copy:    d gets everything a has (phi edges, conversions, interface boxing,
 //     slicing, arithmetic and string concatenation operands). u says that it may
-//     not: a part is taken, or the bytes can be others by then.
+//     not: a part is taken, or it goes through the elements of a list, which
+//     something else can have replaced by then.
 //   - load:    d gets what is at a's path step s. x says that it is certainly the
 //     value stored there, for a load through an address.
 //   - addr:    d is the address of a's path s, a dotted list of steps: `*.f:Name`
@@ -46,8 +47,9 @@ import (
 //     object whose methods can write a part of it to any other. va has the
 //     arguments written in place of the list the compiler makes of variadic ones, sp
 //     is 1 + the position of a list that is passed as the variadic arguments, er says
-//     which result is an error (1 the only one, 2+N the Nth of several), and u that
-//     the bytes of an argument can be others than those it was made with.
+//     which result is an error (1 the only one, 2+N the Nth of several). The builtin
+//     `returned` gives the library function called before it what a function it calls
+//     gave back.
 //   - ret:     the body returns args (one per result).
 //
 // Path steps: `f:Name` a struct field, `[]` an element of a slice, array, map,
@@ -274,8 +276,15 @@ func flowPackagePath(fn *ssa.Function) string {
 	return ""
 }
 
+// isList says whether a value refers to elements that can be replaced.
+func isList(typ types.Type) bool {
+	class := valueClass(typ)
+	return class == 'l' || class == 'p'
+}
+
 // valueClass names the kind of value a type holds: `c` context.Context, `b` a
-// boolean, `n` a number, `s` text, `p` a list or map of pointers or interfaces, `.`
+// boolean, `n` a number, `s` text, `p` a list or map of pointers or interfaces, `l` one
+// of other elements, `.`
 // anything else.
 func valueClass(typ types.Type) byte {
 	typ = types.Unalias(typ)
@@ -300,6 +309,7 @@ func valueClass(typ types.Type) byte {
 			case *types.Pointer, *types.Interface:
 				return 'p'
 			}
+			return 'l'
 		}
 	}
 	return '.'
@@ -319,7 +329,7 @@ func (b *flowBuilder) slot(value ssa.Value) int {
 		inside = boxed.X.Type()
 		called = len(b.library.methodsOf(inside)) > 0
 	}
-	if class := b.classes[slot]; class == '.' && !called && !b.library.refers(inside, 0) {
+	if class := b.classes[slot]; (class == '.' || class == 'l') && !called && !b.library.refers(inside, 0) {
 		b.body.Plain = append(b.body.Plain, slot)
 	}
 	if global, ok := value.(*ssa.Global); ok {
@@ -472,11 +482,11 @@ func (b *flowBuilder) instr(instr ssa.Instruction) {
 	case *ssa.ChangeInterface:
 		b.copy(in, in.X, in.Pos())
 	case *ssa.Convert:
-		b.change(in, in.X, !contentsHold(in.X, in), in.Pos())
+		b.change(in, in.X, isList(in.X.Type()) || isList(in.Type()), in.Pos())
 	case *ssa.MultiConvert:
 		b.change(in, in.X, true, in.Pos())
 	case *ssa.MakeInterface:
-		b.copy(in, in.X, in.Pos())
+		b.change(in, in.X, isList(in.X.Type()), in.Pos())
 		if !b.library.ownInterface(in.Type()) {
 			b.made[canonicalTypeString(in.Type())] = true
 		}
@@ -489,7 +499,7 @@ func (b *flowBuilder) instr(instr ssa.Instruction) {
 		if _, ok := in.X.Type().Underlying().(*types.Pointer); ok {
 			b.add(&flowStmt{Op: "alias", Dst: slotRef(b.slot(in)), P: "[]", A: b.operand(in.X), Step: "*.[]"}, in.Pos())
 		} else {
-			b.change(in, in.X, in.Low != nil || in.High != nil, in.Pos())
+			b.change(in, in.X, true, in.Pos())
 		}
 	case *ssa.TypeAssert:
 		if !in.CommaOk {
@@ -525,7 +535,7 @@ func (b *flowBuilder) instr(instr ssa.Instruction) {
 			}
 		}
 	case *ssa.Store:
-		b.add(&flowStmt{Op: "store", A: b.operand(in.Addr), B: b.operand(in.Val), Certain: b.certain.moves[in] && contentsHold(in.Val, in)}, in.Pos())
+		b.add(&flowStmt{Op: "store", A: b.operand(in.Addr), B: b.operand(in.Val), Certain: b.certain.moves[in]}, in.Pos())
 	case *ssa.MapUpdate:
 		b.add(&flowStmt{Op: "store", A: b.operand(in.Map), B: b.operand(in.Key), Step: "[]"}, in.Pos())
 		b.add(&flowStmt{Op: "store", A: b.operand(in.Map), B: b.operand(in.Value), Step: "[]"}, in.Pos())
@@ -553,15 +563,7 @@ func (b *flowBuilder) ret(in *ssa.Return) {
 	if !pos.IsValid() {
 		pos = b.end
 	}
-	args := b.operands(in.Results)
-	for i, result := range in.Results {
-		if !contentsHold(result, in) {
-			changed := b.newSlot(valueClass(result.Type()))
-			b.add(&flowStmt{Op: "copy", Dst: slotRef(changed), A: args[i], Unsure: true}, pos)
-			args[i] = changed
-		}
-	}
-	b.add(&flowStmt{Op: "ret", Args: args}, pos)
+	b.add(&flowStmt{Op: "ret", Args: b.operands(in.Results)}, pos)
 }
 
 // extract takes one value out of a tuple. The tuple of a two-value form
@@ -657,9 +659,6 @@ func (b *flowBuilder) call(call ssa.CallInstruction) {
 	stmt.Args = b.operands(args)
 	written := packedArguments(args)
 	stmt.Variadic = b.operands(written)
-	for _, arg := range append(written, args...) {
-		stmt.Unsure = stmt.Unsure || arg != nil && !contentsHold(arg, call)
-	}
 	signature := common.Signature()
 	if last := len(args) - 1; signature.Variadic() && written == nil && last >= 0 {
 		if _, ok := args[last].(*ssa.Const); !ok {
@@ -744,16 +743,17 @@ func (b *flowBuilder) builtin(result ssa.Value, name string, args []ssa.Value, p
 	switch name {
 	case "append":
 		// What is added can be written over what is behind the end of the first list.
-		b.copy(result, args[0], pos)
+		b.change(result, args[0], true, pos)
 		if len(args) > 1 {
-			b.copy(result, args[1], pos)
+			b.change(result, args[1], true, pos)
 			b.into(args[0], args[1], pos)
 		}
 	case "ssa:wrapnilchk", "Add":
 		b.copy(result, args[0], pos)
 	case "real", "imag", "complex", "min", "max":
+		// The result need not be of this argument.
 		for _, arg := range args {
-			b.copy(result, arg, pos)
+			b.change(result, arg, true, pos)
 		}
 	case "String":
 		b.load(result, args[0], "*", pos)

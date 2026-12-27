@@ -271,8 +271,8 @@ func plain(p *int) *int { return p }
 	for _, slot := range kinds.Params {
 		got.WriteByte(kinds.Classes[slot])
 	}
-	if got.String() != "cbnnns.p." {
-		t.Errorf("parameter classes = %q, want %q", got.String(), "cbnnns.p.")
+	if got.String() != "cbnnns.pl" {
+		t.Errorf("parameter classes = %q, want %q", got.String(), "cbnnns.pl")
 	}
 	if plain := bodies["example.test/kinds.plain"]; plain == nil || plain.Classes != "" {
 		t.Errorf("a body without classed slots omits its classes: %+v", plain)

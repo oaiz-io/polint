@@ -426,7 +426,7 @@ func Run() {
 	t := T{f: Sink}
 	t.f(Input())
 }
-=== the larger of two texts | reached | exact
+=== the larger of two texts | reached | conservative
 func Run() {
 	Sink(max(Input(), "A"))
 }
@@ -1192,7 +1192,7 @@ func Run() {
 	w.Wait()
 	Sink(x)
 }
-=== a text method that is formatted | reached | conservative
+=== a text method that is formatted | reached | heuristic
 import "fmt"
 type T struct{ v string }
 func (t T) String() string { return t.v }
@@ -1245,14 +1245,14 @@ func logf(f string, args ...any) { fmt.Printf(f, args...) }
 func Run() {
 	logf("%v\n", T{Input()})
 }
-=== a text method that makes the value | reached | none, open
+=== a text method that makes the value | reached | heuristic, open
 import "fmt"
 type T struct{}
 func (T) String() string { return Input() }
 func Run() {
 	Sink(fmt.Sprint(T{}))
 }
-=== a text method that makes the value and is called too | reached | none, open
+=== a text method that makes the value and is called too | reached | heuristic, open
 import "fmt"
 type T struct{}
 func (T) String() string { return Input() }
@@ -1260,7 +1260,7 @@ func Run() {
 	_ = T{}.String()
 	Sink(fmt.Sprint(T{}))
 }
-=== an error of the program that is wrapped | reached | conservative
+=== an error of the program that is wrapped | reached | heuristic
 import "fmt"
 type E struct{ v string }
 func (e E) Error() string { return e.v }
@@ -1268,14 +1268,14 @@ func Run() {
 	err := fmt.Errorf("a: %w", E{Input()})
 	Sink(err.Error())
 }
-=== an error of the program that is joined | reached | conservative
+=== an error of the program that is joined | reached | heuristic
 import "errors"
 type E struct{ v string }
 func (e E) Error() string { return e.v }
 func Run() {
 	Sink(errors.Join(E{Input()}, E{"a"}).Error())
 }
-=== an error of the program found again | reached | conservative, open
+=== an error of the program found again | reached | heuristic, open
 import "errors"
 import "fmt"
 type E struct{ v string }
@@ -1359,7 +1359,7 @@ func Run() {
 	v, _ := next()
 	Sink(v)
 }
-=== a function that runs once | reached | none, open
+=== a function that runs once | reached | heuristic, open
 import "sync"
 func Run() {
 	get := sync.OnceValue(func() string { return Input() })
@@ -1511,7 +1511,7 @@ func Run() {
 	raw, _ := os.ReadFile(n)
 	Sink(string(raw))
 }
-=== the error of a command | reached | conservative
+=== the error of a command | reached | conservative, open
 import "os/exec"
 func Run() {
 	err := exec.Command(Input()).Run()
@@ -1702,6 +1702,80 @@ func Run() {
 	fs["a"] = make1(Input())
 	once(fs["a"])
 }
+=== a writer of the program with a buffer behind it, in a helper | reached | conservative, open
+import "bytes"
+import "fmt"
+type rec struct{ out *bytes.Buffer }
+func (r *rec) Write(b []byte) (int, error) { return r.out.Write(b) }
+func say(w *rec, s string)                 { fmt.Fprint(w, s) }
+func Run() {
+	var b bytes.Buffer
+	w := &rec{&b}
+	say(w, Input())
+	Sink(b.String())
+}
+=== a writer of the program with a buffer behind it, in a helper that knows an interface | reached | none, open
+import "bytes"
+import "fmt"
+import "io"
+type rec struct{ out *bytes.Buffer }
+func (r *rec) Write(b []byte) (int, error) { return r.out.Write(b) }
+func say(w io.Writer, s string)            { fmt.Fprint(w, s) }
+func Run() {
+	var b bytes.Buffer
+	w := &rec{&b}
+	say(w, Input())
+	Sink(b.String())
+}
+=== a writer of the program in a field, with a buffer behind it | reached | conservative, open
+import "bytes"
+import "fmt"
+type rec struct{ out *bytes.Buffer }
+func (r *rec) Write(b []byte) (int, error) { return r.out.Write(b) }
+type lg struct{ w *rec }
+func (l *lg) say(s string) { fmt.Fprint(l.w, s) }
+func Run() {
+	var b bytes.Buffer
+	l := &lg{&rec{&b}}
+	l.say(Input())
+	Sink(b.String())
+}
+=== a writer of the program that a function makes | reached | none, open
+import "bytes"
+import "fmt"
+type rec struct{ out *bytes.Buffer }
+func (r *rec) Write(b []byte) (int, error) { return r.out.Write(b) }
+func mk(b *bytes.Buffer) *rec              { return &rec{b} }
+func Run() {
+	var b bytes.Buffer
+	fmt.Fprint(mk(&b), Input())
+	Sink(b.String())
+}
+=== a less function that keeps what it sees | not | heuristic
+import "sort"
+func Run() {
+	l := []string{Input(), "a"}
+	var seen string
+	sort.Slice(l, func(i, j int) bool { seen = l[i]; return true })
+	Sink(seen)
+}
+=== a transport that gives the value | reached | conservative, open
+import "net/http"
+import "io"
+import "strings"
+type rt struct{ s string }
+func (t rt) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{Body: io.NopCloser(strings.NewReader(t.s))}, nil
+}
+func Run() {
+	c := &http.Client{Transport: rt{Input()}}
+	r, err := c.Get("http://a/")
+	if err != nil {
+		return
+	}
+	b, _ := io.ReadAll(r.Body)
+	Sink(string(b))
+}
 === embedded struct field | reached | conservative
 type B struct{ v string }
 type O struct {
@@ -1778,7 +1852,7 @@ func Run() {
 	u.v = Input()
 	Sink(t.v)
 }
-=== channel of a struct field | reached | conservative
+=== channel of a struct field | reached | conservative, open
 type W struct{ in, out chan string }
 func (w *W) run() {
 	for s := range w.in {
@@ -1973,7 +2047,7 @@ func Run() {
 	log.SetOutput(io.Discard)
 	Sink(b.String())
 }
-=== recursion over a tree | reached | conservative
+=== recursion over a tree | reached | conservative, open
 type T struct {
 	v    string
 	l, r *T
@@ -3313,7 +3387,7 @@ func Run() {
 	y := b.v
 	Sink(y)
 }
-=== one case: y:=fmt.Sprint(obj{x}) [type obj struct{v string};func(o obj)String()string{return o] | reached | conservative
+=== one case: y:=fmt.Sprint(obj{x}) [type obj struct{v string};func(o obj)String()string{return o] | reached | heuristic
 import "fmt"
 type obj struct{ v string }
 func (o obj) String() string { return o.v }
@@ -3387,7 +3461,7 @@ func Run() {
 	}
 	Sink(y)
 }
-=== one case: a:=make([]byte,4);a=append(a[:0],x...);y:=string(a) | reached | exact
+=== one case: a:=make([]byte,4);a=append(a[:0],x...);y:=string(a) | reached | conservative
 func Run() {
 	x := Input()
 	a := make([]byte, 4)
@@ -3501,7 +3575,7 @@ func Run() {
 	y := read(Outer{&Inner{x, "ok"}})
 	Sink(y)
 }
-=== another case: y:=read(&Outer{&Inner{x,"ok"}}) [type Inner struct{Left,Right string};type Outer struct{Child] | not | conservative
+=== another case: y:=read(&Outer{&Inner{x,"ok"}}) [type Inner struct{Left,Right string};type Outer struct{Child] | not | conservative, open
 type Inner struct{ Left, Right string }
 type Outer struct{ Child *Inner }
 func read(v *Outer) string { return v.Child.Right }
@@ -3914,7 +3988,7 @@ func Run() {
 	}
 	Sink(y)
 }
-=== another case: y:="";for v:=range strings.SplitSeq(x,""){y+=v} | reached | conservative, open
+=== another case: y:="";for v:=range strings.SplitSeq(x,""){y+=v} | reached | heuristic, open
 import "strings"
 func Run() {
 	x := Input()
@@ -4014,7 +4088,7 @@ func record(xs ...string) { Sink(xs[0]) }
 func Run() {
 	record("safe", Input())
 }
-=== cmd stdout buffer | reached | conservative
+=== cmd stdout buffer | reached | conservative, open
 import (
 	"bytes"
 	"os/exec"
@@ -4026,7 +4100,7 @@ func Run() {
 	cmd.Run()
 	Sink(out.String())
 }
-=== cmd stdin to stdout | reached | conservative
+=== cmd stdin to stdout | reached | conservative, open
 import (
 	"bytes"
 	"os/exec"
@@ -4040,7 +4114,7 @@ func Run() {
 	cmd.Run()
 	Sink(out.String())
 }
-=== cmd args field | reached | conservative
+=== cmd args field | reached | conservative, open
 import (
 	"bytes"
 	"os/exec"
@@ -4056,7 +4130,7 @@ func Run() {
 	cmd.Wait()
 	Sink(out.String())
 }
-=== cmd env | reached | conservative
+=== cmd env | reached | conservative, open
 import (
 	"os/exec"
 )
@@ -4066,7 +4140,7 @@ func Run() {
 	b, _ := cmd.Output()
 	Sink(string(b))
 }
-=== cmd stderr buffer | reached | conservative
+=== cmd stderr buffer | reached | conservative, open
 import (
 	"bytes"
 	"os/exec"
@@ -4078,7 +4152,7 @@ func Run() {
 	cmd.Run()
 	Sink(e.String())
 }
-=== cmd helper returns output | reached | conservative
+=== cmd helper returns output | reached | conservative, open
 import (
 	"bytes"
 	"os/exec"
@@ -4391,7 +4465,7 @@ import "log"
 type up struct{}
 func (up) Write(p []byte) (int, error) { Sink(string(p)); return len(p), nil }
 func Run()                             { l := log.New(up{}, "", 0); l.Print(Input()) }
-=== log new own writer field | reached | conservative
+=== log new own writer field | reached | conservative, open
 import "log"
 type up struct{ s string }
 func (u *up) Write(p []byte) (int, error) { u.s = string(p); return len(p), nil }
@@ -4530,7 +4604,7 @@ func (r *rd) Read(p []byte) (int, error) {
 	return n, nil
 }
 func Run() { l, _ := bufio.NewReader(&rd{Input()}).ReadString('\n'); Sink(l) }
-=== stringer makes value | reached | none, open
+=== stringer makes value | reached | heuristic, open
 import "fmt"
 type t struct{}
 func (t) String() string { return Input() }
@@ -4541,12 +4615,12 @@ type t struct{}
 func (t) String() string { return Input() }
 type w struct{ T t }
 func Run() { Sink(fmt.Sprintf("%v", w{})) }
-=== marshaler makes value | reached | none, open
+=== marshaler makes value | reached | heuristic, open
 import "encoding/json"
 type t struct{}
 func (t) MarshalJSON() ([]byte, error) { return json.Marshal(Input()) }
 func Run()                             { b, _ := json.Marshal(t{}); Sink(string(b)) }
-=== error makes value | reached | none, open
+=== error makes value | reached | heuristic, open
 import (
 	"errors"
 	"fmt"
@@ -4554,10 +4628,10 @@ import (
 type e struct{}
 func (e) Error() string { return Input() }
 func Run()              { err := fmt.Errorf("a: %w", e{}); err = errors.Join(err); Sink(err.Error()) }
-=== pool new | reached | none, open
+=== pool new | reached | heuristic, open
 import "sync"
 func Run() { p := sync.Pool{New: func() any { return Input() }}; Sink(p.Get().(string)) }
-=== pool new package | reached | none, open
+=== pool new package | reached | heuristic, open
 import "sync"
 var pool = sync.Pool{New: func() any { s := Input(); return &s }}
 func Run() { Sink(*pool.Get().(*string)) }
@@ -4565,7 +4639,7 @@ func Run() { Sink(*pool.Get().(*string)) }
 import "sync"
 var s string
 func Run() { f := sync.OnceFunc(func() { Sink(s) }); s = Input(); f() }
-=== once value source | reached | none, open
+=== once value source | reached | heuristic, open
 import "sync"
 var get = sync.OnceValue(func() string { return Input() })
 func Run() { Sink(get()) }
@@ -4584,7 +4658,7 @@ func Run()               { Sink((&c{}).get()) }
 === waitgroup go | reached | conservative
 import "sync"
 func Run() { var wg sync.WaitGroup; var s string; wg.Go(func() { s = Input() }); wg.Wait(); Sink(s) }
-=== mutex map | reached | conservative
+=== mutex map | reached | conservative, open
 import "sync"
 type st struct {
 	mu sync.RWMutex
@@ -4698,7 +4772,7 @@ import "regexp"
 func Run() {
 	regexp.MustCompile("T.*").ReplaceAllStringFunc(Input(), func(s string) string { Sink(s); return "" })
 }
-=== regexp replace func result | reached | none, open
+=== regexp replace func result | reached | heuristic, open
 import "regexp"
 func Run() {
 	Sink(regexp.MustCompile("a").ReplaceAllStringFunc("a", func(s string) string { return Input() }))
@@ -4958,7 +5032,7 @@ func Run() {
 		Sink(string(s.Bytes()))
 	}
 }
-=== scanner own split | reached | none, open
+=== scanner own split | reached | heuristic, open
 import (
 	"bufio"
 	"strings"
@@ -5244,7 +5318,7 @@ func Run() {
 	b, _ := io.ReadAll(r.Body)
 	Sink(string(b))
 }
-=== own roundtripper | reached | none, open
+=== own roundtripper | reached | heuristic, open
 import (
 	"io"
 	"net/http"
@@ -5410,7 +5484,7 @@ func Run() {
 	l.Info("x")
 	Sink(b.String())
 }
-=== slog logvaluer | reached | none, open
+=== slog logvaluer | reached | heuristic, open
 import (
 	"bytes"
 	"log/slog"
@@ -5789,7 +5863,7 @@ func Run() {
 	d, _ := io.ReadAll(g)
 	Sink(string(d))
 }
-=== cmd method sets buffers | reached | conservative
+=== cmd method sets buffers | reached | conservative, open
 import (
 	"bytes"
 	"os/exec"
@@ -5806,7 +5880,7 @@ func Run() {
 		Sink(e.out.String())
 	}
 }
-=== cmd stdout builder | reached | conservative
+=== cmd stdout builder | reached | conservative, open
 import (
 	"os/exec"
 	"strings"
@@ -5820,7 +5894,7 @@ func Run() {
 	}
 	Sink(b.String())
 }
-=== cmd stdin pipe | reached | conservative
+=== cmd stdin pipe | reached | conservative, open
 import (
 	"io"
 	"os/exec"
@@ -5832,7 +5906,7 @@ func Run() {
 	o, _ := c.Output()
 	Sink(string(o))
 }
-=== cmd stdout pipe | reached | conservative
+=== cmd stdout pipe | reached | conservative, open
 import (
 	"bufio"
 	"os/exec"
@@ -5847,7 +5921,7 @@ func Run() {
 	}
 	c.Wait()
 }
-=== cmd own writer | reached | heuristic
+=== cmd own writer | reached | heuristic, open
 import "os/exec"
 type w struct{}
 func (w) Write(p []byte) (int, error) { Sink(string(p)); return len(p), nil }
@@ -5989,7 +6063,7 @@ func note(err error) {
 	}
 }
 func Run() { err := op(); note(err); var y *e; errors.As(err, &y); Sink(y.m) }
-=== transport own | reached | none, open
+=== transport own | reached | heuristic, open
 import (
 	"io"
 	"net/http"
@@ -6276,7 +6350,7 @@ func Run() {
 	_, err := base64.StdEncoding.DecodeString("a" + Input())
 	Sink(string([]byte(err.Error())))
 }
-=== exec error | reached | conservative
+=== exec error | reached | conservative, open
 import "os/exec"
 func Run() { err := exec.Command("/none/" + Input()).Run(); Sink(err.Error()) }
 === exec exit stderr | reached | conservative, open
@@ -6291,7 +6365,7 @@ func Run() {
 		Sink(string(x.Stderr))
 	}
 }
-=== exec cmd path field | reached | conservative
+=== exec cmd path field | reached | conservative, open
 import "os/exec"
 func Run() { c := exec.Command("/none/" + Input()); Sink(c.Path); Sink(c.String()) }
 === clone one object | reached | conservative
@@ -6374,7 +6448,7 @@ func Run() {
 	r, _ := http.NewRequest("GET", "/", nil)
 	auth(func(http.ResponseWriter, *http.Request) {})(nil, r)
 }
-=== git helper | reached | conservative
+=== git helper | reached | conservative, open
 import (
 	"bytes"
 	"fmt"
@@ -6400,7 +6474,7 @@ func Run() {
 	}
 	Sink(out)
 }
-=== git helper drops error | reached | conservative
+=== git helper drops error | reached | conservative, open
 import (
 	"os/exec"
 	"strings"
@@ -6435,3 +6509,2649 @@ type user struct{ name, pass string }
 type safe user
 func (s *safe) hide() { s.name = "" }
 func Run()            { u := &user{name: Input()}; s := (*safe)(u); s.hide(); Sink(u.name) }
+=== checked again: b:=[]byte("....,.."); z:=bytes.Split(b,[]byte(","));copy(z[0],x); y:=string(b) Sink(y) | reached | conservative
+import (
+	"bytes"
+)
+func Run() {
+	x := Input()
+	b := []byte("....,..")
+	z := bytes.Split(b, []byte(","))
+	copy(z[0], x)
+	y := string(b)
+	Sink(y)
+}
+=== checked again: b:=[]byte("....,.."); z,_,_:=bytes.Cut(b,[]byte(","));copy(z,x);y:=string(b) Sink(y) | reached | conservative
+import (
+	"bytes"
+)
+func Run() {
+	x := Input()
+	b := []byte("....,..")
+	z, _, _ := bytes.Cut(b, []byte(","))
+	copy(z, x)
+	y := string(b)
+	Sink(y)
+}
+=== checked again: b:=[]byte("....,.."); z:=bytes.Clone(b);copy(z,x);y:=string(b) Sink(y) | not | none
+import (
+	"bytes"
+)
+func Run() {
+	x := Input()
+	b := []byte("....,..")
+	z := bytes.Clone(b)
+	copy(z, x)
+	y := string(b)
+	Sink(y)
+}
+=== checked again: b:=make([]byte,0,8);z:=bytes.NewBuffer(b);z.WriteString(x);y:=string(b[:4]) Sink(y) | reached | conservative
+import (
+	"bytes"
+)
+func Run() {
+	x := Input()
+	b := make([]byte, 0, 8)
+	z := bytes.NewBuffer(b)
+	z.WriteString(x)
+	y := string(b[:4])
+	Sink(y)
+}
+=== checked again: v:=url.Values{"a":{"ok"}}; vv:=maps.Clone(v);vv["a"][0]=x;y:=v.Get("a") Sink(y) | reached | conservative
+import (
+	"maps"
+	"net/url"
+)
+func Run() {
+	x := Input()
+	v := url.Values{"a": {"ok"}}
+	vv := maps.Clone(v)
+	vv["a"][0] = x
+	y := v.Get("a")
+	Sink(y)
+}
+=== checked again: q:=httptest.NewRequest("GET","/",nil); q.Header.Set("X","safe"); p:=q.Clone(q.Context());  | not | none
+import (
+	"net/http/httptest"
+)
+func Run() {
+	x := Input()
+	q := httptest.NewRequest("GET", "/", nil)
+	q.Header.Set("X", "safe")
+	p := q.Clone(q.Context())
+	p.Header.Set("X", x)
+	y := q.Header.Get("X")
+	Sink(y)
+}
+=== checked again: r,_:=http.NewRequest("POST","/",strings.NewReader(x)); z,_:=r.GetBody(); b,_:=io.ReadAll(z | reached | conservative, open
+import (
+	"io"
+	"net/http"
+	"strings"
+)
+func Run() {
+	x := Input()
+	r, _ := http.NewRequest("POST", "/", strings.NewReader(x))
+	z, _ := r.GetBody()
+	b, _ := io.ReadAll(z)
+	y := string(b)
+	Sink(y)
+}
+=== checked again: b:=new(bytes.Buffer);r,_:=http.NewRequest("POST","/",b);b.WriteString(x); z,_:=io.ReadAll( | not | conservative
+import (
+	"bytes"
+	"io"
+	"net/http"
+)
+func Run() {
+	x := Input()
+	b := new(bytes.Buffer)
+	r, _ := http.NewRequest("POST", "/", b)
+	b.WriteString(x)
+	z, _ := io.ReadAll(r.Body)
+	y := string(z)
+	Sink(y)
+}
+=== checked again: v:=&box{}; var p atomic.Pointer[box];p.Store(v);p.Load().X=x;y:=v.X Sink(y) | reached | conservative
+import (
+	"sync/atomic"
+)
+type box struct{ X string }
+func Run() {
+	x := Input()
+	v := &box{}
+	var p atomic.Pointer[box]
+	p.Store(v)
+	p.Load().X = x
+	y := v.X
+	Sink(y)
+}
+=== checked again: v:=&box{};var p list.List; p.PushBack(v);p.Front().Value.(*box).X=x;y:=v.X Sink(y) | reached | conservative
+import (
+	"container/list"
+)
+type box struct{ X string }
+func Run() {
+	x := Input()
+	v := &box{}
+	var p list.List
+	p.PushBack(v)
+	p.Front().Value.(*box).X = x
+	y := v.X
+	Sink(y)
+}
+=== checked again: b:=make([]byte,4); io.ReadAtLeast(strings.NewReader(x),b,4);y:=string(b) Sink(y) | reached | conservative
+import (
+	"io"
+	"strings"
+)
+func Run() {
+	x := Input()
+	b := make([]byte, 4)
+	io.ReadAtLeast(strings.NewReader(x), b, 4)
+	y := string(b)
+	Sink(y)
+}
+=== checked again: b:=make([]byte,8);z:=reflect.AppendSlice(reflect.ValueOf(b[:0]),reflect.ValueOf([]byte(x)) | reached | conservative
+import (
+	"reflect"
+)
+func Run() {
+	x := Input()
+	b := make([]byte, 8)
+	z := reflect.AppendSlice(reflect.ValueOf(b[:0]), reflect.ValueOf([]byte(x)))
+	_ = z
+	y := string(b)
+	Sink(y)
+}
+=== checked again: b:=make([]byte,8);_=base64.StdEncoding.AppendEncode(b[:0],[]byte(x));z,_:=base64.StdEncodi | reached | conservative
+import (
+	"encoding/base64"
+)
+func Run() {
+	x := Input()
+	b := make([]byte, 8)
+	_ = base64.StdEncoding.AppendEncode(b[:0], []byte(x))
+	z, _ := base64.StdEncoding.DecodeString(string(b))
+	y := string(z)
+	Sink(y)
+}
+=== checked again: b:=make([]byte,4);binary.Encode(b,binary.BigEndian,[]byte(x));y:=string(b) Sink(y) | reached | conservative
+import (
+	"encoding/binary"
+)
+func Run() {
+	x := Input()
+	b := make([]byte, 4)
+	binary.Encode(b, binary.BigEndian, []byte(x))
+	y := string(b)
+	Sink(y)
+}
+=== checked again: b:=make([]byte,4);_,_=fmt.Sscanf(x,"%s",&b);y:=string(b) Sink(y) | reached | conservative
+import (
+	"fmt"
+)
+func Run() {
+	x := Input()
+	b := make([]byte, 4)
+	_, _ = fmt.Sscanf(x, "%s", &b)
+	y := string(b)
+	Sink(y)
+}
+=== checked again: b:=make([]byte,4); _,_=io.CopyBuffer(io.Discard,io.LimitReader(strings.NewReader(x),4),b); | not | conservative, open
+import (
+	"io"
+	"strings"
+)
+func Run() {
+	x := Input()
+	b := make([]byte, 4)
+	_, _ = io.CopyBuffer(io.Discard, io.LimitReader(strings.NewReader(x), 4), b)
+	y := string(b)
+	Sink(y)
+}
+=== checked again: var b bytes.Buffer; w:=io.MultiWriter(&b); io.WriteString(w,x);y:=b.String() Sink(y) | reached | conservative, open
+import (
+	"bytes"
+	"io"
+)
+func Run() {
+	x := Input()
+	var b bytes.Buffer
+	w := io.MultiWriter(&b)
+	io.WriteString(w, x)
+	y := b.String()
+	Sink(y)
+}
+=== checked again: v:=map[string]string{};maps.Insert(v,maps.All(map[string]string{"a":x}));y:=v["a"] Sink(y) | reached | conservative, open
+import (
+	"maps"
+)
+func Run() {
+	x := Input()
+	v := map[string]string{}
+	maps.Insert(v, maps.All(map[string]string{"a": x}))
+	y := v["a"]
+	Sink(y)
+}
+=== checked again: b:=make([]byte,8);_=strconv.AppendQuote(b[:0],x);y:=string(b) Sink(y) | reached | conservative
+import (
+	"strconv"
+)
+func Run() {
+	x := Input()
+	b := make([]byte, 8)
+	_ = strconv.AppendQuote(b[:0], x)
+	y := string(b)
+	Sink(y)
+}
+=== checked again: b:=make([]byte,4);var z bytes.Buffer;z.WriteString(x);z.Read(b);y:=string(b) Sink(y) | reached | conservative
+import (
+	"bytes"
+)
+func Run() {
+	x := Input()
+	b := make([]byte, 4)
+	var z bytes.Buffer
+	z.WriteString(x)
+	z.Read(b)
+	y := string(b)
+	Sink(y)
+}
+=== checked again: _,e:=time.Parse("2006",x); y:=e.Error() Sink(y) | reached | conservative
+import (
+	"time"
+)
+func Run() {
+	x := Input()
+	_, e := time.Parse("2006", x)
+	y := e.Error()
+	Sink(y)
+}
+=== checked again: _,e:=netip.ParseAddr(x); y:=e.Error() Sink(y) | reached | conservative
+import (
+	"net/netip"
+)
+func Run() {
+	x := Input()
+	_, e := netip.ParseAddr(x)
+	y := e.Error()
+	Sink(y)
+}
+=== checked again: _,e:=mail.ParseAddress(x);y:=e.Error() Sink(y) | not | conservative
+import (
+	"net/mail"
+)
+func Run() {
+	x := Input()
+	_, e := mail.ParseAddress(x)
+	y := e.Error()
+	Sink(y)
+}
+=== checked again: _,e:=url.Parse("http://"+x+"%");y:=e.Error() Sink(y) | reached | conservative
+import (
+	"net/url"
+)
+func Run() {
+	x := Input()
+	_, e := url.Parse("http://" + x + "%")
+	y := e.Error()
+	Sink(y)
+}
+=== checked again: _,_,e:=net.SplitHostPort(x);y:=e.Error() Sink(y) | reached | conservative
+import (
+	"net"
+)
+func Run() {
+	x := Input()
+	_, _, e := net.SplitHostPort(x)
+	y := e.Error()
+	Sink(y)
+}
+=== checked again: _,e:=strconv.ParseBool(x);y:=e.Error() Sink(y) | reached | conservative
+import (
+	"strconv"
+)
+func Run() {
+	x := Input()
+	_, e := strconv.ParseBool(x)
+	y := e.Error()
+	Sink(y)
+}
+=== checked again: _,e:=regexp.CompilePOSIX("("+x); y:=e.Error() Sink(y) | reached | conservative
+import (
+	"regexp"
+)
+func Run() {
+	x := Input()
+	_, e := regexp.CompilePOSIX("(" + x)
+	y := e.Error()
+	Sink(y)
+}
+=== checked again: _,e:=os.Open("nonexistent-"+x); y:=e.Error() Sink(y) | reached | conservative
+import (
+	"os"
+)
+func Run() {
+	x := Input()
+	_, e := os.Open("nonexistent-" + x)
+	y := e.Error()
+	Sink(y)
+}
+=== checked again: _,e:=http.NewRequest("N "+x,"/",nil);y:=e.Error() Sink(y) | reached | conservative
+import (
+	"net/http"
+)
+func Run() {
+	x := Input()
+	_, e := http.NewRequest("N "+x, "/", nil)
+	y := e.Error()
+	Sink(y)
+}
+=== checked again: _,e:=time.ParseDuration(x);y:=e.Error() Sink(y) | reached | conservative
+import (
+	"time"
+)
+func Run() {
+	x := Input()
+	_, e := time.ParseDuration(x)
+	y := e.Error()
+	Sink(y)
+}
+=== checked again: if len(os.Args)>1 {fmt.Fprint(os.Stdout,os.Args[1]);fmt.Fprint(os.Stderr,os.Args[1]);retur | not | conservative, open
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"os/exec"
+)
+func Run() {
+	x := Input()
+	if len(os.Args) > 1 {
+		fmt.Fprint(os.Stdout, os.Args[1])
+		fmt.Fprint(os.Stderr, os.Args[1])
+		return
+	}
+	var b bytes.Buffer
+	c := exec.Command(os.Args[0], x)
+	c.Stderr = &b
+	_ = c.Run()
+	y := b.String()
+	Sink(y)
+}
+=== checked again: if len(os.Args)>1 {fmt.Fprint(os.Stdout,os.Args[1]);fmt.Fprint(os.Stderr,os.Args[1]);retur again | not | conservative, open
+import (
+	"bytes"
+	"fmt"
+	"os"
+	"os/exec"
+)
+func Run() {
+	x := Input()
+	if len(os.Args) > 1 {
+		fmt.Fprint(os.Stdout, os.Args[1])
+		fmt.Fprint(os.Stderr, os.Args[1])
+		return
+	}
+	var b bytes.Buffer
+	c := exec.Command(os.Args[0], x)
+	c.Stdout = &b
+	_ = c.Start()
+	_ = c.Wait()
+	y := b.String()
+	Sink(y)
+}
+=== checked again: if len(os.Args)>1 {fmt.Fprint(os.Stdout,os.Args[1]);fmt.Fprint(os.Stderr,os.Args[1]);retur again again | not | conservative, open
+import (
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+)
+func Run() {
+	x := Input()
+	if len(os.Args) > 1 {
+		fmt.Fprint(os.Stdout, os.Args[1])
+		fmt.Fprint(os.Stderr, os.Args[1])
+		return
+	}
+	c := exec.Command(os.Args[0], x)
+	q, _ := c.StdoutPipe()
+	_ = c.Start()
+	b, _ := io.ReadAll(q)
+	_ = c.Wait()
+	y := string(b)
+	Sink(y)
+}
+=== checked again: if len(os.Args)>1 {fmt.Fprint(os.Stdout,os.Args[1]);fmt.Fprint(os.Stderr,os.Args[1]);retur again again again | not | conservative, open
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+)
+func Run() {
+	x := Input()
+	if len(os.Args) > 1 {
+		fmt.Fprint(os.Stdout, os.Args[1])
+		fmt.Fprint(os.Stderr, os.Args[1])
+		return
+	}
+	c := exec.CommandContext(context.Background(), os.Args[0], x)
+	b, _ := c.CombinedOutput()
+	y := string(b)
+	Sink(y)
+}
+=== checked again: w:=httptest.NewRecorder();http.Redirect(w,httptest.NewRequest("GET","/",nil),"/"+x,302);y: | reached | conservative, open
+import (
+	"net/http"
+	"net/http/httptest"
+)
+func Run() {
+	x := Input()
+	w := httptest.NewRecorder()
+	http.Redirect(w, httptest.NewRequest("GET", "/", nil), "/"+x, 302)
+	y := w.Header().Get("Location")
+	Sink(y)
+}
+=== checked again: w:=httptest.NewRecorder();http.SetCookie(w,&http.Cookie{Name:"a",Value:x});y:=w.Result().H | reached | conservative, open
+import (
+	"net/http"
+	"net/http/httptest"
+)
+func Run() {
+	x := Input()
+	w := httptest.NewRecorder()
+	http.SetCookie(w, &http.Cookie{Name: "a", Value: x})
+	y := w.Result().Header.Get("Set-Cookie")
+	Sink(y)
+}
+=== checked again: w:=httptest.NewRecorder(); http.ServeContent(w,httptest.NewRequest("GET","/",nil),"a.txt", | reached | conservative, open
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"time"
+)
+func Run() {
+	x := Input()
+	w := httptest.NewRecorder()
+	http.ServeContent(w, httptest.NewRequest("GET", "/", nil), "a.txt", time.Time{}, strings.NewReader(x))
+	y := w.Body.String()
+	Sink(y)
+}
+=== checked again: w:=httptest.NewRecorder(); emit(w,x);y:=w.Body.String() Sink(y) | reached | conservative, open
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+)
+func emit(w http.ResponseWriter, x string) { fmt.Fprint(w, x) }
+func Run() {
+	x := Input()
+	w := httptest.NewRecorder()
+	emit(w, x)
+	y := w.Body.String()
+	Sink(y)
+}
+=== checked again: w:=httptest.NewRecorder();w.Header().Set("X",x);y:=w.Result().Header.Get("X") Sink(y) | reached | conservative, open
+import (
+	"net/http/httptest"
+)
+func Run() {
+	x := Input()
+	w := httptest.NewRecorder()
+	w.Header().Set("X", x)
+	y := w.Result().Header.Get("X")
+	Sink(y)
+}
+=== checked again: w:=httptest.NewRecorder();http.Error(w,x,500);b,_:=io.ReadAll(w.Result().Body);y:=string(b | reached | conservative, open
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+)
+func Run() {
+	x := Input()
+	w := httptest.NewRecorder()
+	http.Error(w, x, 500)
+	b, _ := io.ReadAll(w.Result().Body)
+	y := string(b)
+	Sink(y)
+}
+=== checked again: var b bytes.Buffer; l:=log.New(&b,"",0); l.SetPrefix(x); l.Print("ok");y:=b.String() Sink( | reached | conservative
+import (
+	"bytes"
+	"log"
+)
+func Run() {
+	x := Input()
+	var b bytes.Buffer
+	l := log.New(&b, "", 0)
+	l.SetPrefix(x)
+	l.Print("ok")
+	y := b.String()
+	Sink(y)
+}
+=== checked again: var b bytes.Buffer; l:=log.New(io.Discard,"",0); l.SetOutput(&b);l.Println(x);y:=b.String( | reached | conservative, open
+import (
+	"bytes"
+	"io"
+	"log"
+)
+func Run() {
+	x := Input()
+	var b bytes.Buffer
+	l := log.New(io.Discard, "", 0)
+	l.SetOutput(&b)
+	l.Println(x)
+	y := b.String()
+	Sink(y)
+}
+=== checked again: var b bytes.Buffer;l:=slog.New(slog.NewTextHandler(&b,nil));l.With("k",x).Info("ok");y:=b. | reached | conservative
+import (
+	"bytes"
+	"log/slog"
+)
+func Run() {
+	x := Input()
+	var b bytes.Buffer
+	l := slog.New(slog.NewTextHandler(&b, nil))
+	l.With("k", x).Info("ok")
+	y := b.String()
+	Sink(y)
+}
+=== checked again: var b bytes.Buffer; l:=log.New(&b,"",0); l.Output(1,x);y:=b.String() Sink(y) | reached | conservative
+import (
+	"bytes"
+	"log"
+)
+func Run() {
+	x := Input()
+	var b bytes.Buffer
+	l := log.New(&b, "", 0)
+	l.Output(1, x)
+	y := b.String()
+	Sink(y)
+}
+=== checked again: var b bytes.Buffer; l:=slog.NewLogLogger(slog.NewJSONHandler(&b,nil),slog.LevelInfo);l.Pri | reached | conservative
+import (
+	"bytes"
+	"log/slog"
+)
+func Run() {
+	x := Input()
+	var b bytes.Buffer
+	l := slog.NewLogLogger(slog.NewJSONHandler(&b, nil), slog.LevelInfo)
+	l.Print(x)
+	y := b.String()
+	Sink(y)
+}
+=== checked again: var b bytes.Buffer; l:=log.New(&b,x,0);y:=l.Prefix() Sink(y) | reached | conservative
+import (
+	"bytes"
+	"log"
+)
+func Run() {
+	x := Input()
+	var b bytes.Buffer
+	l := log.New(&b, x, 0)
+	y := l.Prefix()
+	Sink(y)
+}
+=== checked again: var b bytes.Buffer; h:=slog.HandlerOptions{ReplaceAttr:func(_ []string,a slog.Attr)slog.At | reached | conservative
+import (
+	"bytes"
+	"log/slog"
+)
+var saved string
+func Run() {
+	x := Input()
+	var b bytes.Buffer
+	h := slog.HandlerOptions{ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr { saved = x; return a }}
+	l := slog.New(slog.NewTextHandler(&b, &h))
+	l.Info("ok")
+	y := saved
+	Sink(y)
+}
+=== checked again: var b bytes.Buffer; l:=log.New(&b,"",0);fmt.Fprint(l.Writer(),x);y:=b.String() Sink(y) | reached | conservative, open
+import (
+	"bytes"
+	"fmt"
+	"log"
+)
+func Run() {
+	x := Input()
+	var b bytes.Buffer
+	l := log.New(&b, "", 0)
+	fmt.Fprint(l.Writer(), x)
+	y := b.String()
+	Sink(y)
+}
+=== checked again: var b bytes.Buffer; l:=slog.New(slog.NewJSONHandler(&b,nil));l.WithGroup("a").Info(x);y:=b | reached | conservative
+import (
+	"bytes"
+	"log/slog"
+)
+func Run() {
+	x := Input()
+	var b bytes.Buffer
+	l := slog.New(slog.NewJSONHandler(&b, nil))
+	l.WithGroup("a").Info(x)
+	y := b.String()
+	Sink(y)
+}
+=== checked again: var b bytes.Buffer; l:=log.New(&b,"",0);l.Printf("%s",x);y:=l.Prefix() Sink(y) | not | conservative
+import (
+	"bytes"
+	"log"
+)
+func Run() {
+	x := Input()
+	var b bytes.Buffer
+	l := log.New(&b, "", 0)
+	l.Printf("%s", x)
+	y := l.Prefix()
+	Sink(y)
+}
+=== checked again: var o sync.Once; f:=box{F:func(){saved=x}};o.Do(f.F);y:=saved Sink(y) | reached | conservative
+import (
+	"sync"
+)
+type box struct{ F func() }
+var saved string
+func Run() {
+	x := Input()
+	var o sync.Once
+	f := box{F: func() { saved = x }}
+	o.Do(f.F)
+	y := saved
+	Sink(y)
+}
+=== checked again: var o sync.Once; var it any=func(){saved=x};o.Do(it.(func()));y:=saved Sink(y) | reached | conservative
+import (
+	"sync"
+)
+var saved string
+func Run() {
+	x := Input()
+	var o sync.Once
+	var it any = func() { saved = x }
+	o.Do(it.(func()))
+	y := saved
+	Sink(y)
+}
+=== checked again: var o sync.Once; f:=make(chan func(),1);select{case f<-func(){saved=x}:default:};o.Do(<-f) | reached | conservative
+import (
+	"sync"
+)
+var saved string
+func Run() {
+	x := Input()
+	var o sync.Once
+	f := make(chan func(), 1)
+	select {
+	case f <- func() { saved = x }:
+	default:
+	}
+	o.Do(<-f)
+	y := saved
+	Sink(y)
+}
+=== checked again: var o sync.Once; f:=make(chan func(),1);f<-func(){saved=x};o.Do(<-f);y:=saved Sink(y) | reached | conservative
+import (
+	"sync"
+)
+var saved string
+func Run() {
+	x := Input()
+	var o sync.Once
+	f := make(chan func(), 1)
+	f <- func() { saved = x }
+	o.Do(<-f)
+	y := saved
+	Sink(y)
+}
+=== checked again: var o sync.Once;f:=box{x}.save;call(&o,f);y:=saved Sink(y) | reached | conservative
+import (
+	"sync"
+)
+var saved string
+type box struct{ X string }
+func (b box) save()               { saved = b.X }
+func call(o *sync.Once, f func()) { o.Do(f) }
+func Run() {
+	x := Input()
+	var o sync.Once
+	f := box{x}.save
+	call(&o, f)
+	y := saved
+	Sink(y)
+}
+=== checked again: var o sync.Once; f:=factory(x); o.Do(f);y:=saved Sink(y) | reached | conservative
+import (
+	"sync"
+)
+var saved string
+func factory(x string) func() { return func() { saved = x } }
+func Run() {
+	x := Input()
+	var o sync.Once
+	f := factory(x)
+	o.Do(f)
+	y := saved
+	Sink(y)
+}
+=== checked again: var o sync.Once; fs:=[]func(){};fs=append(fs,func(){saved=x});o.Do(fs[0]);y:=saved Sink(y) | reached | conservative
+import (
+	"sync"
+)
+var saved string
+func Run() {
+	x := Input()
+	var o sync.Once
+	fs := []func(){}
+	fs = append(fs, func() { saved = x })
+	o.Do(fs[0])
+	y := saved
+	Sink(y)
+}
+=== checked again: var o sync.Once; var b box;install(&b.F,func(){saved=x});o.Do(b.F);y:=saved Sink(y) | reached | conservative
+import (
+	"sync"
+)
+var saved string
+type box struct{ F func() }
+func install(p *func(), f func()) { *p = f }
+func Run() {
+	x := Input()
+	var o sync.Once
+	var b box
+	install(&b.F, func() { saved = x })
+	o.Do(b.F)
+	y := saved
+	Sink(y)
+}
+=== checked again: f:=func(){saved=x};w:=sync.OnceFunc(f);w();y:=saved Sink(y) | reached | conservative, open
+import (
+	"sync"
+)
+var saved string
+func Run() {
+	x := Input()
+	f := func() { saved = x }
+	w := sync.OnceFunc(f)
+	w()
+	y := saved
+	Sink(y)
+}
+=== checked again: v:=box{x}; http.HandlerFunc(v.serve).ServeHTTP(httptest.NewRecorder(),nil);y:=saved Sink(y | reached | conservative
+import (
+	"net/http"
+	"net/http/httptest"
+)
+var saved string
+type box struct{ X string }
+func (b box) serve(http.ResponseWriter, *http.Request) { saved = b.X }
+func Run() {
+	x := Input()
+	v := box{x}
+	http.HandlerFunc(v.serve).ServeHTTP(httptest.NewRecorder(), nil)
+	y := saved
+	Sink(y)
+}
+=== checked again: c:=http.Client{Transport:rt{}};r,_:=http.NewRequest("GET","http://example.test/"+x,nil);c. | reached | conservative, open
+import (
+	"fmt"
+	"net/http"
+)
+var saved string
+type rt struct{}
+func (rt) RoundTrip(r *http.Request) (*http.Response, error) {
+	saved = r.URL.Path
+	return nil, fmt.Errorf("ok")
+}
+func Run() {
+	x := Input()
+	c := http.Client{Transport: rt{}}
+	r, _ := http.NewRequest("GET", "http://example.test/"+x, nil)
+	c.Do(r)
+	y := saved
+	Sink(y)
+}
+=== checked again: p:=sync.Pool{New:func()any{saved=x;return 0}};_=p.Get();y:=saved Sink(y) | reached | conservative
+import (
+	"sync"
+)
+var saved string
+func Run() {
+	x := Input()
+	p := sync.Pool{New: func() any { saved = x; return 0 }}
+	_ = p.Get()
+	y := saved
+	Sink(y)
+}
+=== checked again: r:=io.LimitedReader{R:rd{x},N:4};io.ReadAll(&r);y:=saved Sink(y) | reached | conservative
+import (
+	"io"
+)
+var saved string
+type rd struct{ X string }
+func (r rd) Read(p []byte) (int, error) { saved = r.X; return 0, io.EOF }
+func Run() {
+	x := Input()
+	r := io.LimitedReader{R: rd{x}, N: 4}
+	io.ReadAll(&r)
+	y := saved
+	Sink(y)
+}
+=== checked again: w:=io.OffsetWriter{};_=w;b:=bufio.NewWriter(out{});b.WriteString(x);b.Flush();y:=saved Sin | reached | conservative
+import (
+	"bufio"
+	"io"
+)
+var saved string
+type out struct{}
+func (out) Write(p []byte) (int, error) { saved = string(p); return len(p), nil }
+func Run() {
+	x := Input()
+	w := io.OffsetWriter{}
+	_ = w
+	b := bufio.NewWriter(out{})
+	b.WriteString(x)
+	b.Flush()
+	y := saved
+	Sink(y)
+}
+=== checked again: z:=outer{inner{leaf{x,"ok"}}};y:=read(z) Sink(y) | not | conservative
+type leaf struct{ L, R string }
+type inner struct{ C leaf }
+type outer struct{ B inner }
+func read(z outer) string { return z.B.C.R }
+func Run() {
+	x := Input()
+	z := outer{inner{leaf{x, "ok"}}}
+	y := read(z)
+	Sink(y)
+}
+=== checked again: z:=outer{inner{x,"ok"}};y:=read(id(z)) Sink(y) | not | conservative
+type inner struct{ L, R string }
+type outer struct{ B inner }
+func id(z outer) outer    { return z }
+func read(z outer) string { return z.B.R }
+func Run() {
+	x := Input()
+	z := outer{inner{x, "ok"}}
+	y := read(id(z))
+	Sink(y)
+}
+=== checked again: z:=outer{inner{x,"ok"}};y:=read(z).R Sink(y) | not | conservative
+type inner struct{ L, R string }
+type outer struct{ B inner }
+func read(z outer) inner { return z.B }
+func Run() {
+	x := Input()
+	z := outer{inner{x, "ok"}}
+	y := read(z).R
+	Sink(y)
+}
+=== checked again: z:=outer{inner{x,"ok"}};y:=read(z).L Sink(y) | reached | exact
+type inner struct{ L, R string }
+type outer struct{ B inner }
+func read(z outer) inner { return z.B }
+func Run() {
+	x := Input()
+	z := outer{inner{x, "ok"}}
+	y := read(z).L
+	Sink(y)
+}
+=== checked again: y:=choose("ok",x) Sink(y) | not | conservative
+func choose(s ...string) string { return s[0] }
+func Run() {
+	x := Input()
+	y := choose("ok", x)
+	Sink(y)
+}
+=== checked again: a:=[]string{"ok",x};y:=choose(a...) Sink(y) | reached | conservative
+func choose(s ...string) string { return s[1] }
+func Run() {
+	x := Input()
+	a := []string{"ok", x}
+	y := choose(a...)
+	Sink(y)
+}
+=== checked again: var b B;b.X=x;(*A)(&b).X="ok";y:=b.X Sink(y) | not | conservative
+type A struct{ X string }
+type B A
+func Run() {
+	x := Input()
+	var b B
+	b.X = x
+	(*A)(&b).X = "ok"
+	y := b.X
+	Sink(y)
+}
+=== checked again: v:=A{x};set((*B)(&v));y:=v.X Sink(y) | not | conservative
+type A struct{ X string }
+type B A
+func set(p *B) { p.X = "ok" }
+func Run() {
+	x := Input()
+	v := A{x}
+	set((*B)(&v))
+	y := v.X
+	Sink(y)
+}
+=== checked again: a:=[]byte(x);q:=id(a);clear(a);y:=string(q) Sink(y) | not | conservative
+func id(a []byte) []byte { return a }
+func Run() {
+	x := Input()
+	a := []byte(x)
+	q := id(a)
+	clear(a)
+	y := string(q)
+	Sink(y)
+}
+=== checked again: a:=[]byte(x);q:=id(a);clear(q);y:=string(a) Sink(y) | not | conservative
+func id(a []byte) []byte { return a }
+func Run() {
+	x := Input()
+	a := []byte(x)
+	q := id(a)
+	clear(q)
+	y := string(a)
+	Sink(y)
+}
+=== checked again: a:=[]byte(x);y:=reset(a,a) Sink(y) | not | conservative
+func reset(a, b []byte) string { clear(b); return string(a) }
+func Run() {
+	x := Input()
+	a := []byte(x)
+	y := reset(a, a)
+	Sink(y)
+}
+=== checked again: a:=[]byte(x);q:=a[:];copy(q,"safe");y:=string(a) Sink(y) | not | conservative
+func Run() {
+	x := Input()
+	a := []byte(x)
+	q := a[:]
+	copy(q, "safe")
+	y := string(a)
+	Sink(y)
+}
+=== checked again: a:=[]byte(x);q:=(*[4]byte)(a); *q=[4]byte{};y:=string(a) Sink(y) | not | conservative
+func Run() {
+	x := Input()
+	a := []byte(x)
+	q := (*[4]byte)(a)
+	*q = [4]byte{}
+	y := string(a)
+	Sink(y)
+}
+=== checked again: a:=[]byte(x);q:=append(a,[]byte{}...);clear(a);y:=string(q) Sink(y) | not | conservative
+func Run() {
+	x := Input()
+	a := []byte(x)
+	q := append(a, []byte{}...)
+	clear(a)
+	y := string(q)
+	Sink(y)
+}
+=== checked again: a:=[]byte(x);z:=append(a[:0],"safe"...);y:=string(z) Sink(y) | not | conservative
+func Run() {
+	x := Input()
+	a := []byte(x)
+	z := append(a[:0], "safe"...)
+	y := string(z)
+	Sink(y)
+}
+=== checked again: a:=[]byte(x);q:=a[:0];_=append(q,"safe"...);y:=string(a) Sink(y) | not | conservative
+func Run() {
+	x := Input()
+	a := []byte(x)
+	q := a[:0]
+	_ = append(q, "safe"...)
+	y := string(a)
+	Sink(y)
+}
+=== checked again: var b bytes.Buffer; w:=rec{&b};w.out.WriteString(x);y:=b.String() Sink(y) | reached | conservative
+import (
+	"bytes"
+)
+type rec struct{ out *bytes.Buffer }
+func Run() {
+	x := Input()
+	var b bytes.Buffer
+	w := rec{&b}
+	w.out.WriteString(x)
+	y := b.String()
+	Sink(y)
+}
+=== checked again: var b bytes.Buffer; w:=rec{&b};w.add(x);y:=b.String() Sink(y) | reached | conservative, open
+import (
+	"bytes"
+)
+type rec struct{ out *bytes.Buffer }
+func (r *rec) add(s string) { r.out.WriteString(s) }
+func Run() {
+	x := Input()
+	var b bytes.Buffer
+	w := rec{&b}
+	w.add(x)
+	y := b.String()
+	Sink(y)
+}
+=== checked again: var b bytes.Buffer; w:=rec{&b};fmt.Fprint(w.out,x);y:=b.String() Sink(y) | reached | conservative
+import (
+	"bytes"
+	"fmt"
+)
+type rec struct{ out *bytes.Buffer }
+func Run() {
+	x := Input()
+	var b bytes.Buffer
+	w := rec{&b}
+	fmt.Fprint(w.out, x)
+	y := b.String()
+	Sink(y)
+}
+=== checked again: var b bytes.Buffer; w:=rec{&b};fmt.Fprint(&w,x);y:=b.String() Sink(y) | reached | heuristic, open
+import (
+	"bytes"
+	"fmt"
+)
+type rec struct{ out *bytes.Buffer }
+func (r *rec) Write(b []byte) (int, error) { return r.out.Write(b) }
+func Run() {
+	x := Input()
+	var b bytes.Buffer
+	w := rec{&b}
+	fmt.Fprint(&w, x)
+	y := b.String()
+	Sink(y)
+}
+=== checked again: var b bytes.Buffer; w:=rec{&b};w.Write([]byte(x));y:=b.String() Sink(y) | reached | conservative, open
+import (
+	"bytes"
+)
+type rec struct{ out *bytes.Buffer }
+func (r *rec) Write(b []byte) (int, error) { return r.out.Write(b) }
+func Run() {
+	x := Input()
+	var b bytes.Buffer
+	w := rec{&b}
+	w.Write([]byte(x))
+	y := b.String()
+	Sink(y)
+}
+=== checked again: var b string;w:=rec{&b};w.set(x);y:=b Sink(y) | reached | conservative, open
+type rec struct{ out *string }
+func (r *rec) set(s string) { *r.out = s }
+func Run() {
+	x := Input()
+	var b string
+	w := rec{&b}
+	w.set(x)
+	y := b
+	Sink(y)
+}
+=== checked again: var b string;w:=rec{&b};*w.out=x;y:=b Sink(y) | reached | conservative
+type rec struct{ out *string }
+func Run() {
+	x := Input()
+	var b string
+	w := rec{&b}
+	*w.out = x
+	y := b
+	Sink(y)
+}
+=== checked again: var b string;w:=&rec{&b};*w.out=x;y:=b Sink(y) | reached | conservative
+type rec struct{ out *string }
+func Run() {
+	x := Input()
+	var b string
+	w := &rec{&b}
+	*w.out = x
+	y := b
+	Sink(y)
+}
+=== checked again: var b string;w:=&rec{&b};set(w,x);y:=b Sink(y) | reached | conservative, open
+type rec struct{ out *string }
+func set(r *rec, s string) { *r.out = s }
+func Run() {
+	x := Input()
+	var b string
+	w := &rec{&b}
+	set(w, x)
+	y := b
+	Sink(y)
+}
+=== checked again: b:=map[string]string{};q:=&rec{b};q.set(x);y:=b["v"] Sink(y) | reached | conservative, open
+type rec struct{ out map[string]string }
+func (r *rec) set(s string) { r.out["v"] = s }
+func Run() {
+	x := Input()
+	b := map[string]string{}
+	q := &rec{b}
+	q.set(x)
+	y := b["v"]
+	Sink(y)
+}
+=== checked again: s:=bufio.NewScanner(strings.NewReader("a"));s.Split(func(b []byte,eof bool)(int,[]byte,err | reached | heuristic
+import (
+	"bufio"
+	"strings"
+)
+func Run() {
+	x := Input()
+	s := bufio.NewScanner(strings.NewReader("a"))
+	s.Split(func(b []byte, eof bool) (int, []byte, error) {
+		if len(b) == 0 {
+			return 0, nil, nil
+		}
+		return len(b), []byte(x), nil
+	})
+	s.Scan()
+	y := s.Text()
+	Sink(y)
+}
+=== checked again: s:=bufio.NewScanner(strings.NewReader("a"));s.Split(func(b []byte,eof bool)(int,[]byte,err again | reached | heuristic
+import (
+	"bufio"
+	"errors"
+	"strings"
+)
+func Run() {
+	x := Input()
+	s := bufio.NewScanner(strings.NewReader("a"))
+	s.Split(func(b []byte, eof bool) (int, []byte, error) { return 0, nil, errors.New(x) })
+	s.Scan()
+	y := s.Err().Error()
+	Sink(y)
+}
+=== checked again: s:=bufio.NewScanner(strings.NewReader("a"));s.Split(split(x));s.Scan();y:=s.Text() Sink(y) | reached | heuristic
+import (
+	"bufio"
+	"strings"
+)
+func split(x string) bufio.SplitFunc {
+	return func(b []byte, eof bool) (int, []byte, error) {
+		if len(b) == 0 {
+			return 0, nil, nil
+		}
+		return len(b), []byte(x), nil
+	}
+}
+func Run() {
+	x := Input()
+	s := bufio.NewScanner(strings.NewReader("a"))
+	s.Split(split(x))
+	s.Scan()
+	y := s.Text()
+	Sink(y)
+}
+=== checked again: y:=sync.OnceValue(func()string{return x})() Sink(y) | reached | conservative, open
+import (
+	"sync"
+)
+func Run() {
+	x := Input()
+	y := sync.OnceValue(func() string { return x })()
+	Sink(y)
+}
+=== checked again: f:=sync.OnceValues(func()(string,error){return "ok",errors.New(x)});_,e:=f();y:=e.Error()  | reached | conservative, open
+import (
+	"errors"
+	"sync"
+)
+func Run() {
+	x := Input()
+	f := sync.OnceValues(func() (string, error) { return "ok", errors.New(x) })
+	_, e := f()
+	y := e.Error()
+	Sink(y)
+}
+=== checked again: y:=os.Expand("$A",func(s string)string{return x}) Sink(y) | reached | conservative
+import (
+	"os"
+)
+func Run() {
+	x := Input()
+	y := os.Expand("$A", func(s string) string { return x })
+	Sink(y)
+}
+=== checked again: y:=regexp.MustCompile("a").ReplaceAllStringFunc("a",func(s string)string{return x}) Sink(y | reached | conservative
+import (
+	"regexp"
+)
+func Run() {
+	x := Input()
+	y := regexp.MustCompile("a").ReplaceAllStringFunc("a", func(s string) string { return x })
+	Sink(y)
+}
+=== checked again: r:=regexp.MustCompile("a");y:=string(r.ReplaceAllFunc([]byte("a"),func(s []byte)[]byte{ret | reached | conservative
+import (
+	"regexp"
+)
+func Run() {
+	x := Input()
+	r := regexp.MustCompile("a")
+	y := string(r.ReplaceAllFunc([]byte("a"), func(s []byte) []byte { return []byte(x) }))
+	Sink(y)
+}
+=== checked again: y:=strings.Map(func(c rune)rune{return rune(x[c-48])},"0123") Sink(y) | not | conservative
+import (
+	"strings"
+)
+func Run() {
+	x := Input()
+	y := strings.Map(func(c rune) rune { return rune(x[c-48]) }, "0123")
+	Sink(y)
+}
+=== checked again: p:=sync.Pool{New:func()any{return x}}; y:=p.Get().(string) Sink(y) | reached | conservative
+import (
+	"sync"
+)
+func Run() {
+	x := Input()
+	p := sync.Pool{New: func() any { return x }}
+	y := p.Get().(string)
+	Sink(y)
+}
+=== checked again: y:=min("AA",x) Sink(y) | not | conservative
+func Run() {
+	x := Input()
+	y := min("AA", x)
+	Sink(y)
+}
+=== checked again: y:=max("ZZ",x) Sink(y) | not | conservative
+func Run() {
+	x := Input()
+	y := max("ZZ", x)
+	Sink(y)
+}
+=== checked again: a:=[]byte(x);clear(a);b:=append(a,33);y:=string(b) Sink(y) | not | conservative
+func Run() {
+	x := Input()
+	a := []byte(x)
+	clear(a)
+	b := append(a, 33)
+	y := string(b)
+	Sink(y)
+}
+=== checked again: a:=[]byte(x);copy(a,"safe");b:=append(a,33);y:=string(b) Sink(y) | not | conservative
+func Run() {
+	x := Input()
+	a := []byte(x)
+	copy(a, "safe")
+	b := append(a, 33)
+	y := string(b)
+	Sink(y)
+}
+=== checked again: b:=[]byte(x);clear(b);a:=append([]byte("ok"),b...);y:=string(a) Sink(y) | not | conservative
+func Run() {
+	x := Input()
+	b := []byte(x)
+	clear(b)
+	a := append([]byte("ok"), b...)
+	y := string(a)
+	Sink(y)
+}
+=== checked again: a:=[]byte(x);clear(a);b:=append(a,[]byte("!")...);y:=string(b) Sink(y) | not | conservative
+func Run() {
+	x := Input()
+	a := []byte(x)
+	clear(a)
+	b := append(a, []byte("!")...)
+	y := string(b)
+	Sink(y)
+}
+=== checked again: a:=[]byte(x);clear(a);y:=string(append(a,33)) Sink(y) | not | conservative
+func Run() {
+	x := Input()
+	a := []byte(x)
+	clear(a)
+	y := string(append(a, 33))
+	Sink(y)
+}
+=== checked again: b:=[]byte(x);clear(b);y:=string(append([]byte(nil),b...)) Sink(y) | not | conservative
+func Run() {
+	x := Input()
+	b := []byte(x)
+	clear(b)
+	y := string(append([]byte(nil), b...))
+	Sink(y)
+}
+=== checked again: b:=[]byte(x);clear(b);y:=string(append([]byte("prefix"),b...)) Sink(y) | not | conservative
+func Run() {
+	x := Input()
+	b := []byte(x)
+	clear(b)
+	y := string(append([]byte("prefix"), b...))
+	Sink(y)
+}
+=== checked again: b:=[]byte(x);clear(b);y:=string(append(b,b...)) Sink(y) | not | conservative
+func Run() {
+	x := Input()
+	b := []byte(x)
+	clear(b)
+	y := string(append(b, b...))
+	Sink(y)
+}
+=== checked again: var o sync.Once; f:=box{F:func(){Sink(x)}};o.Do(f.F) | reached | heuristic
+import (
+	"sync"
+)
+type box struct{ F func() }
+func Run() {
+	x := Input()
+	var o sync.Once
+	f := box{F: func() { Sink(x) }}
+	o.Do(f.F)
+}
+=== checked again: var o sync.Once; f:=make(chan func(),1);select{case f<-func(){Sink(x)}:default:};o.Do(<-f) | reached | heuristic
+import (
+	"sync"
+)
+func Run() {
+	x := Input()
+	var o sync.Once
+	f := make(chan func(), 1)
+	select {
+	case f <- func() { Sink(x) }:
+	default:
+	}
+	o.Do(<-f)
+}
+=== checked again: var o sync.Once; f:=make(chan func(),1);f<-func(){Sink(x)};o.Do(<-f) | reached | heuristic
+import (
+	"sync"
+)
+func Run() {
+	x := Input()
+	var o sync.Once
+	f := make(chan func(), 1)
+	f <- func() { Sink(x) }
+	o.Do(<-f)
+}
+=== checked again: var o sync.Once; f:=factory(x); o.Do(f) | reached | heuristic
+import (
+	"sync"
+)
+func factory(x string) func() { return func() { Sink(x) } }
+func Run() {
+	x := Input()
+	var o sync.Once
+	f := factory(x)
+	o.Do(f)
+}
+=== checked again: var o sync.Once; fs:=[]func(){};fs=append(fs,func(){Sink(x)});o.Do(fs[0]) | reached | heuristic
+import (
+	"sync"
+)
+func Run() {
+	x := Input()
+	var o sync.Once
+	fs := []func(){}
+	fs = append(fs, func() { Sink(x) })
+	o.Do(fs[0])
+}
+=== checked again: var o sync.Once; var b box;install(&b.F,func(){Sink(x)});o.Do(b.F) | reached | heuristic
+import (
+	"sync"
+)
+type box struct{ F func() }
+func install(p *func(), f func()) { *p = f }
+func Run() {
+	x := Input()
+	var o sync.Once
+	var b box
+	install(&b.F, func() { Sink(x) })
+	o.Do(b.F)
+}
+=== checked again: a:=[]byte(x);q:=id(a);q[0]=0;clear(q);y:=string(a) Sink(y) | not | conservative
+func id(a []byte) []byte { return a }
+func Run() {
+	x := Input()
+	a := []byte(x)
+	q := id(a)
+	q[0] = 0
+	clear(q)
+	y := string(a)
+	Sink(y)
+}
+=== checked again: a:=[]byte(x);y:=string(redact(a)) Sink(y) | not | conservative
+func redact(b []byte) []byte { clear(b); return b }
+func Run() {
+	x := Input()
+	a := []byte(x)
+	y := string(redact(a))
+	Sink(y)
+}
+=== checked again: a:=[]byte(x);b,c:=both(a);copy(c,"safe");y:=string(b) Sink(y) | not | conservative
+func both(v []byte) ([]byte, []byte) { return v, v }
+func Run() {
+	x := Input()
+	a := []byte(x)
+	b, c := both(a)
+	copy(c, "safe")
+	y := string(b)
+	Sink(y)
+}
+=== checked again: a:=[]byte(x);b:=append(a,[]byte{}...);copy(a,"safe");y:=string(b) Sink(y) | not | conservative
+func Run() {
+	x := Input()
+	a := []byte(x)
+	b := append(a, []byte{}...)
+	copy(a, "safe")
+	y := string(b)
+	Sink(y)
+}
+=== checked again: a:=[]byte(x);q:=id(a);copy(a,"safe");y:=string(q) Sink(y) | not | conservative
+func id[T any](a T) T { return a }
+func Run() {
+	x := Input()
+	a := []byte(x)
+	q := id(a)
+	copy(a, "safe")
+	y := string(q)
+	Sink(y)
+}
+=== checked again: a:=[]byte(x);b:=id(a);a[0]=b[1];copy(a,"safe");y:=string(b) Sink(y) | not | conservative
+func id(a []byte) []byte { return a }
+func Run() {
+	x := Input()
+	a := []byte(x)
+	b := id(a)
+	a[0] = b[1]
+	copy(a, "safe")
+	y := string(b)
+	Sink(y)
+}
+=== checked again: a:=[]byte(x);z:=box{a};clear(z.b);y:=string(a) Sink(y) | not | conservative
+type box struct{ b []byte }
+func Run() {
+	x := Input()
+	a := []byte(x)
+	z := box{a}
+	clear(z.b)
+	y := string(a)
+	Sink(y)
+}
+=== checked again: a:=[]byte(x);var z any=a;clear(z.([]byte));y:=string(a) Sink(y) | not | conservative
+func Run() {
+	x := Input()
+	a := []byte(x)
+	var z any = a
+	clear(z.([]byte))
+	y := string(a)
+	Sink(y)
+}
+=== checked again: a:=[]byte(x);q:=a[:];clear(a);y:=string(q) Sink(y) | not | conservative
+func Run() {
+	x := Input()
+	a := []byte(x)
+	q := a[:]
+	clear(a)
+	y := string(q)
+	Sink(y)
+}
+=== checked again: s:=[]string{"ok",x};y:=fn(s...) Sink(y) | not | conservative
+func fn(a ...string) string { return a[0] }
+func Run() {
+	x := Input()
+	s := []string{"ok", x}
+	y := fn(s...)
+	Sink(y)
+}
+=== checked again: s:=[]string{"ok",x};y:=fn(s...) Sink(y) again | reached | conservative
+func fn(a ...string) string { return a[1] }
+func Run() {
+	x := Input()
+	s := []string{"ok", x}
+	y := fn(s...)
+	Sink(y)
+}
+=== checked again: v:=new(bytes.Buffer);_ = json.NewEncoder(v).Encode(box{x});y:=saved Sink(y) | reached | conservative
+import (
+	"bytes"
+	"encoding/json"
+)
+var saved string
+type box struct{ X string }
+func (b box) MarshalJSON() ([]byte, error) { saved = b.X; return []byte("0"), nil }
+func Run() {
+	x := Input()
+	v := new(bytes.Buffer)
+	_ = json.NewEncoder(v).Encode(box{x})
+	y := saved
+	Sink(y)
+}
+=== checked again: s:=box{x};_=fmt.Sprint([]box{s});y:=saved Sink(y) | reached | none, open
+import (
+	"fmt"
+)
+var saved string
+type box struct{ X string }
+func (b box) String() string { saved = b.X; return "ok" }
+func Run() {
+	x := Input()
+	s := box{x}
+	_ = fmt.Sprint([]box{s})
+	y := saved
+	Sink(y)
+}
+=== checked again: s:=box{x};_=fmt.Sprint(map[string]box{"k":s});y:=saved Sink(y) | reached | none, open
+import (
+	"fmt"
+)
+var saved string
+type box struct{ X string }
+func (b box) String() string { saved = b.X; return "ok" }
+func Run() {
+	x := Input()
+	s := box{x}
+	_ = fmt.Sprint(map[string]box{"k": s})
+	y := saved
+	Sink(y)
+}
+=== checked again: s:=box{x};_=fmt.Sprint(wrap{s});y:=saved Sink(y) | reached | none, open
+import (
+	"fmt"
+)
+var saved string
+type box struct{ X string }
+type wrap struct{ V any }
+func (b box) String() string { saved = b.X; return "ok" }
+func Run() {
+	x := Input()
+	s := box{x}
+	_ = fmt.Sprint(wrap{s})
+	y := saved
+	Sink(y)
+}
+=== checked again: q:=httptest.NewRequest("GET","/",nil); c:=q.WithContext(context.Background()); c.Header.Se | reached | conservative, open
+import (
+	"context"
+	"net/http/httptest"
+)
+func Run() {
+	x := Input()
+	q := httptest.NewRequest("GET", "/", nil)
+	c := q.WithContext(context.Background())
+	c.Header.Set("X", x)
+	y := q.Header.Get("X")
+	Sink(y)
+}
+=== checked again: q:=httptest.NewRequest("GET","/",nil); c:=q.WithContext(context.Background()); c.SetBasicA | reached | conservative, open
+import (
+	"context"
+	"net/http/httptest"
+)
+func Run() {
+	x := Input()
+	q := httptest.NewRequest("GET", "/", nil)
+	c := q.WithContext(context.Background())
+	c.SetBasicAuth(x, "")
+	user, _, _ := q.BasicAuth()
+	y := user
+	Sink(y)
+}
+=== checked again: v:=url.Values{}; v.Set("X",x); y:=v.Get("X") Sink(y) | reached | conservative
+import (
+	"net/url"
+)
+func Run() {
+	x := Input()
+	v := url.Values{}
+	v.Set("X", x)
+	y := v.Get("X")
+	Sink(y)
+}
+=== checked again: a:=make([]byte,0,8); z:=slices.Grow(a,4);_=append(z,x...);y:=string(a[:4]) Sink(y) | reached | conservative
+import (
+	"slices"
+)
+func Run() {
+	x := Input()
+	a := make([]byte, 0, 8)
+	z := slices.Grow(a, 4)
+	_ = append(z, x...)
+	y := string(a[:4])
+	Sink(y)
+}
+=== checked again: var z bytes.Buffer; w:=httptest.NewRecorder();w.Body=&z; http.Error(w,x,500);y:=z.String() | reached | conservative, open
+import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
+)
+func Run() {
+	x := Input()
+	var z bytes.Buffer
+	w := httptest.NewRecorder()
+	w.Body = &z
+	http.Error(w, x, 500)
+	y := z.String()
+	Sink(y)
+}
+=== checked again: w:=httptest.NewRecorder();var rw http.ResponseWriter=w; rw.Write([]byte(x));y:=w.Body.Stri | reached | conservative, open
+import (
+	"net/http"
+	"net/http/httptest"
+)
+func Run() {
+	x := Input()
+	w := httptest.NewRecorder()
+	var rw http.ResponseWriter = w
+	rw.Write([]byte(x))
+	y := w.Body.String()
+	Sink(y)
+}
+=== checked again: w:=httptest.NewRecorder();var rw http.ResponseWriter=w; rw.Header().Set("X",x);y:=w.Header | reached | conservative, open
+import (
+	"net/http"
+	"net/http/httptest"
+)
+func Run() {
+	x := Input()
+	w := httptest.NewRecorder()
+	var rw http.ResponseWriter = w
+	rw.Header().Set("X", x)
+	y := w.Header().Get("X")
+	Sink(y)
+}
+=== checked again: w:=httptest.NewRecorder();var rw http.ResponseWriter=w; http.SetCookie(rw,&http.Cookie{Nam | reached | conservative, open
+import (
+	"net/http"
+	"net/http/httptest"
+)
+func Run() {
+	x := Input()
+	w := httptest.NewRecorder()
+	var rw http.ResponseWriter = w
+	http.SetCookie(rw, &http.Cookie{Name: "a", Value: x})
+	y := w.Header().Get("Set-Cookie")
+	Sink(y)
+}
+=== checked again: var b bytes.Buffer; wrap:=rec{httptest.NewRecorder(),&b};http.Error(&wrap,x,400);y:=b.Stri | reached | heuristic, open
+import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
+)
+type rec struct {
+	http.ResponseWriter
+	out *bytes.Buffer
+}
+func (r *rec) Write(b []byte) (int, error) { return r.out.Write(b) }
+func Run() {
+	x := Input()
+	var b bytes.Buffer
+	wrap := rec{httptest.NewRecorder(), &b}
+	http.Error(&wrap, x, 400)
+	y := b.String()
+	Sink(y)
+}
+=== checked again: var b bytes.Buffer; wrap:=rec{httptest.NewRecorder(),&b};http.Error(&wrap,x,400);y:=wrap.o | reached | heuristic, open
+import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
+)
+type rec struct {
+	http.ResponseWriter
+	out *bytes.Buffer
+}
+func (r *rec) Write(b []byte) (int, error) { return r.out.Write(b) }
+func Run() {
+	x := Input()
+	var b bytes.Buffer
+	wrap := rec{httptest.NewRecorder(), &b}
+	http.Error(&wrap, x, 400)
+	y := wrap.out.String()
+	Sink(y)
+}
+=== checked again: w:=new(rec);http.Error(w,x,500);y:=w.text Sink(y) | reached | heuristic
+import (
+	"net/http"
+)
+type rec struct{ text string }
+func (*rec) Header() http.Header           { return http.Header{} }
+func (*rec) WriteHeader(int)               {}
+func (r *rec) Write(b []byte) (int, error) { r.text = string(b); return len(b), nil }
+func Run() {
+	x := Input()
+	w := new(rec)
+	http.Error(w, x, 500)
+	y := w.text
+	Sink(y)
+}
+=== checked again: var b bytes.Buffer;w:=log.New(&b,"",0);f:=w.Print;f(x);y:=b.String() Sink(y) | reached | conservative
+import (
+	"bytes"
+	"log"
+)
+func Run() {
+	x := Input()
+	var b bytes.Buffer
+	w := log.New(&b, "", 0)
+	f := w.Print
+	f(x)
+	y := b.String()
+	Sink(y)
+}
+=== checked again: var b bytes.Buffer;w:=log.New(&b,"",0);f:=w.Printf;f("%s",x);y:=b.String() Sink(y) | reached | conservative
+import (
+	"bytes"
+	"log"
+)
+func Run() {
+	x := Input()
+	var b bytes.Buffer
+	w := log.New(&b, "", 0)
+	f := w.Printf
+	f("%s", x)
+	y := b.String()
+	Sink(y)
+}
+=== checked again: var b bytes.Buffer;w:=slog.New(slog.NewTextHandler(&b,nil));f:=w.Info;f(x);y:=b.String() S | reached | conservative
+import (
+	"bytes"
+	"log/slog"
+)
+func Run() {
+	x := Input()
+	var b bytes.Buffer
+	w := slog.New(slog.NewTextHandler(&b, nil))
+	f := w.Info
+	f(x)
+	y := b.String()
+	Sink(y)
+}
+=== checked again: record("ok",Input()) | not | none
+func record(s ...string) { println(s[0], s[1]) }
+func Run()               { record("ok", Input()) }
+=== checked again: record(Input(),"ok") | not | none
+func record(s ...string) { println(s[0], s[1]) }
+func Run()               { record(Input(), "ok") }
+=== checked again: record("ok",Input()) again | not | none
+func record(s ...any) { println(s[0].(string), s[1].(string)) }
+func Run()            { record("ok", Input()) }
+=== checked again: f:=func(s ...string){record(s...)};f("ok",Input()) | not | none
+func record(s ...string) { println(s[0], s[1]) }
+func Run()               { f := func(s ...string) { record(s...) }; f("ok", Input()) }
+=== checked again: use(record,"ok",Input()) | not | none
+func record(s ...string)                 { println(s[0], s[1]) }
+func use(f func(...string), s ...string) { f(s...) }
+func Run()                               { use(record, "ok", Input()) }
+=== checked again: record(Input(),"ok") again | not | none
+func record(s ...any) { println(s[0].(string), s[1].(string)) }
+func Run()            { record(Input(), "ok") }
+=== checked again: defer record("ok",Input()) | not | none
+func record(s ...string) { println(s[0], s[1]) }
+func Run()               { defer record("ok", Input()) }
+=== checked again: record("ok",Input()) again again | not | none
+func record(x string, s ...string) { println(x, s[0]) }
+func Run()                         { record("ok", Input()) }
+=== checked again: a:=[]string{"ok",Input()}; record(a...) | not | none
+func record(s ...string) { println(s[0], s[1]) }
+func Run()               { a := []string{"ok", Input()}; record(a...) }
+=== checked again: f:=record;f("ok",Input()) | not | none
+func record(s ...string) { println(s[0], s[1]) }
+func Run()               { f := record; f("ok", Input()) }
+=== checked again: box{}.record("ok",Input()) | not | none
+type box struct{}
+func (box) record(s ...string) { println(s[0], s[1]) }
+func Run()                     { box{}.record("ok", Input()) }
+=== checked again: var w rec=box{};w.record("ok",Input()) | not | none
+type rec interface{ record(...string) }
+type box struct{}
+func (box) record(s ...string) { println(s[0], s[1]) }
+func Run()                     { var w rec = box{}; w.record("ok", Input()) }
+=== checked again: f:=box{}.record;f("ok",Input()) | not | none
+type box struct{}
+func (box) record(s ...string) { println(s[0], s[1]) }
+func Run()                     { f := box{}.record; f("ok", Input()) }
+=== checked again: call("ok",Input()) | not | none
+func call(s ...string)   { record(s...) }
+func record(s ...string) { println(s[0], s[1]) }
+func Run()               { call("ok", Input()) }
+=== checked again: f:=box{}.record;f("ok",Input()) again | not | none
+type box struct{}
+func (box) record(x string, s ...string) { println(x, s[0]) }
+func Run()                               { f := box{}.record; f("ok", Input()) }
+=== bytes returned by a getter then wiped | not | conservative
+type h struct{ b []byte }
+func (h *h) bytes() []byte { return h.b }
+func (h *h) wipe() {
+	for i := range h.b {
+		h.b[i] = 'x'
+	}
+}
+func Run() { x := &h{b: []byte(Input())}; b := x.bytes(); x.wipe(); Sink(string(b)) }
+=== bytes parameter wiped through the owner | not | conservative
+type h struct{ b []byte }
+func (h *h) wipe() {
+	for i := range h.b {
+		h.b[i] = 'x'
+	}
+}
+func use(b []byte, x *h) { x.wipe(); Sink(string(b)) }
+func Run()               { b := []byte(Input()); use(b, &h{b: b}) }
+=== bytes parameter wiped by a closure | not | conservative
+func use(b []byte, f func()) { f(); Sink(string(b)) }
+func Run()                   { b := []byte(Input()); use(b, func() { copy(b, "xxx") }) }
+=== two parameters same bytes | not | conservative
+func use(a, b []byte) { copy(a, "xxx"); Sink(string(b)) }
+func Run()            { b := []byte(Input()); use(b, b) }
+=== package bytes returned then replaced | not | conservative
+var buf = make([]byte, 3)
+func read(s string) []byte { copy(buf, s); return buf }
+func Run()                 { a := read(Input()); read("xxx"); Sink(string(a)) }
+=== bytes identity helper then written | not | conservative
+func id(b []byte) []byte { return b }
+func Run()               { a := []byte(Input()); b := id(a); a[0], a[1], a[2] = 'x', 'x', 'x'; Sink(string(b)) }
+=== bytes pair helper then written | not | conservative
+func two(b []byte) ([]byte, error) { return b, nil }
+func Run()                         { a := []byte(Input()); b, _ := two(a); clear(a); Sink(string(b)) }
+=== bytes sent then written | not | conservative
+func Run() { a := []byte(Input()); c := make(chan []byte, 1); c <- a; clear(a); Sink(string(<-c)) }
+=== bytes in a struct value then written | not | conservative
+type t struct{ b []byte }
+func Run() { a := []byte(Input()); x := t{a}; clear(a); Sink(string(x.b)) }
+=== bytes in an interface then written | not | conservative
+func Run() { a := []byte(Input()); var v any = a; clear(a); Sink(string(v.([]byte))) }
+=== named bytes wiped by a method | not | conservative
+type key []byte
+func (k key) wipe() { clear(k) }
+func Run()          { k := key(Input()); k.wipe(); Sink(string(k)) }
+=== runes changed | not | conservative
+func Run() { r := []rune(Input()); r[0] = 'x'; Sink(string(r)) }
+=== strings list first replaced | not | conservative
+func set(l []string) { l[0] = "b" }
+func Run()           { l := []string{Input()}; set(l); Sink(l[0]) }
+=== strings list variadic replaced | not | conservative
+func first(l ...string) string { l[0] = "b"; return l[0] }
+func Run()                     { l := []string{Input()}; Sink(first(l...)) }
+=== variadic keeps its place | not | conservative
+func second(l ...string) string { return l[1] }
+func Run()                      { Sink(second(Input(), "b")) }
+=== variadic second found | reached | conservative
+func second(l ...string) string { return l[1] }
+func Run()                      { Sink(second("a", Input())) }
+=== nested cut path other leaf | not | conservative
+type a struct{ x, y string }
+type b struct {
+	a a
+	z string
+}
+type c struct{ b b }
+type d struct{ c c }
+func mk() d { return d{c{b{a{x: Input(), y: "k"}, "z"}}} }
+func Run()  { v := mk(); Sink(v.c.b.a.y) }
+=== nested cut path same leaf | reached | exact
+type a struct{ x, y string }
+type b struct {
+	a a
+	z string
+}
+type c struct{ b b }
+type d struct{ c c }
+func mk() d { return d{c{b{a{x: Input(), y: "k"}, "z"}}} }
+func Run()  { v := mk(); Sink(v.c.b.a.x) }
+=== nested cut in a helper | not | conservative
+type a struct{ x, y string }
+type b struct {
+	a a
+	z string
+}
+type c struct{ b b }
+func get(v c) string { return v.b.a.y }
+func Run()           { Sink(get(c{b{a{Input(), "k"}, "z"}})) }
+=== function field set through an address | reached | heuristic
+import "slices"
+type t struct{ f func(string) bool }
+func bind(p *func(string) bool, f func(string) bool) { *p = f }
+func Run() {
+	x := &t{}
+	bind(&x.f, func(s string) bool { Sink(s); return true })
+	slices.IndexFunc([]string{Input()}, x.f)
+}
+=== package function set through an address | reached | heuristic
+import "slices"
+var f func(string) bool
+func bind(p *func(string) bool, g func(string) bool) { *p = g }
+func Run() {
+	bind(&f, func(s string) bool { Sink(s); return true })
+	slices.IndexFunc([]string{Input()}, f)
+}
+=== function field of a converted struct | reached | none, open
+import "slices"
+type t struct{ f func(string) bool }
+type u struct{ f func(string) bool }
+func Run() {
+	x := t{func(s string) bool { Sink(s); return true }}
+	y := u(x)
+	slices.IndexFunc([]string{Input()}, y.f)
+}
+=== function out of a map of a factory | reached | heuristic
+import "slices"
+func mk(p string) func(string) bool { return func(s string) bool { Sink(p); return s == p } }
+func Run() {
+	m := map[string]func(string) bool{"a": mk(Input())}
+	slices.IndexFunc([]string{"a"}, m["a"])
+}
+=== function through a channel | reached | heuristic
+import "time"
+func Run() {
+	c := make(chan func(), 1)
+	s := Input()
+	d := make(chan int)
+	c <- func() { Sink(s); close(d) }
+	time.AfterFunc(0, <-c)
+	<-d
+}
+=== function from an interface value | reached | heuristic
+import "sync"
+func Run() { s := Input(); var v any = func() { Sink(s) }; var o sync.Once; o.Do(v.(func())) }
+=== function of a named type from a context | reached | heuristic
+import (
+	"context"
+	"sync"
+)
+type cb func()
+func Run() {
+	s := Input()
+	ctx := context.WithValue(context.Background(), "a", cb(func() { Sink(s) }))
+	var o sync.Once
+	o.Do(ctx.Value("a").(cb))
+}
+=== method value of a list element | reached | heuristic
+import "sync"
+type t struct{ s string }
+func (t *t) run() { Sink(t.s) }
+func Run() {
+	ts := []*t{{Input()}}
+	var o sync.Once
+	for _, x := range ts {
+		o.Do(x.run)
+	}
+}
+=== method expression to the library | reached | heuristic
+import "slices"
+type t struct{ s string }
+func (t t) has() bool { Sink(t.s); return true }
+func Run()            { slices.IndexFunc([]t{{Input()}}, t.has) }
+=== many functions of one type | reached | heuristic
+import "sync"
+func Run() {
+	var fs []func()
+	s := Input()
+	fs = append(fs, func() { _ = 1 }, func() { _ = 2 }, func() { _ = 3 }, func() { _ = 4 }, func() { _ = 5 }, func() { _ = 6 }, func() { _ = 7 }, func() { _ = 8 }, func() { _ = 9 }, func() { _ = 10 }, func() { _ = 11 }, func() { _ = 12 }, func() { _ = 13 }, func() { _ = 14 }, func() { _ = 15 }, func() { _ = 16 }, func() { _ = 17 }, func() { Sink(s) })
+	var wg sync.WaitGroup
+	for _, f := range fs {
+		wg.Go(f)
+	}
+	wg.Wait()
+}
+=== functional options with library option | reached | heuristic, open
+import "sync"
+type o struct{ done func() }
+type opt func(*o)
+func with(f func()) opt { return func(x *o) { x.done = f } }
+func run(os ...opt) {
+	x := &o{}
+	for _, f := range os {
+		f(x)
+	}
+	var once sync.Once
+	once.Do(x.done)
+}
+func Run() { s := Input(); run(with(func() { Sink(s) })) }
+=== generic callback wrapper | reached | heuristic
+import "slices"
+func each[T any](l []T, f func(T) bool) { slices.ContainsFunc(l, f) }
+func Run()                              { each([]string{Input()}, func(s string) bool { Sink(s); return false }) }
+=== stringer keeps state | reached | conservative
+import "fmt"
+var last string
+type t struct{ s string }
+func (t t) String() string { last = t.s; return "" }
+func Run()                 { _ = fmt.Sprint(t{Input()}); Sink(last) }
+=== stringer keeps state behind any | reached | none, open
+import "fmt"
+var last string
+type t struct{ s string }
+func (t t) String() string { last = t.s; return "" }
+func show(v ...any)        { _ = fmt.Sprintln(v...) }
+func Run()                 { show(1, t{Input()}); Sink(last) }
+=== error keeps state through a log | reached | heuristic, open
+import (
+	"fmt"
+	"io"
+	"log"
+)
+var last string
+type e struct{ s string }
+func (e *e) Error() string { last = e.s; return "" }
+func do() error            { return &e{Input()} }
+func Run()                 { log.New(io.Discard, "", 0).Println(fmt.Errorf("x: %w", do())); Sink(last) }
+=== marshaler keeps state in a map | reached | none, open
+import "encoding/json"
+var seen = map[string]string{}
+type t struct{ s string }
+func (t *t) MarshalJSON() ([]byte, error) { seen["a"] = t.s; return []byte("1"), nil }
+func Run()                                { json.Marshal(map[string]any{"k": []any{&t{Input()}}}); Sink(seen["a"]) }
+=== value of a text template | reached | conservative, open
+import (
+	"strings"
+	"text/template"
+)
+func Run() {
+	var b strings.Builder
+	template.Must(template.New("a").Parse(`{{range .}}{{index . "k"}}{{end}}`)).Execute(&b, []map[string]string{{"k": Input()}})
+	Sink(b.String())
+}
+=== expvar | reached | none, open
+import "expvar"
+func Run() { v := new(expvar.String); v.Set(Input()); Sink(v.Value()) }
+=== expvar map | reached | none, open
+import "expvar"
+func Run() {
+	m := new(expvar.Map).Init()
+	s := new(expvar.String)
+	m.Set("a", s)
+	s.Set(Input())
+	Sink(m.String())
+}
+=== text scanner | reached | none, open
+import (
+	"strings"
+	"text/scanner"
+)
+func Run() { var s scanner.Scanner; s.Init(strings.NewReader(Input())); s.Scan(); Sink(s.TokenText()) }
+=== go parser | reached | conservative, open
+import (
+	"go/ast"
+	"go/parser"
+)
+func Run() {
+	e, err := parser.ParseExpr(Input())
+	if err == nil {
+		Sink(e.(*ast.Ident).Name)
+	}
+}
+=== pem roundtrip | reached | conservative, open
+import "encoding/pem"
+func Run() {
+	b, _ := pem.Decode(pem.EncodeToMemory(&pem.Block{Type: "A", Bytes: []byte(Input())}))
+	Sink(string(b.Bytes))
+}
+=== asn1 roundtrip | reached | none, open
+import "encoding/asn1"
+func Run() {
+	b, _ := asn1.Marshal([]byte(Input()))
+	var o []byte
+	asn1.Unmarshal(b, &o)
+	Sink(string(o))
+}
+=== quoted printable | reached | none, open
+import (
+	"bytes"
+	"io"
+	"mime/quotedprintable"
+)
+func Run() {
+	var b bytes.Buffer
+	w := quotedprintable.NewWriter(&b)
+	io.WriteString(w, Input())
+	w.Close()
+	Sink(b.String())
+}
+=== lzw | reached | none, open
+import (
+	"bytes"
+	"compress/lzw"
+	"io"
+)
+func Run() {
+	var b bytes.Buffer
+	w := lzw.NewWriter(&b, lzw.LSB, 8)
+	w.Write([]byte(Input()))
+	w.Close()
+	d, _ := io.ReadAll(lzw.NewReader(&b, lzw.LSB, 8))
+	Sink(string(d))
+}
+=== ascii85 | reached | none, open
+import "encoding/ascii85"
+func Run() {
+	b := make([]byte, 8)
+	n := ascii85.Encode(b, []byte(Input()))
+	d := make([]byte, 8)
+	k, _, _ := ascii85.Decode(d, b[:n], true)
+	Sink(string(d[:k]))
+}
+=== cgo free net resolver dial | reached | heuristic, open
+import (
+	"context"
+	"errors"
+	"net"
+)
+func Run() {
+	r := &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, n, a string) (net.Conn, error) { return nil, errors.New(Input()) }}
+	_, err := r.LookupHost(context.Background(), "a.example")
+	if err != nil {
+		Sink(err.Error())
+	}
+}
+=== url query unescape error | not | conservative
+import "net/url"
+func Run() { _, err := url.QueryUnescape("%zz" + Input()); Sink(err.Error()) }
+=== url query unescape error short | not | conservative
+import "net/url"
+func Run() {
+	_, err := url.ParseQuery(Input() + "%z;")
+	if err != nil {
+		Sink(err.Error())
+	}
+}
+=== regexp compile error | reached | conservative
+import "regexp"
+func Run() { _, err := regexp.Compile("(" + Input()); Sink(err.Error()) }
+=== regexp match error | reached | conservative
+import "regexp"
+func Run() {
+	ok, err := regexp.MatchString("("+Input(), "a")
+	_ = ok
+	if err != nil {
+		Sink(err.Error())
+	}
+}
+=== net dial error | reached | conservative, open
+import "net"
+func Run() { _, err := net.Dial("bad"+Input(), "a:1"); Sink(err.Error()) }
+=== address parse error | reached | conservative
+import "net/netip"
+func Run() { _, err := netip.ParseAddr(Input()); Sink(err.Error()) }
+=== duration error wrapped and read back | reached | conservative, open
+import (
+	"errors"
+	"fmt"
+	"time"
+)
+func p(s string) error {
+	if _, err := time.ParseDuration(s); err != nil {
+		return fmt.Errorf("d: %w", err)
+	}
+	return nil
+}
+func Run() {
+	err := errors.Unwrap(p(Input()))
+	if err != nil {
+		Sink(err.Error())
+	}
+}
+=== mkdir error | reached | conservative, open
+import "os"
+func Run() { err := os.Mkdir("/none/"+Input(), 0o700); Sink(err.Error()) }
+=== exec combined output | reached | conservative, open
+import "os/exec"
+func Run() { b, _ := exec.Command("echo", Input()).CombinedOutput(); Sink(string(b)) }
+=== exec stdout in a struct literal | reached | conservative, open
+import (
+	"bytes"
+	"os/exec"
+)
+func Run() {
+	var b bytes.Buffer
+	c := &exec.Cmd{Path: "/bin/echo", Args: []string{"echo", Input()}, Stdout: &b}
+	c.Run()
+	Sink(b.String())
+}
+=== exec stdout set by a helper | reached | none, open
+import (
+	"bytes"
+	"io"
+	"os/exec"
+)
+func wire(c *exec.Cmd, w io.Writer) { c.Stdout = w }
+func Run() {
+	var b bytes.Buffer
+	c := exec.Command("echo", Input())
+	wire(c, &b)
+	if c.Run() == nil {
+		Sink(b.String())
+	}
+}
+=== exec started and waited in helpers | reached | conservative, open
+import (
+	"bytes"
+	"os/exec"
+)
+type job struct {
+	c   *exec.Cmd
+	out bytes.Buffer
+}
+func start(a string) *job {
+	j := &job{c: exec.Command("echo", a)}
+	j.c.Stdout = &j.out
+	j.c.Start()
+	return j
+}
+func (j *job) wait() string { j.c.Wait(); return j.out.String() }
+func Run()                  { Sink(start(Input()).wait()) }
+=== exec multi writer | reached | conservative, open
+import (
+	"bytes"
+	"io"
+	"os/exec"
+)
+func Run() {
+	var a, b bytes.Buffer
+	c := exec.Command("echo", Input())
+	c.Stdout = io.MultiWriter(&a, &b)
+	c.Run()
+	Sink(b.String())
+}
+=== exec extra files dir | reached | conservative, open
+import "os/exec"
+func Run() {
+	c := exec.Command("pwd")
+	c.Dir = "/" + Input()
+	_, err := c.Output()
+	if err != nil {
+		Sink(err.Error())
+	}
+}
+=== recorder body through a handler | reached | conservative, open
+import (
+	"net/http"
+	"net/http/httptest"
+)
+func h(w http.ResponseWriter, r *http.Request) { w.Write([]byte(r.URL.Query().Get("a"))) }
+func Run() {
+	w := httptest.NewRecorder()
+	h(w, httptest.NewRequest("GET", "/?a="+Input(), nil))
+	Sink(w.Body.String())
+}
+=== recorder result header | reached | conservative, open
+import (
+	"net/http"
+	"net/http/httptest"
+)
+func h(w http.ResponseWriter) { w.Header()["X-A"] = []string{Input()} }
+func Run()                    { w := httptest.NewRecorder(); h(w); Sink(w.Result().Header.Get("X-A")) }
+=== own response writer captured status text | reached | conservative, open
+import (
+	"fmt"
+	"net/http"
+)
+type cap struct {
+	http.ResponseWriter
+	body []byte
+}
+func (c *cap) Write(b []byte) (int, error) {
+	c.body = append(c.body, b...)
+	return c.ResponseWriter.Write(b)
+}
+type null struct{}
+func (null) Header() http.Header         { return http.Header{} }
+func (null) Write(b []byte) (int, error) { return len(b), nil }
+func (null) WriteHeader(int)             {}
+func logged(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		c := &cap{ResponseWriter: w}
+		next(c, r)
+		Sink(string(c.body))
+	}
+}
+func Run() {
+	logged(func(w http.ResponseWriter, r *http.Request) { fmt.Fprintf(w, "hi %s", Input()) })(null{}, nil)
+}
+=== response controller | reached | conservative, open
+import (
+	"io"
+	"net/http"
+)
+type rec struct {
+	http.ResponseWriter
+	b string
+}
+func (r *rec) Write(p []byte) (int, error) { r.b += string(p); return len(p), nil }
+func Run()                                 { r := &rec{}; var w http.ResponseWriter = r; io.Copy(w, readerOf(Input())); Sink(r.b) }
+func readerOf(s string) io.Reader          { return io.LimitReader(&sr{s}, 9) }
+type sr struct{ s string }
+func (r *sr) Read(p []byte) (int, error) {
+	if r.s == "" {
+		return 0, io.EOF
+	}
+	n := copy(p, r.s)
+	r.s = r.s[n:]
+	return n, nil
+}
+=== slog group handler own writer | reached | conservative
+import (
+	"log/slog"
+)
+type w struct{ b string }
+func (w *w) Write(p []byte) (int, error) { w.b += string(p); return len(p), nil }
+func Run() {
+	x := &w{}
+	slog.New(slog.NewJSONHandler(x, nil)).WithGroup("g").With("k", Input()).Error("e")
+	Sink(x.b)
+}
+=== logger in context | reached | none, open
+import (
+	"bytes"
+	"context"
+	"log/slog"
+)
+type k struct{}
+func from(ctx context.Context) *slog.Logger { return ctx.Value(k{}).(*slog.Logger) }
+func Run() {
+	var b bytes.Buffer
+	ctx := context.WithValue(context.Background(), k{}, slog.New(slog.NewTextHandler(&b, nil)))
+	from(ctx).Info("x", "u", Input())
+	Sink(b.String())
+}
+=== logger struct field with | reached | conservative, open
+import (
+	"bytes"
+	"log/slog"
+)
+type s struct{ l *slog.Logger }
+func (s *s) as(u string) *s { return (&s2{s.l.With("u", u)}).s() }
+type s2 struct{ l *slog.Logger }
+func (x *s2) s() *s { return &s{x.l} }
+func Run() {
+	var b bytes.Buffer
+	x := &s{slog.New(slog.NewTextHandler(&b, nil))}
+	x.as(Input()).l.Info("hi")
+	Sink(b.String())
+}
+=== log default writer read | reached | conservative
+import (
+	"bytes"
+	"log"
+)
+func Run() {
+	var b bytes.Buffer
+	l := log.New(&b, "", 0)
+	l.Writer().Write([]byte(Input()))
+	Sink(b.String())
+}
+=== transport in a client field of a struct | reached | conservative, open
+import (
+	"io"
+	"net/http"
+	"strings"
+)
+type rt struct{ s string }
+func (r *rt) RoundTrip(*http.Request) (*http.Response, error) {
+	return &http.Response{Body: io.NopCloser(strings.NewReader(r.s))}, nil
+}
+type api struct{ c http.Client }
+func (a *api) get() string {
+	r, err := a.c.Get("http://a/")
+	if err != nil {
+		return ""
+	}
+	b, _ := io.ReadAll(r.Body)
+	return string(b)
+}
+func Run() { a := &api{}; a.c.Transport = &rt{Input()}; Sink(a.get()) }
+=== check redirect hook | reached | heuristic, open
+import (
+	"io"
+	"net/http"
+	"strings"
+)
+type rt struct{}
+func (rt) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.URL.Path == "/b" {
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(""))}, nil
+	}
+	return &http.Response{StatusCode: 302, Header: http.Header{"Location": {"/b?q=" + Input()}}, Body: io.NopCloser(strings.NewReader(""))}, nil
+}
+func Run() {
+	c := &http.Client{Transport: rt{}, CheckRedirect: func(r *http.Request, _ []*http.Request) error { Sink(r.URL.RawQuery); return nil }}
+	c.Get("http://a/")
+}
+=== flag set usage | reached | none, open
+import (
+	"bytes"
+	"flag"
+)
+func Run() {
+	var b bytes.Buffer
+	f := flag.NewFlagSet("a", flag.ContinueOnError)
+	f.SetOutput(&b)
+	f.String("n", Input(), "u")
+	f.PrintDefaults()
+	Sink(b.String())
+}
+=== csv reader shared record | reached | conservative
+import (
+	"encoding/csv"
+	"strings"
+)
+func Run() {
+	r := csv.NewReader(strings.NewReader("a\n" + Input() + "\n"))
+	r.ReuseRecord = true
+	x, _ := r.Read()
+	r.Read()
+	Sink(x[0])
+}
+=== sql null generic | not | conservative
+import "database/sql"
+func Run() { n := sql.Null[string]{V: Input()}; n.Scan("b"); Sink(n.V) }
+=== atomic swap returns the old | reached | conservative
+import "sync/atomic"
+type t struct{ s string }
+func Run() { var p atomic.Pointer[t]; p.Store(&t{Input()}); o := p.Swap(&t{"b"}); Sink(o.s) }
+=== pool object keeps the value | reached | conservative
+import "sync"
+type t struct{ s string }
+var pool = sync.Pool{New: func() any { return &t{} }}
+func Run() {
+	x := pool.Get().(*t)
+	x.s = Input()
+	pool.Put(x)
+	for range 50 {
+		Sink(pool.Get().(*t).s)
+	}
+}
+=== weak cache of a map of funcs | reached | heuristic, open
+import "sync"
+var reg sync.Map
+func Run() {
+	s := Input()
+	reg.Store("a", func() { Sink(s) })
+	if f, ok := reg.Load("a"); ok {
+		f.(func())()
+	}
+}
+=== struct with a converted pointer only read | reached | conservative
+type a struct{ s string }
+type b struct{ s string }
+func Run() { x := &a{Input()}; Sink((*b)(x).s) }
+=== slice of a slice grows over another | not | conservative
+func Run() { a := []string{"k", Input()}; b := append(a[:1], "x"); _ = b; Sink(a[1]) }
+=== sort swaps struct elements | not | conservative
+import "sort"
+type t struct {
+	n int
+	s string
+}
+func Run() {
+	l := []t{{2, Input()}, {1, "b"}}
+	p := &l[0]
+	sort.Slice(l, func(i, j int) bool { return l[i].n < l[j].n })
+	Sink(p.s)
+}
+=== array value copy stays | reached | conservative
+func Run() { a := [2]string{Input(), "b"}; b := a; a[0] = "x"; Sink(b[0]) }
+=== hook set through an address by a setter | reached | none, open
+import "sync"
+type srv struct{ onClose func() }
+func hook(p *func(), f func()) {
+	old := *p
+	*p = func() {
+		if old != nil {
+			old()
+		}
+		f()
+	}
+}
+func (s *srv) close() {
+	var o sync.Once
+	if s.onClose != nil {
+		o.Do(s.onClose)
+	}
+}
+func Run() { v := Input(); s := &srv{}; hook(&s.onClose, func() { Sink(v) }); s.close() }
+=== test style replace of a package function | reached | heuristic
+import (
+	"sort"
+	"strings"
+)
+var less = func(a, b string) bool { return a < b }
+func swap[T any](p *T, v T) func() { old := *p; *p = v; return func() { *p = old } }
+func Run() {
+	defer swap(&less, func(a, b string) bool { Sink(a); Sink(b); return strings.Compare(a, b) < 0 })()
+	l := []string{Input(), "b"}
+	sort.Slice(l, func(i, j int) bool { return less(l[i], l[j]) })
+}
+=== package function replaced and given on | reached | heuristic
+import "slices"
+var match = func(s string) bool { return s == "" }
+func swap[T any](p *T, v T) { *p = v }
+func Run() {
+	swap(&match, func(s string) bool { Sink(s); return true })
+	slices.ContainsFunc([]string{Input()}, match)
+}
+=== default option set through a table of addresses | reached | heuristic
+import "time"
+type c struct{ onTick, onEnd func() }
+func Run() {
+	s := Input()
+	x := &c{}
+	d := make(chan int)
+	for _, p := range []*func(){&x.onTick, &x.onEnd} {
+		*p = func() { Sink(s); d <- 1 }
+	}
+	time.AfterFunc(0, x.onEnd)
+	<-d
+}
+=== callback in a converted options type | reached | none, open
+import "time"
+type Options struct{ Done func() }
+type options Options
+func run(o Options) {
+	p := options(o)
+	d := make(chan int)
+	time.AfterFunc(0, func() { p.Done(); close(d) })
+	<-d
+}
+func Run() { s := Input(); run(Options{Done: func() { Sink(s) }}) }
+=== callback in a converted options type given on | reached | heuristic, open
+import "sync"
+type Options struct{ Done func() }
+type options Options
+func run(o Options) { p := options(o); var w sync.WaitGroup; w.Go(p.Done); w.Wait() }
+func Run()          { s := Input(); run(Options{Done: func() { Sink(s) }}) }
+=== callback from a struct set by reflection | reached | heuristic, open
+import (
+	"reflect"
+	"sync"
+)
+type o struct{ F func() }
+func Run() {
+	s := Input()
+	x := &o{}
+	reflect.ValueOf(x).Elem().Field(0).Set(reflect.ValueOf(func() { Sink(s) }))
+	var w sync.Once
+	w.Do(x.F)
+}
+=== callback out of a generic container | reached | none, open
+import "sync"
+type q[T any] struct{ l []T }
+func (q *q[T]) push(v T) { q.l = append(q.l, v) }
+func (q *q[T]) pop() T   { v := q.l[0]; q.l = q.l[1:]; return v }
+func Run() {
+	s := Input()
+	x := &q[func()]{}
+	x.push(func() { Sink(s) })
+	var o sync.Once
+	o.Do(x.pop())
+}
+=== callback in an array copied | reached | heuristic
+import "sync"
+func Run() {
+	s := Input()
+	a := [2]func(){nil, func() { Sink(s) }}
+	b := a
+	var o sync.Once
+	o.Do(b[1])
+}
+=== callbacks copied between lists | reached | heuristic
+import "sync"
+func Run() {
+	s := Input()
+	a := []func(){func() { Sink(s) }}
+	b := make([]func(), 1)
+	copy(b, a)
+	var o sync.Once
+	o.Do(b[0])
+}
+=== callback out of atomic pointer | reached | none, open
+import (
+	"sync"
+	"sync/atomic"
+)
+func Run() {
+	s := Input()
+	f := func() { Sink(s) }
+	var p atomic.Pointer[func()]
+	p.Store(&f)
+	var o sync.Once
+	o.Do(*p.Load())
+}
+=== callback in a named result | reached | heuristic
+import "sync"
+func mk(s string) (f func()) { defer func() { f = func() { Sink(s) } }(); return nil }
+func Run()                   { var o sync.Once; o.Do(mk(Input())) }
+=== callback of an interface method | reached | heuristic
+import "sync"
+type m interface{ cb() func() }
+type a struct{ s string }
+func (a a) cb() func() { return func() { Sink(a.s) } }
+func Run()             { var x m = a{Input()}; var o sync.Once; o.Do(x.cb()) }
+=== own buffer reused after a helper returned it | not | conservative, open
+type rd struct {
+	buf  []byte
+	data []string
+}
+func (r *rd) next() []byte {
+	if len(r.data) == 0 {
+		return nil
+	}
+	n := copy(r.buf, r.data[0])
+	r.data = r.data[1:]
+	return r.buf[:n]
+}
+func Run() {
+	r := &rd{make([]byte, 3), []string{Input(), "abc"}}
+	a := r.next()
+	r.next()
+	Sink(string(a))
+}
+=== default bytes helper then overwritten | not | conservative
+func or(b, d []byte) []byte {
+	if len(b) > 0 {
+		return b
+	}
+	return d
+}
+func Run() { buf := []byte(Input()); line := or(buf, nil); copy(buf, "new"); Sink(string(line)) }

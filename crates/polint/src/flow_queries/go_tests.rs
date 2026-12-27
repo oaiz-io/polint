@@ -129,7 +129,11 @@ fn answers(programs: &[Program]) -> Option<BTreeMap<usize, FlowAnswer>> {
             | FlowUnknown::UnresolvedCall { function, .. } => package(function),
             _ => None,
         };
-        let at = at.unwrap_or_else(|| panic!("an unknown names no program"));
+        // The compiler's wrapper of a library method is one for all programs. What is
+        // reported there speaks for none of them.
+        let Some(at) = at else {
+            continue;
+        };
         answers.entry(at).or_default().unknowns.push(unknown);
     }
     Some(answers)

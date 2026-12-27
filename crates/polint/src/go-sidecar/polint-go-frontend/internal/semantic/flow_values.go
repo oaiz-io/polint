@@ -11,7 +11,9 @@ import (
 // heldValues finds what a function value can be: it follows the value back through
 // the program, into the callers of a function that gets it, the bodies that return
 // it, and all that is stored where it was read from. Memory is told apart by the
-// field, the package variable, or else only by the type of the function.
+// field, the package variable, or else only by the type of the function. A field or a
+// variable whose address goes elsewhere can also get what is stored through any
+// pointer to such a function.
 type heldValues struct {
 	prog *ssa.Program
 	cg   *callGraphAnalysis
@@ -24,7 +26,11 @@ type heldValues struct {
 	elements typeutil.Map
 	boxed    typeutil.Map
 	closures map[*ssa.Function][]*ssa.MakeClosure
-	found    map[ssa.Value]*heldFunctions
+	// handed are the fields and package variables whose address is used for more than a
+	// load or a store, and other the fields of a struct that is converted to another.
+	handed map[any]bool
+	other  map[*types.Var]bool
+	found  map[ssa.Value]*heldFunctions
 }
 
 // heldFunctions are the functions of the program a value can be, and whether it can be
@@ -48,6 +54,8 @@ func newHeldValues(prog *ssa.Program, cg *callGraphAnalysis) *heldValues {
 		fields:   make(map[*types.Var][]ssa.Value),
 		globals:  make(map[*ssa.Global][]ssa.Value),
 		closures: make(map[*ssa.Function][]*ssa.MakeClosure),
+		handed:   make(map[any]bool),
+		other:    make(map[*types.Var]bool),
 		found:    make(map[ssa.Value]*heldFunctions),
 	}
 }
@@ -70,7 +78,14 @@ func (h *heldValues) scan() {
 	for fn := range h.cg.funcs {
 		for _, block := range fn.Blocks {
 			for _, instr := range block.Instrs {
+				h.scanAddresses(instr)
 				switch instr := instr.(type) {
+				case *ssa.Select:
+					for _, state := range instr.States {
+						if state.Dir == types.SendOnly && isFunction(state.Send.Type()) {
+							add(&h.elements, state.Send)
+						}
+					}
 				case *ssa.Store:
 					if !isFunction(instr.Val.Type()) {
 						continue
@@ -107,7 +122,50 @@ func (h *heldValues) scan() {
 	}
 }
 
-// functions names the functions of the program a value can be.
+// scanAddresses notes the places an instruction makes writable from elsewhere.
+func (h *heldValues) scanAddresses(instr ssa.Instruction) {
+	plain := func(address ssa.Value) bool {
+		switch instr := instr.(type) {
+		case *ssa.UnOp, *ssa.DebugRef:
+			return true
+		case *ssa.Store:
+			return instr.Addr == address && instr.Val != address
+		}
+		return false
+	}
+	for _, operand := range instr.Operands(nil) {
+		switch address := (*operand).(type) {
+		case *ssa.Global:
+			if !plain(address) {
+				h.handed[address] = true
+			}
+		case *ssa.FieldAddr:
+			if field := fieldVariable(address.X.Type(), address.Field); field != nil && !plain(address) {
+				h.handed[field] = true
+			}
+		}
+	}
+	var from, to types.Type
+	switch instr := instr.(type) {
+	case *ssa.ChangeType:
+		from, to = instr.X.Type(), instr.Type()
+	case *ssa.Convert:
+		from, to = instr.X.Type(), instr.Type()
+	case *ssa.MultiConvert:
+		from, to = instr.X.Type(), instr.Type()
+	default:
+		return
+	}
+	for _, typ := range []types.Type{from, to} {
+		eachField(pointee(typ), func(field *types.Var) bool {
+			h.other[field] = true
+			return true
+		})
+	}
+}
+
+// functions names the functions of the program a value can be. That it can be none is
+// never known of a value that is called: then something writes it that was not read.
 func (h *heldValues) functions(value ssa.Value) *heldFunctions {
 	if known, ok := h.found[value]; ok {
 		return known
@@ -124,7 +182,7 @@ func (h *heldValues) functions(value ssa.Value) *heldFunctions {
 		s.work = s.work[:len(s.work)-1]
 		s.visit(next)
 	}
-	found := &heldFunctions{names: sortedKeys(s.names), known: s.known}
+	found := &heldFunctions{names: sortedKeys(s.names), known: s.known && (len(s.names) > 0 || s.library)}
 	h.found[value] = found
 	return found
 }
@@ -135,6 +193,8 @@ type heldSearch struct {
 	seen  map[ssa.Value]bool
 	names map[string]bool
 	known bool
+	// library says that the value can be a function of the library.
+	library bool
 }
 
 func (s *heldSearch) add(values ...ssa.Value) {
@@ -152,6 +212,8 @@ func (s *heldSearch) visit(value ssa.Value) {
 	case *ssa.Function:
 		if hasBody(value) {
 			s.names[functionName(value)] = true
+		} else {
+			s.library = true
 		}
 	case *ssa.MakeClosure:
 		s.add(value.Fn)
@@ -169,8 +231,7 @@ func (s *heldSearch) visit(value ssa.Value) {
 		s.address(value.X, value.Type())
 	case *ssa.Field:
 		if field := fieldVariable(value.X.Type(), value.Field); field != nil {
-			s.add(s.h.fields[field]...)
-			s.outsideField(field)
+			s.field(field, value.Type())
 		}
 	case *ssa.Index, *ssa.Lookup:
 		s.stored(&s.h.elements, value.Type())
@@ -195,9 +256,14 @@ func (s *heldSearch) stored(where *typeutil.Map, typ types.Type) {
 	s.add(values...)
 }
 
-// outsideField notes that the library can fill a field of its own types.
-func (s *heldSearch) outsideField(field *types.Var) {
-	if field.Pkg() == nil || !hasSource(s.h.prog, field.Pkg()) {
+// field follows what a field can have. The library can fill one of its own types, and
+// a field of a struct that is converted has another name too.
+func (s *heldSearch) field(field *types.Var, typ types.Type) {
+	s.add(s.h.fields[field]...)
+	if s.h.handed[field] {
+		s.stored(&s.h.elements, typ)
+	}
+	if field.Pkg() == nil || !hasSource(s.h.prog, field.Pkg()) || s.h.other[field] {
 		s.known = false
 	}
 }
@@ -281,11 +347,13 @@ func (s *heldSearch) address(address ssa.Value, typ types.Type) {
 		switch address := address.(type) {
 		case *ssa.FieldAddr:
 			if field := fieldVariable(address.X.Type(), address.Field); field != nil {
-				s.add(s.h.fields[field]...)
-				s.outsideField(field)
+				s.field(field, typ)
 			}
 		case *ssa.Global:
 			s.add(s.h.globals[address]...)
+			if s.h.handed[address] {
+				s.stored(&s.h.elements, typ)
+			}
 			if address.Pkg != nil && !hasSource(s.h.prog, address.Pkg.Pkg) {
 				s.known = false
 			}

@@ -511,6 +511,14 @@ func (l *libraryCallers) emit(e *emitter) {
 			}
 		}
 		body := &flowBody{Params: []int{0, 1}, Slots: 2, Stmts: []*flowStmt{call}}
+		if call.Algorithm == "assumed" {
+			// What the methods give back, all as one value.
+			call.Dst = slotRef(2)
+			body.Slots, body.Results = 4, 1
+			body.Stmts = append(body.Stmts,
+				&flowStmt{Op: "call", Builtin: "whole", Dst: slotRef(3), Args: []int{2}},
+				&flowStmt{Op: "ret", Args: []int{3}})
+		}
 		for _, method := range l.bodies[name] {
 			if call.Algorithm == "assumed" && l.lends[method] {
 				// The library writes to a list or a map that a method gives it.
@@ -569,6 +577,14 @@ func (b *flowBuilder) libraryCalls(call ssa.CallInstruction, values []ssa.Value,
 		}
 		return args
 	}
+	// What a function gives back to the library goes where the library function puts it.
+	back := func(stmt *flowStmt) {
+		result, all := b.newSlot('.'), b.newSlot('.')
+		stmt.Dst = slotRef(result)
+		stmts = append(stmts, stmt,
+			&flowStmt{Op: "call", Builtin: "whole", Dst: slotRef(all), Args: []int{result}},
+			&flowStmt{Op: "call", Builtin: "returned", Args: []int{all}})
+	}
 	// A function that is called with what was given: `at` is its slot.
 	function := func(value ssa.Value, at int) {
 		signature := value.Type().Underlying().(*types.Signature)
@@ -582,12 +598,22 @@ func (b *flowBuilder) libraryCalls(call ssa.CallInstruction, values []ssa.Value,
 				b.library.called[name] = true
 			}
 		} else if len(held.names) > 0 {
-			stmts = append(stmts, &flowStmt{Op: "call", Callees: held.names, Algorithm: "assumed", Args: args, FV: slotRef(at)})
+			called := &flowStmt{Op: "call", Callees: held.names, Algorithm: "assumed", Args: args, FV: slotRef(at)}
+			if givesBack(signature) {
+				back(called)
+			} else {
+				stmts = append(stmts, called)
+			}
 		}
 		if !held.known || len(held.names) > maxHeldFunctions {
 			// What it captured goes with it.
 			args := append([]int{at}, args...)
-			stmts = append(stmts, &flowStmt{Op: "call", Algorithm: "assumed", Iface: "a function given to the library", Args: args, FV: slotRef(at)})
+			unknown := &flowStmt{Op: "call", Algorithm: "assumed", Iface: "a function given to the library", Args: args, FV: slotRef(at)}
+			if givesBack(signature) {
+				back(unknown)
+			} else {
+				stmts = append(stmts, unknown)
+			}
 		}
 	}
 	unseen := func(can unseenMethods, at int) {
@@ -607,7 +633,7 @@ func (b *flowBuilder) libraryCalls(call ssa.CallInstruction, values []ssa.Value,
 		}
 		if calls, can := b.library.of(value, library); calls != "" {
 			args := append([]int{at}, handed(1)...)
-			stmts = append(stmts, &flowStmt{Op: "call", Callees: []string{calls}, Algorithm: "assumed", Args: args})
+			back(&flowStmt{Op: "call", Callees: []string{calls}, Algorithm: "assumed", Args: args})
 		} else if can.name != "" {
 			unseen(can, at)
 		}
@@ -688,6 +714,17 @@ func (b *flowBuilder) libraryCalls(call ssa.CallInstruction, values []ssa.Value,
 	for _, stmt := range stmts {
 		b.add(stmt, call.Pos())
 	}
+}
+
+// givesBack says whether a function gives back more than yes or no.
+func givesBack(signature *types.Signature) bool {
+	results := signature.Results()
+	for i := range results.Len() {
+		if valueClass(results.At(i).Type()) != 'b' {
+			return true
+		}
+	}
+	return false
 }
 
 // packedArguments are the arguments written in place of the list the compiler makes of
