@@ -1,6 +1,8 @@
 //! Answers data-flow questions with the taint solver over each language's flow
 //! program and data-flow models.
 
+#[cfg(all(test, feature = "lang-go"))]
+mod go_tests;
 #[cfg(all(test, feature = "lang-typescript"))]
 mod tests;
 
