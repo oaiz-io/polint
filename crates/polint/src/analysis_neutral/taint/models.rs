@@ -2,6 +2,8 @@
 //! propagators, read from TOML tables (the built-in defaults and a repository's
 //! own).
 
+use std::collections::BTreeSet;
+
 use serde::Deserialize;
 
 use crate::analysis_neutral::taint::solver::{
@@ -16,13 +18,13 @@ pub(crate) struct Target {
     #[serde(default)]
     pub(crate) function: Option<String>,
     #[serde(default)]
-    pub(crate) functions: Vec<String>,
+    pub(crate) functions: BTreeSet<String>,
     #[serde(default)]
-    pub(crate) receivers: Vec<String>,
+    pub(crate) receivers: BTreeSet<String>,
     #[serde(default)]
-    pub(crate) methods: Vec<String>,
+    pub(crate) methods: BTreeSet<String>,
     #[serde(default)]
-    pub(crate) packages: Vec<String>,
+    pub(crate) packages: BTreeSet<String>,
 }
 
 impl Target {
@@ -31,15 +33,14 @@ impl Target {
         if self.names_packages() {
             let receiver = split_method(qualified).map_or(qualified, |(receiver, _)| receiver);
             let package = package_of(receiver);
-            return self.packages.iter().any(|wanted| wanted == package);
+            return self.packages.contains(package);
         }
         if let Some((receiver, method)) = split_method(qualified) {
             let receiver = strip_type_args(receiver);
-            return self.methods.iter().any(|wanted| wanted == method)
-                && self.receivers.iter().any(|wanted| wanted == receiver);
+            return self.methods.contains(method) && self.receivers.contains(receiver);
         }
         let name = strip_type_args(qualified);
-        self.function.as_deref() == Some(name) || self.functions.iter().any(|wanted| wanted == name)
+        self.function.as_deref() == Some(name) || self.functions.contains(name)
     }
 
     /// Whether it names whole packages. What another table says of one function

@@ -1523,6 +1523,35 @@ func Run() {
 	_, err := os.Open(Input())
 	Sink(err.Error())
 }
+=== a method value of an object a function returns | reached | none, open
+type T struct{ v string }
+var g = &T{}
+func cur() *T             { return g }
+func (t *T) set(s string) { t.v = s }
+func Run() {
+	f := cur().set
+	f(Input())
+	Sink(g.v)
+}
+=== a closure that writes to an object a function returns | reached | none, open
+type T struct{ v string }
+var g = &T{}
+func cur() *T { return g }
+func Run() {
+	t := cur()
+	func(s string) { t.v = s }(Input())
+	Sink(g.v)
+}
+=== a map in a field an unknown handler reads | reached | heuristic, open
+import "net/http"
+import "net/http/httptest"
+type h struct{}
+func (h) ServeHTTP(w http.ResponseWriter, r *http.Request) { Sink(r.Pattern) }
+func Run() {
+	m := http.NewServeMux()
+	m.Handle("/"+Input(), h{})
+	m.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/TAG", nil))
+}
 === embedded struct field | reached | conservative
 type B struct{ v string }
 type O struct {

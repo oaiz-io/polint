@@ -11,8 +11,8 @@ use sha2::{Digest as _, Sha256};
 
 use crate::analysis_neutral::taint::index::ProgramIndex;
 use crate::analysis_neutral::taint::ir::{
-    Algorithm, CallMode, CallShape, Callee, FlowFunction, FlowProgram, Operand, Pos, Slot, Step,
-    Stmt, StmtKind, Unsure,
+    Algorithm, CallMode, CallShape, Callee, FlowFunction, FlowProgram, GIVEN, Operand, Pos, Slot,
+    Step, Stmt, StmtKind, Unsure,
 };
 
 /// A program's flow bodies, with the digest of the rows they were lowered from.
@@ -297,6 +297,7 @@ fn plain_values(classes: &str) -> BTreeSet<Slot> {
 /// What is particular about a body's calls.
 fn call_shapes(rows: &[GoFlowStmtFrame], stmts: &[Stmt]) -> BTreeMap<u32, CallShape> {
     let mut shapes = BTreeMap::new();
+    let mut library_call = None;
     for (at, (row, stmt)) in rows.iter().zip(stmts).enumerate() {
         let StmtKind::Call {
             callees, interface, ..
@@ -311,10 +312,15 @@ fn call_shapes(rows: &[GoFlowStmtFrame], stmts: &[Stmt]) -> BTreeMap<u32, CallSh
         let shape = CallShape {
             receiver: named || interface.as_deref().is_some_and(has_receiver),
             packed: row.va,
+            given_to: library_call.filter(|_| row.builtin == GIVEN),
             ..CallShape::default()
         };
         if shape != CallShape::default() {
             shapes.insert(at as u32, shape);
+        }
+        // What a library function is given follows its call.
+        if row.builtin.is_empty() && row.alg != "assumed" {
+            library_call = Some(at as u32);
         }
     }
     shapes

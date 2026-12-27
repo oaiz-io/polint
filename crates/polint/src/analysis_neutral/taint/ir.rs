@@ -268,6 +268,8 @@ pub(crate) struct CallShape {
     /// The last argument is a list the compiler makes of the arguments written
     /// there.
     pub(crate) packed: bool,
+    /// For [`GIVEN`]: the call of the library function.
+    pub(crate) given_to: Option<u32>,
 }
 
 /// Kinds of values a query can declare unable to carry what it tracks: a value

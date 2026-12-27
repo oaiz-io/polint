@@ -1967,6 +1967,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             settled,
             shares: model.as_deref().is_some_and(shares_arguments),
             packed: false,
+            given_to: None,
         };
         let stmt = self.push(StmtKind::Call {
             dst: Some(dst),

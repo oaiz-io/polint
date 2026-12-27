@@ -1852,7 +1852,12 @@ impl<'p> Solver<'p> {
         let (stmt, call) = match origin {
             Origin::Move { from, stmt } => match &stmts[stmt as usize].kind {
                 StmtKind::Store { .. } => (stmt, None),
-                StmtKind::Load { dst, .. } | StmtKind::Copy { dst, .. } if *dst == from.slot => {
+                // Below a captured variable too: a bound method writes to its object.
+                StmtKind::Load { dst, .. }
+                | StmtKind::Copy { dst, .. }
+                | StmtKind::Closure { dst, .. }
+                    if *dst == from.slot =>
+                {
                     (stmt, None)
                 }
                 _ => return None,
@@ -2037,6 +2042,25 @@ impl<'p> Solver<'p> {
         }
     }
 
+    /// Whether a slot is the receiver of a library function without a model, at the
+    /// statement for what that function passes on. A router is not what its handlers
+    /// get. That the value went there is reported.
+    fn stays_in_receiver(&self, id: FnId, stmt: u32, slot: Slot) -> bool {
+        let function = self.program.function(id);
+        let Some(library) = function.call_shape(stmt).given_to else {
+            return false;
+        };
+        let StmtKind::Call { args, .. } = &function.stmts[library as usize].kind else {
+            return false;
+        };
+        let modelled = self.matches.get(&(id, library)).is_some_and(|matched| {
+            matched.blocked || matched.known || !matched.propagators.is_empty()
+        });
+        !modelled
+            && function.call_shape(library).receiver
+            && args.first().and_then(|arg| arg.slot()) == Some(slot)
+    }
+
     /// What is written to the result of a library function that works on its
     /// arguments (`json.NewEncoder(&buf)`) reaches them.
     fn share_with_arguments(&self, id: FnId, fact: Fact, derived: &mut Vec<(Fact, Origin)>) {
@@ -2128,6 +2152,7 @@ impl<'p> Solver<'p> {
             if builtin == GIVEN
                 && let Some(dst) = dst
                 && !matches!(fact.path.steps().first(), Some(Step::Capture(..)))
+                && !self.stays_in_receiver(function_id, stmt, fact.slot)
             {
                 derived.push((Fact::whole(*dst), Origin::External { from: fact, stmt }));
             }

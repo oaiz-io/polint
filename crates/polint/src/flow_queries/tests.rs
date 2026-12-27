@@ -250,7 +250,7 @@ fn every_built_in_function_keeps_or_drops_the_value_as_its_model_says() {
             ));
             keeps.push(kept);
         }
-        if target.receivers == ["?"] {
+        if target.receivers.contains("?") {
             for method in &target.methods {
                 let at = lines.len();
                 lines.push(format!(
