@@ -123,20 +123,28 @@ fn answers(programs: &[Program]) -> Option<BTreeMap<usize, FlowAnswer>> {
         answers.entry(at).or_default().flows.push(flow);
     }
     for unknown in whole.unknowns {
-        let at = match &unknown {
+        let function = match &unknown {
             FlowUnknown::LeavesProgram { function, .. }
             | FlowUnknown::UntrackedValue { function, .. }
-            | FlowUnknown::UnresolvedCall { function, .. } => package(function),
-            _ => None,
+            | FlowUnknown::UnresolvedCall { function, .. } => function,
+            // A budget, a deadline or a cycle can hide an arrival in any program.
+            _ => panic!("the search was cut short: {unknown:?}"),
         };
-        // The compiler's wrapper of a library method is one for all programs. What is
-        // reported there speaks for none of them.
-        let Some(at) = at else {
+        let Some(at) = package(function) else {
+            // The compiler's wrapper of a library method is one for all programs. What
+            // is reported there speaks for none of them.
+            assert!(is_wrapper(function), "it names no program: {unknown:?}");
             continue;
         };
         answers.entry(at).or_default().unknowns.push(unknown);
     }
     Some(answers)
+}
+
+/// Whether the compiler made a function to wrap a method: for a method value
+/// (`b.Write`), or for a method expression (`(*bytes.Buffer).Write`).
+fn is_wrapper(function: &str) -> bool {
+    function.ends_with("$bound") || function.ends_with("$thunk")
 }
 
 /// The position of the program a function's name is in.
