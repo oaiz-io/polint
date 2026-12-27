@@ -315,13 +315,14 @@ cases are known in which a flow is missing and the answer is complete all the sa
   json.Unmarshal(body, &env)
   run(u.Name) // not found, and not reported
   ```
-- **A function writes to a variable it captured, and is called out of a list, map,
-  struct or channel**: a list of hooks, a table of handlers, a queue of jobs. Calling
-  the function itself, or passing it alone, is followed.
+- **A function writes a value it captured to a variable it captured, and is called out
+  of a list, map, struct or channel**: a list of hooks, a table of handlers, a queue of
+  jobs. Calling the function itself, or passing it alone, is followed.
 
   ```go
+  x := input()
   var name string
-  hooks := []func(){func() { name = input() }}
+  hooks := []func(){func() { name = x }}
   runAll(hooks) // for _, hook := range hooks { hook() }
   run(name)     // not found, and not reported
   ```
