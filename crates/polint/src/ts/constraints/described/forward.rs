@@ -4,8 +4,12 @@
 
 use super::{
     BTreeSet, Call, Capture, HashMap, HashMapExt, HashSet, HashSetExt, Intrinsic, PRIM, Rc, Solve,
-    Tok, effects::Aliases,
+    Tok, answers::Answers, effects::Aliases,
 };
+
+/// The variables that hold the members of an object, and the descriptor maps
+/// that supply more of them.
+type Members = (Vec<usize>, Vec<usize>);
 
 #[derive(Clone)]
 enum Arguments {
@@ -420,14 +424,139 @@ impl Solve<'_> {
         include_alternatives: bool,
         inherited: bool,
     ) {
+        // Even if several parameter paths obscure the eventual call, a member
+        // can supply another binding of a function already present in the
+        // array. Keep both argument paths.
+        let every = include_alternatives
+            || self.has_array_elements(token)
+            || self.collections.contains(&token);
+        let (results, descriptors) = self.members_of(
+            token,
+            maps,
+            inherited,
+            (!every).then_some(dst),
+            &mut HashSet::new(),
+        );
+        if !results.is_empty() || !descriptors.is_empty() {
+            self.link_element_sources(dst, descriptors, results, None);
+        }
+    }
+
+    /// Links each read with an unknown key, given as receiver and variable, to
+    /// the members of its receivers. A read in `alternatives` can select every
+    /// member of each receiver.
+    ///
+    /// Where a program mixes objects, thousands of reads have the same hundreds
+    /// of receivers. A link gives a read more values, but no object another
+    /// member, so what was listed for one read holds for the next.
+    pub(super) fn link_member_reads(
+        &mut self,
+        reads: Vec<(Tok, usize)>,
+        maps: &HashMap<Tok, Vec<usize>>,
+        alternatives: &HashSet<usize>,
+    ) {
+        let mut order = Vec::new();
+        let mut receivers = HashMap::<usize, Vec<Tok>>::new();
+        for (token, dst) in reads {
+            receivers
+                .entry(dst)
+                .or_insert_with(|| {
+                    order.push(dst);
+                    Vec::new()
+                })
+                .push(token);
+        }
+        let mut listed = Answers::<(Vec<Tok>, bool), Option<Rc<Vec<usize>>>>::new();
+        for dst in order {
+            let tokens = receivers.remove(&dst).unwrap_or_default();
+            let inherited = !self.enumerated.contains(&dst);
+            let every = alternatives.contains(&dst);
+            #[cfg(test)]
+            let shared = every && !super::work::afresh();
+            #[cfg(not(test))]
+            let shared = every;
+            let sources = if shared {
+                let mut key = tokens.clone();
+                key.sort_unstable();
+                key.dedup();
+                let key = (key, inherited);
+                if let Some(sources) = listed.get(&key) {
+                    sources.clone()
+                } else {
+                    let sources = self.shared_members(&key.0, maps, inherited).map(Rc::new);
+                    let size = key.0.len() + sources.as_ref().map_or(0, |sources| sources.len());
+                    listed.keep(key, sources.clone(), size, self.edges.len());
+                    sources
+                }
+            } else {
+                None
+            };
+            if let Some(sources) = sources {
+                if !sources.is_empty() {
+                    self.link_element_sources(dst, Vec::new(), sources.to_vec(), None);
+                }
+                continue;
+            }
+            // Some members depend on what the read holds by then, or come from
+            // a descriptor map.
+            for token in tokens {
+                self.link_array_members(token, dst, maps, every, inherited);
+            }
+        }
+    }
+
+    /// The members a read with an unknown key can select from any of
+    /// `receivers`, each once. None if a descriptor map supplies some: such
+    /// inputs can be many and supply nothing, so they are read for one
+    /// receiver at a time.
+    ///
+    /// An object that several receivers inherit from is visited once. What an
+    /// array visits does not count for the others, since its own numbered
+    /// members are left out there.
+    fn shared_members(
+        &self,
+        receivers: &[Tok],
+        maps: &HashMap<Tok, Vec<usize>>,
+        inherited: bool,
+    ) -> Option<Vec<usize>> {
+        let mut all = Vec::new();
+        let mut known = HashSet::new();
+        let mut visited = HashSet::new();
+        for &receiver in receivers {
+            let mut visited_alone = HashSet::new();
+            let visited = if self.has_array_elements(receiver) {
+                &mut visited_alone
+            } else {
+                &mut visited
+            };
+            let (sources, descriptors) = self.members_of(receiver, maps, inherited, None, visited);
+            if !descriptors.is_empty() {
+                return None;
+            }
+            all.extend(sources.into_iter().filter(|&source| known.insert(source)));
+        }
+        Some(all)
+    }
+
+    /// The members a read with an unknown key can select from `root`, without
+    /// what it shares with the objects in `seen`. With `dst`, only those that
+    /// share a function with it.
+    fn members_of(
+        &self,
+        root: Tok,
+        maps: &HashMap<Tok, Vec<usize>>,
+        inherited: bool,
+        dst: Option<usize>,
+        seen: &mut HashSet<(Tok, bool)>,
+    ) -> Members {
+        #[cfg(test)]
+        super::work::count("lists of members", 1);
         let mut results = Vec::new();
         let mut descriptors = Vec::new();
-        let root = token;
         // A computed read can also select a named property of another
         // receiver. Keep its original variable and any bound arguments.
         let array = self.has_array_elements(root);
-        let mut pending = vec![(token, inherited)];
-        let mut seen = HashSet::new();
+        let mut pending = vec![(root, inherited)];
         while let Some((token, inherited)) = pending.pop() {
             if token <= PRIM || !seen.insert((token, inherited)) {
                 continue;
@@ -437,17 +566,12 @@ impl Solve<'_> {
                 if self.numeric[field] && token == root && array {
                     continue;
                 }
-                // Even if several parameter paths obscure the eventual
-                // call, a member can supply another binding of a function
-                // already present in the array. Keep both argument paths.
-                if array
-                    || include_alternatives
-                    || self.collections.contains(&root)
-                    || self.sets[source].iter().any(|id| {
+                if dst.is_none_or(|dst| {
+                    self.sets[source].iter().any(|id| {
                         self.sets[dst].contains(id)
                             && matches!(self.tokens[id as usize], super::Token::Function(..))
                     })
-                {
+                }) {
                     results.push(source);
                 }
             }
@@ -466,17 +590,14 @@ impl Solve<'_> {
                 pending.extend(self.sets[slot].iter().map(|id| (id, true)));
             }
         }
-        if !results.is_empty() || !descriptors.is_empty() {
-            self.link_element_sources(dst, descriptors, results, None);
-        }
+        (results, descriptors)
     }
 
     // An iterator override alone stores an open value in the same slot.
     // Only the primitive marker establishes an array's indexed contents.
     pub(super) fn has_array_elements(&self, token: Tok) -> bool {
-        self.fields
-            .get("$array")
-            .and_then(|&field| self.slots.get(&(token, field)))
+        self.slots
+            .get(&(token, self.array_marker))
             .is_some_and(|&slot| self.sets[slot].contains(PRIM))
     }
 

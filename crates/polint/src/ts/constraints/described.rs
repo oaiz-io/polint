@@ -12,6 +12,7 @@ use std::rc::Rc;
 // the hasher does not change the answer.
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
+mod answers;
 mod bindings;
 pub(crate) mod bound_paths;
 mod effects;
@@ -20,6 +21,8 @@ mod iteration;
 mod packages;
 mod receivers;
 mod tables;
+#[cfg(test)]
+mod work;
 use packages::{Binding, Boundary, Forwarder};
 
 use super::PrototypeFamily;
@@ -694,6 +697,8 @@ struct Solve<'a> {
     queue: VecDeque<usize>,
     successors: Vec<Vec<usize>>,
     edges: HashSet<(usize, usize)>,
+    /// How often a set grew.
+    growth: usize,
     loads_by_base: Vec<Vec<Load>>,
     stores_by_base: Vec<Vec<Store>>,
     calls_by_callee: Vec<Vec<Call>>,
@@ -812,6 +817,8 @@ struct Solve<'a> {
     snapshot_objects: Vec<bool>,
     /// The fields [`CALLEE_ELEMENTS`] and `$elements`.
     callee_elements: usize,
+    /// The field that marks an array, `$array`.
+    array_marker: usize,
     dynamic_value: usize,
     keyed: usize,
     /// Computed stores have no named field in the projected graph. Keep
@@ -905,6 +912,7 @@ impl<'a> Solve<'a> {
             queue: VecDeque::new(),
             successors: Vec::new(),
             edges: HashSet::new(),
+            growth: 0,
             loads_by_base: Vec::new(),
             stores_by_base: Vec::new(),
             calls_by_callee: Vec::new(),
@@ -975,6 +983,7 @@ impl<'a> Solve<'a> {
             snapshot: 0,
             snapshot_objects: Vec::new(),
             callee_elements: 0,
+            array_marker: 0,
             dynamic_value: 0,
             keyed: 0,
             keyed_sources: HashMap::new(),
@@ -1024,6 +1033,7 @@ impl<'a> Solve<'a> {
         solve.copied = solve.field(COPIED_FROM);
         solve.snapshot = solve.field(SNAPSHOT_SOURCE);
         solve.callee_elements = solve.field(CALLEE_ELEMENTS);
+        solve.array_marker = solve.field("$array");
         solve.dynamic_value = solve.field(DYNAMIC_VALUE);
         solve.keyed = solve.field(super::KEYED_MEMBER);
         solve.enumerated_value = solve.field(super::ENUMERATED_VALUE);
@@ -1221,6 +1231,7 @@ impl<'a> Solve<'a> {
 
     fn add(&mut self, node: usize, token: Tok) {
         if self.sets[node].insert(token, self.tokens.len()) {
+            self.growth += 1;
             if self.delta[node].is_empty() {
                 self.queue.push_back(node);
             }
@@ -1244,6 +1255,7 @@ impl<'a> Solve<'a> {
             }
         }
         if added {
+            self.growth += 1;
             if was_empty {
                 self.queue.push_back(node);
             }
@@ -1321,6 +1333,7 @@ impl<'a> Solve<'a> {
             }
         }
         if added {
+            self.growth += 1;
             if was_empty {
                 self.queue.push_back(dst);
             }
@@ -2852,8 +2865,20 @@ impl<'a> Solve<'a> {
         holder_order.sort_unstable();
         let mut grew = false;
         let mut methods = Vec::<(u32, FlowSpan)>::new();
+        // Many holders are inherited by the same instances. A method that just
+        // received them needs them from no other holder. Only the last list of
+        // each method is kept: a field can hold any of many methods, and then
+        // every pair of method and list would be kept.
+        let mut lists = HashMap::<&[Tok], usize>::new();
+        let mut given = HashMap::new();
         for holder in holder_order {
             let instances = &inheritors[&holder];
+            #[cfg(test)]
+            if work::afresh() {
+                given.clear();
+            }
+            let next = lists.len();
+            let list = *lists.entry(instances).or_insert(next);
             for at in 0..self.slots_of[holder as usize].len() {
                 let slot = self.slots_of[holder as usize][at];
                 if self.chain_link[slot] {
@@ -2879,12 +2904,15 @@ impl<'a> Solve<'a> {
                         continue;
                     };
                     // Only `this` outside code may bind: an escaped method's.
-                    if !self.sets[this].contains(UNKNOWN) {
+                    if !self.sets[this].contains(UNKNOWN) || given.insert(this, list) == Some(list)
+                    {
                         continue;
                     }
-                    for &instance in instances {
-                        grew |= self.receive(file, span, instance);
-                    }
+                    let growth = self.growth;
+                    self.add_slice(this, instances);
+                    grew |= self.growth != growth;
+                    #[cfg(test)]
+                    work::keep("lists given", given.len());
                 }
             }
         }
@@ -3479,10 +3507,7 @@ impl<'a> Solve<'a> {
                 }
             }
         }
-        for (array, dst) in computed_arrays {
-            let inherited = !self.enumerated.contains(&dst);
-            self.link_array_members(array, dst, maps, array_reads.contains(&dst), inherited);
-        }
+        self.link_member_reads(computed_arrays, maps, &array_reads);
         for (list, dst, kind) in applied {
             if self.sets[list].multiple_receivers() && self.sets[list].contains(UNKNOWN) {
                 continue;
@@ -4215,10 +4240,17 @@ impl<'a> Solve<'a> {
                 .any(|&node| self.sets[node].contains(token))
     }
 
+    /// Notes the objects of `node`, whose elements an array method may move.
+    fn note_moved(&self, node: usize, moved: &mut [bool]) {
+        #[cfg(test)]
+        work::count("sets searched for moved elements", 1);
+        for token in self.sets[node].iter() {
+            moved[token as usize] = true;
+        }
+    }
+
     fn is_array(&self, token: Tok) -> bool {
-        self.fields
-            .get("$array")
-            .is_some_and(|&id| self.stored.contains(&(token, id)))
+        self.stored.contains(&(token, self.array_marker))
     }
 
     fn has_builtin(&self, token: Tok, field: usize) -> bool {
@@ -4756,8 +4788,28 @@ impl<'a> Solve<'a> {
             .iter()
             .filter_map(|&(token, field, _)| (field == self.callee_elements).then_some(token))
             .collect::<HashSet<_>>();
+        let mut moved = vec![false; self.tokens.len()];
+        for &node in &self.array_mutations {
+            self.note_moved(node, &mut moved);
+        }
+        let mut noted = (self.growth, None);
         for index in 0..self.indexed_reads.len() {
             let (token, field, dst) = self.indexed_reads[index];
+            // The read before may have given such a method another receiver.
+            let before = std::mem::replace(&mut noted, (self.growth, Some(dst)));
+            if let (growth, Some(linked)) = before
+                && growth != self.growth
+                && self.array_mutations.contains(&linked)
+            {
+                self.note_moved(linked, &mut moved);
+            }
+            #[cfg(test)]
+            if work::afresh() {
+                moved.fill(false);
+                for &node in &self.array_mutations {
+                    self.note_moved(node, &mut moved);
+                }
+            }
             if self.numeric[field]
                 && let Some(entries) = maps.get(&token)
             {
@@ -4775,7 +4827,10 @@ impl<'a> Solve<'a> {
             let array = self.has_array_elements(token);
             let collection = self.collections.contains(&token);
             let inserted = self.inserted.contains(&token);
-            let reordered = !array && self.numeric[field] && self.reordered_indices(token);
+            let reordered = !array
+                && self.numeric[field]
+                && self.rewritten_objects[token as usize]
+                && moved[token as usize];
             // A write to a[1] cannot supply a[0] just because both
             // assignments happened after the literal was allocated.
             // If all positions are known, a missing position is a hole,
@@ -5930,5 +5985,281 @@ export function read(key) {{
             [(1, 0, 0); 3],
             "(collections, collections pushed into, copied entries)"
         );
+    }
+
+    /// Solves `once`, followed by `each` for each of `n` copies, where `@` is
+    /// the number of the copy, and hands the settled solve to `then`.
+    #[cfg(feature = "lang-typescript")]
+    fn solve_copies<T>(
+        once: &str,
+        each: &str,
+        n: usize,
+        then: impl FnOnce(Solve<'_>, effects::Projections) -> T,
+    ) -> T {
+        let copies: String = (0..n).map(|i| each.replace('@', &i.to_string())).collect();
+        let flows = lowered(format!("{once}\n{copies}"));
+        let files = [&flows];
+        let mut solve = Solve::new(&files, &[]);
+        solve.seed(|_, _| true, |_, _| None);
+        solve.run();
+        let projections = solve.settle_and_bound_calls();
+        then(solve, projections)
+    }
+
+    /// What a solve hands on: its links, the values of every variable and the
+    /// descriptions, from which the rows of a package graph are made.
+    #[cfg(feature = "lang-typescript")]
+    type Solved = (Vec<(usize, usize)>, Vec<Vec<Tok>>, Vec<Described>);
+
+    #[cfg(feature = "lang-typescript")]
+    fn solved(once: &str, each: &str, n: usize) -> Solved {
+        solve_copies(once, each, n, |mut solve, projections| {
+            let mut links: Vec<_> = solve.edges.iter().copied().collect();
+            links.sort_unstable();
+            let sets = solve.sets.iter().map(|set| set.iter().collect());
+            let sets = sets.collect();
+            (links, sets, solve.finalize_descriptions(projections))
+        })
+    }
+
+    /// Checks that reusing an answer changes none, in a program of `n` copies.
+    #[cfg(feature = "lang-typescript")]
+    fn assert_same_without_reuse(once: &str, each: &str, n: usize) {
+        let reused = solved(once, each, n);
+        let afresh = work::without_reuse(|| solved(once, each, n));
+        assert!(reused == afresh, "{once}\n{each}");
+    }
+
+    /// Checks that four times as many copies take about four times as many
+    /// steps. Steps for each pair of copies would be 16 times as many.
+    #[cfg(feature = "lang-typescript")]
+    fn assert_linear(what: &'static str, once: &str, each: &str) {
+        let steps = |n| work::steps(what, || solve_copies(once, each, n, |_, _| ()));
+        let (few, many) = (steps(50), steps(200));
+        assert!(few > 0, "{what}: nothing was counted");
+        assert!(many <= 5 * few, "{what}: {few} steps, then {many}");
+        assert_same_without_reuse(once, each, 5);
+    }
+
+    /// Every read of the table holds all n functions, but only one read
+    /// reaches a call the platform model describes.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn members_of_a_table_are_passed_on_only_towards_modeled_calls() {
+        assert_linear(
+            "values towards modeled calls",
+            "const t = {}, pass = (x) => x; ((k) => { const x = t[k]; x.call(null); })('m0');",
+            "t.m@ = () => @; const r@ = (k) => { const x = t[k]; return pass(x); }; r@('m@');\n",
+        );
+    }
+
+    /// Every name reaches every variable the pool is read into. The walk
+    /// would keep an entry with the name for each such pair.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn names_of_imports_are_kept_once() {
+        assert_linear(
+            "names kept",
+            POOL,
+            "import { a@ } from 'pkg'; const r@ = put(a@); put(r@); r@();\n",
+        );
+    }
+
+    /// One read per copy, and each sees the objects of all copies.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn reads_of_the_same_objects_list_their_members_once() {
+        assert_linear(
+            "lists of members",
+            &format!("{POOL} const list = [() => 0]; put(list);"),
+            "const o@ = {}; o@.m@ = () => o@; put(o@); const r@ = (k) => put(list)[k](); r@('m@');\n",
+        );
+    }
+
+    /// Every object inherits the members of all copies. Kept for each object,
+    /// the lists would hold every pair of object and member at once.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn lists_of_members_are_not_kept_for_each_receiver() {
+        let run = "const run = (o, k) => o[k](); run([() => 0], 0);";
+        for (once, each) in [
+            (
+                format!("const p = {{}}; {run}"),
+                "p.m@ = () => @; run(Object.create(p), 'm@');\n",
+            ),
+            (
+                format!("class C {{}} {run}"),
+                "C.prototype.m@ = () => @; run(new C(), 'm@');\n",
+            ),
+            // Two reads, one of which sees another object as well.
+            (
+                format!("const p = {{}}; {run} const more = (o, k) => o[k](); more([() => 1], 0);"),
+                "p.m@ = () => @; const o@ = Object.create(p); run(o@, 'm@'); more(o@, 'm@');\n",
+            ),
+            // The arrays inherit as well.
+            (
+                format!("const p = {{}}; {run}"),
+                "p.m@ = () => @; const a@ = [() => 0]; Object.setPrototypeOf(a@, p); run(a@, 'm@');\n",
+            ),
+            // Descriptor maps from outside, which supply nothing. Each read
+            // has an array of its own.
+            (
+                "const p = { run: () => 0 }, plugins = globalThis.plugins;".into(),
+                "Object.defineProperties(p, plugins.p@); const r@ = (c, k) => (c ? p : [() => 0])[k]();\n",
+            ),
+        ] {
+            assert_linear("entries of answers", &once, each);
+        }
+    }
+
+    /// An array leaves out its own numbered members, also when a copy leads
+    /// back to it. What it visits must not hide them from the next receiver.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn a_cycle_through_an_array_keeps_its_members_for_the_others() {
+        let run = "const copy = (x, y) => { Object.assign(x, y); }; copy(c, a);
+const run = (o, k) => { o[k](); }; run(a, 0); run(b, 0);";
+        for objects in [
+            "const a = [() => 0], c = {}, b = Object.create(c); Object.setPrototypeOf(a, c);",
+            "const a = [() => 0], b = {}, c = {}; Object.setPrototypeOf(a, c); Object.setPrototypeOf(b, c);",
+        ] {
+            assert_same_without_reuse(objects, run, 1);
+        }
+    }
+
+    /// The questions of one step differ and are long: together they have an
+    /// entry for each pair of copies. The first program adds few links.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn answers_never_outgrow_the_links_and_can_be_forgotten() {
+        for (once, each) in [
+            // Loops: any copied iterator, and one of their own.
+            (
+                "const iter = () => ({ next() { return { done: true }; } }); const wrap = (x) => ({ ...x });".into(),
+                "const a@ = { [Symbol.iterator]: iter };
+for (const x of { ...wrap(a@), [Symbol.iterator]: iter }) {}\n",
+            ),
+            // Reads: any object of the pool, or an array of their own.
+            (
+                POOL.to_owned(),
+                "put({}); const r@ = (c, k) => (c ? put(0) : [() => 0])[k](); r@(0, 'm');\n",
+            ),
+            // Calls: any function of the pool, in a field of their own.
+            (
+                format!("const o = {{}}, p = {{}}; {POOL}"),
+                "put(() => @); o.m@ = put(0); p.m@ = put(0); ((c) => (c ? o : p).m@())(@);\n",
+            ),
+        ] {
+            let mut links = 0;
+            let entries = work::steps("entries of answers", || {
+                links = solve_copies(&once, each, 100, |solve, _| solve.edges.len());
+            });
+            assert!(0 < entries && entries <= links, "{entries} of {links}: {each}");
+            let kept = solved(&once, each, 100);
+            let mut forgetting = None;
+            let times = work::steps("times answers were forgotten", || {
+                forgetting = Some(work::with_room(1000, || solved(&once, each, 100)));
+            });
+            assert!(times > 0, "{each}");
+            assert!(Some(kept) == forgetting, "{each}");
+        }
+    }
+
+    /// Each object has a field that can hold any of n functions, and is the
+    /// only one to inherit from itself.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn a_method_keeps_only_the_last_receivers_it_was_given() {
+        assert_linear(
+            "lists given",
+            POOL,
+            "put(() => @); export const o@ = { cb: put(0) };\n",
+        );
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn calls_on_the_same_receivers_are_answered_once() {
+        assert_linear(
+            "receivers of calls",
+            MIXED_POOL,
+            "const o@ = { m() { return this; } }; put(o@); put(put(o@).m());\n",
+        );
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn loops_over_the_same_objects_read_their_iterators_once() {
+        assert_linear(
+            "iterator methods",
+            POOL,
+            "const o@ = { *[Symbol.iterator]() { yield o@; } }; put(o@); for (const x of put(o@)) x.go;\n",
+        );
+    }
+
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn indexed_reads_note_the_moved_elements_once() {
+        assert_linear(
+            "sets searched for moved elements",
+            "",
+            "const l@ = { 0: () => l@, length: 1 }; Array.prototype.reverse.call(l@); l@[0]();\n",
+        );
+    }
+
+    /// Whatever is put into the pool can come out of it at every call.
+    #[cfg(feature = "lang-typescript")]
+    const POOL: &str = "const pool = []; const put = (o) => { pool.push(o); return pool[0]; };";
+
+    /// The same with an array in it, so that a read with an unknown key can
+    /// select any member of the others.
+    #[cfg(feature = "lang-typescript")]
+    const MIXED_POOL: &str =
+        "const pool = []; const put = (o) => { pool.push(o); return pool[0]; }; put([() => 0]);";
+
+    /// In these programs a value that answers a question arrives after the
+    /// question was asked for the first time.
+    #[cfg(feature = "lang-typescript")]
+    #[test]
+    fn values_that_arrive_late_change_a_reused_answer() {
+        for (once, each) in [
+            // An object gets another member through a read that listed it.
+            (
+                MIXED_POOL,
+                "const o@ = {}; put(o@); put({ h: () => o@ }); const w@ = (k) => { put(0)[k]().late = () => () => @; }; w@('h'); const r@ = (k) => put(0)[k](); r@('late')();\n",
+            ),
+            // What one mixed read finds is read again.
+            (
+                "const call = (x, k) => x[k](); call([() => 0], 0); const use = (x, k) => x[k](); use([() => [() => 1]], 0);",
+                "call(use({ m: () => ({ w: () => @ }) }, 'm'), 'w');\n",
+            ),
+            // The element read is the array whose elements move.
+            (
+                POOL,
+                "const l@ = [[() => 0, () => @]]; l@[0].reverse(); l@[0][0](); put(l@)[0].reverse(); put({ 0: l@[0] })[0][0]();\n",
+            ),
+            // A method takes a receiver that calls it on the next one.
+            (
+                POOL,
+                "class C@ { m(x) { return x.m(this); } n() { return put(this).n(); } } put(new C@()); put(0).m(put(new C@())).n();\n",
+            ),
+            // An iterator is installed by a computed store, and yields itself.
+            (
+                POOL,
+                "const o@ = {}; put(o@)[Symbol.iterator] = function* () { yield this; yield () => @; }; for (const x of put(o@)) { x(); put(x); }\n",
+            ),
+            // Outside code holds the receivers and gets more from each call.
+            (
+                "export class Base { run() { return this.next(); } next() { return this; } }",
+                "export class C@ extends Base { next() { this.run = () => @; return super.next(); } }\nexport const f@ = (x) => x.next(new C@());\n",
+            ),
+            // An imported name comes out of a bound member.
+            (
+                MIXED_POOL,
+                "import { save as s@ } from 'pkg'; put([() => s@]); put({ m: () => s@.bind(null, @) }); const r@ = (k) => put(0)[k]()(@); r@('m');\n",
+            ),
+        ] {
+            assert_same_without_reuse(once, each, 5);
+        }
     }
 }

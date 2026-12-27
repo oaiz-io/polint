@@ -4,6 +4,7 @@
 //! object runs only the method its own lookup finds. Passing all of `x` to
 //! every method would make each of them call the others' members.
 
+use super::answers::Answers;
 use super::*;
 
 /// A direct member call and the functions that reached it.
@@ -74,6 +75,8 @@ impl Solve<'_> {
         field: usize,
         targets: &BTreeMap<Tok, (usize, FlowSpan, usize)>,
     ) -> Vec<Lookup> {
+        #[cfg(test)]
+        work::count("receivers of calls", receivers.len());
         let found: Vec<_> = receivers
             .iter()
             .map(|&receiver| self.walk(receiver, field, 0, &mut HashSet::new()))
@@ -81,14 +84,27 @@ impl Solve<'_> {
         let mut lookups = Vec::<Lookup>::new();
         let mut by_methods = HashMap::<Vec<Tok>, usize>::new();
         let mut by_holders = HashMap::<&[Tok], usize>::new();
+        // Most receivers share the very list, which is cheaper to compare.
+        let mut by_list = HashMap::<*const Vec<Tok>, usize>::new();
         for (&receiver, found) in receivers.iter().zip(&found) {
+            #[cfg(test)]
+            if work::afresh() {
+                by_list.clear();
+            }
             let keyed = self
                 .keyed_sources
                 .get(&receiver)
                 .filter(|_| self.rewritten_objects[receiver as usize]);
             if keyed.is_none()
+                && let Some(&at) = by_list.get(&Rc::as_ptr(&found.holders))
+            {
+                lookups[at].receivers.push(receiver);
+                continue;
+            }
+            if keyed.is_none()
                 && let Some(&at) = by_holders.get(found.holders.as_slice())
             {
+                by_list.insert(Rc::as_ptr(&found.holders), at);
                 lookups[at].receivers.push(receiver);
                 continue;
             }
@@ -123,6 +139,7 @@ impl Solve<'_> {
             lookups[at].receivers.push(receiver);
             if keyed.is_none() {
                 by_holders.insert(&found.holders, at);
+                by_list.insert(Rc::as_ptr(&found.holders), at);
             }
         }
         lookups
@@ -132,6 +149,10 @@ impl Solve<'_> {
     /// Once the solve has `settled`, a function no lookup explains gets every
     /// receiver.
     pub(super) fn route_receivers(&mut self, settled: bool) {
+        // Calls on the same receivers, for one field and with the same
+        // functions, have one answer until any set grows.
+        let mut answered = Answers::<_, BTreeSet<Tok>>::new();
+        let mut growth = self.growth;
         for at in 0..self.member_calls.len() {
             let MemberCall {
                 origin,
@@ -152,29 +173,26 @@ impl Solve<'_> {
             let targets = std::mem::take(&mut self.member_calls[at].targets);
             let open = self.sets[receiver].contains(UNKNOWN);
             let receivers = self.concrete(receiver);
-            let mut unexplained: BTreeSet<Tok> = targets.keys().copied().collect();
             let getter = !self.getters_read(origin.0, row, var).is_empty();
-            if !getter {
-                if open {
-                    for &(.., this) in targets.values() {
-                        self.add_unknown(this);
-                    }
+            let unexplained = if getter {
+                targets.keys().copied().collect()
+            } else {
+                if std::mem::replace(&mut growth, self.growth) != self.growth {
+                    answered.forget();
                 }
-                let lookups = if receivers.len() == 1 && !open {
-                    vec![Lookup {
-                        receivers: receivers.clone(),
-                        methods: std::mem::take(&mut unexplained).into_iter().collect(),
-                    }]
+                let functions: Vec<_> = targets.iter().map(|(&f, &(.., this))| (f, this)).collect();
+                let question = (receivers.clone(), open, field, functions);
+                if let Some(answer) = answered.get(&question) {
+                    BTreeSet::clone(answer)
                 } else {
-                    self.methods_of(&receivers, field, &targets)
-                };
-                for Lookup { receivers, methods } in lookups {
-                    for method in methods {
-                        unexplained.remove(&method);
-                        self.add_slice(targets[&method].2, &receivers);
+                    let answer = self.route_call(&receivers, open, field, &targets);
+                    if self.growth == growth {
+                        let size = receivers.len() + targets.len() + answer.len();
+                        answered.keep(question, answer.clone(), size, self.edges.len());
                     }
+                    answer
                 }
-            }
+            };
             let merged =
                 getter || (settled && !open && !receivers.is_empty() && !unexplained.is_empty());
             if merged {
@@ -187,6 +205,38 @@ impl Solve<'_> {
             member.merged = merged;
             member.routed = Some(size);
         }
+    }
+
+    /// Passes each of `receivers` to the methods its lookup finds. Returns the
+    /// functions no lookup explains.
+    fn route_call(
+        &mut self,
+        receivers: &[Tok],
+        open: bool,
+        field: usize,
+        targets: &BTreeMap<Tok, (usize, FlowSpan, usize)>,
+    ) -> BTreeSet<Tok> {
+        let mut unexplained: BTreeSet<Tok> = targets.keys().copied().collect();
+        if open {
+            for &(.., this) in targets.values() {
+                self.add_unknown(this);
+            }
+        }
+        let lookups = if receivers.len() == 1 && !open {
+            vec![Lookup {
+                receivers: receivers.to_vec(),
+                methods: std::mem::take(&mut unexplained).into_iter().collect(),
+            }]
+        } else {
+            self.methods_of(receivers, field, targets)
+        };
+        for Lookup { receivers, methods } in lookups {
+            for method in methods {
+                unexplained.remove(&method);
+                self.add_slice(targets[&method].2, &receivers);
+            }
+        }
+        unexplained
     }
 
     /// Records the receivers of each method where the call as written would

@@ -209,6 +209,31 @@ impl Prefix {
     }
 }
 
+/// The names a walk met, each with the variables it reached. A name reaches
+/// many variables, so the walk hands on its number.
+#[derive(Default)]
+struct Names {
+    numbers: HashMap<(Boundary, Prefix), usize>,
+    list: Vec<(Boundary, Prefix)>,
+    reached: Vec<TokenSet>,
+}
+
+impl Names {
+    fn number(&mut self, value: &Boundary, prefix: Prefix) -> usize {
+        let name = (value.clone(), prefix);
+        if let Some(&number) = self.numbers.get(&name) {
+            return number;
+        }
+        #[cfg(test)]
+        work::count("names kept", 1);
+        let number = self.list.len();
+        self.numbers.insert(name.clone(), number);
+        self.list.push(name);
+        self.reached.push(TokenSet::default());
+        number
+    }
+}
+
 impl Solve<'_> {
     /// Keep a visited pair per name and place. Access paths are bounded by
     /// the namespace, export, and member steps or by a declared factory path.
@@ -217,26 +242,28 @@ impl Solve<'_> {
         let Some(app) = embedded().and_then(|p| p.app.as_ref()) else {
             return false;
         };
+        let mut names = Names::default();
         let mut pending = self
             .boundary
             .iter()
-            .map(|(node, value)| (*node, value.clone(), Prefix::Direct))
+            .map(|(node, value)| (*node, names.number(value, Prefix::Direct)))
             .collect::<Vec<_>>();
         if pending.is_empty() {
             return false;
         }
-        let mut seen = HashSet::new();
+        let universe = self.sets.len();
         let mut links = Vec::new();
         let mut writes = HashMap::<(Boundary, usize), Vec<usize>>::new();
         let mut reads = Vec::new();
         let mut scheduled = HashMap::<usize, Vec<(usize, usize)>>::new();
-        while let Some((node, value, prefix)) = pending.pop() {
+        while let Some((node, name)) = pending.pop() {
             if node == self.sink
                 || node == self.export
-                || !seen.insert((node, value.clone(), prefix))
+                || !names.reached[name].insert(node as Tok, universe)
             {
                 continue;
             }
+            let (value, prefix) = names.list[name].clone();
             for &dst in &self.successors[node] {
                 if let Some(&(file, binding)) = self.bound_results.get(&dst) {
                     prefix.forward(Forwarder::Bound).bind(
@@ -245,10 +272,10 @@ impl Solve<'_> {
                         &binding.prefix,
                         binding.spread_from,
                         0,
-                        |next| pending.push((dst, value.clone(), next)),
+                        |next| pending.push((dst, names.number(&value, next))),
                     );
-                } else {
-                    pending.push((dst, value.clone(), prefix));
+                } else if !names.reached[name].contains(dst as Tok) {
+                    pending.push((dst, name));
                 }
             }
             if let Some(results) = self.bound_links.get(&node) {
@@ -261,7 +288,7 @@ impl Solve<'_> {
                         &call.arguments,
                         call.spread_from,
                         binding.first,
-                        |next| pending.push((dst, value.clone(), next)),
+                        |next| pending.push((dst, names.number(&value, next))),
                     );
                 }
             }
@@ -282,7 +309,7 @@ impl Solve<'_> {
                 };
                 if let Some(member) = value.member(field, app) {
                     reads.push(((value.clone(), load.field), load.dst));
-                    pending.push((load.dst, member, Prefix::Direct));
+                    pending.push((load.dst, names.number(&member, Prefix::Direct)));
                 }
             }
             for call in &self.calls_by_callee[node] {
@@ -328,11 +355,8 @@ impl Solve<'_> {
                 paths.direct |= !bound;
                 for factory in &app.factories {
                     if factory.name == label {
-                        pending.push((
-                            call.result,
-                            Boundary::Client(factory.result.as_str().into(), call.result),
-                            Prefix::Direct,
-                        ));
+                        let client = Boundary::Client(factory.result.as_str().into(), call.result);
+                        pending.push((call.result, names.number(&client, Prefix::Direct)));
                     }
                 }
                 for callback in &app.callbacks {
@@ -409,9 +433,13 @@ impl Solve<'_> {
         // Join them after propagation so callbacks imported from packages
         // get the same scheduling tier as callbacks defined in the app.
         if !scheduled.is_empty() {
-            for (slot, value, _) in seen {
-                if let Some(sites) = scheduled.get(&slot)
-                    && let Some((label, _)) = value.label()
+            for (reached, (value, _)) in names.reached.iter().zip(&names.list) {
+                let Some((label, _)) = value.label() else {
+                    continue;
+                };
+                for sites in reached
+                    .iter()
+                    .filter_map(|slot| scheduled.get(&(slot as usize)))
                 {
                     for &(file, index) in sites {
                         // Only suppress the package runtime after resolving
