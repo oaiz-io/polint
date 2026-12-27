@@ -128,12 +128,15 @@ fn answers(programs: &[Program]) -> Option<BTreeMap<usize, FlowAnswer>> {
             | FlowUnknown::UntrackedValue { function, .. }
             | FlowUnknown::UnresolvedCall { function, .. } => function,
             // A budget, a deadline or a cycle can hide an arrival in any program.
-            _ => panic!("the search was cut short: {unknown:?}"),
+            _ => {
+                let unknown = serde_json::to_string(&unknown).expect("an unknown is data");
+                panic!("the search was cut short: {unknown}")
+            }
         };
         let Some(at) = package(function) else {
             // The compiler's wrapper of a library method is one for all programs. What
             // is reported there speaks for none of them.
-            assert!(is_wrapper(function), "it names no program: {unknown:?}");
+            assert!(is_wrapper(function), "{function} is in no program");
             continue;
         };
         answers.entry(at).or_default().unknowns.push(unknown);
