@@ -229,7 +229,8 @@ pub(crate) fn request_to_sql(ctx: &mut RuleCtx<'_>, flow: DataFlow<'_>) -> RuleR
 
 A `Flow` has its `source` and `sink` (`FlowStep`: file, path, line, column,
 function), the `sink_argument` it reaches (the written position from 0; a
-method's receiver is 0 and moves the others up by one), its `steps` source to
+method's receiver is 0 and moves the others up by one; in a variadic call each
+argument keeps its own position), its `steps` source to
 sink, its `precision` and its `unknowns`. `flow.diagnostic(rule_id, message)` reports at
 the sink with the path as structured evidence, one located step per edge, which
 SARIF output renders as a code flow.
@@ -241,7 +242,9 @@ SARIF output renders as a code flow.
 - `SetupAware`: the same, but variable-type analysis found the one callee of a call.
 - `Conservative`: the value can reach the sink. The path passes a library function,
   a call with several or no known callees, or a place another write can change: a
-  field, an element, a package or captured variable.
+  field, an element, a package or captured variable, a part cut out of a text or a
+  list. So can a path on which more was tracked than the value: long access paths are
+  cut, and what is read below the cut need not be it.
 - `Heuristic`: the path enters a function that a library function is assumed to call
   because it was given it.
 
@@ -274,8 +277,16 @@ answer says which:
 - `UntrackedValue`: once for each function, a tracked value that is written below an
   object another place can hold and that is not followed there: what a function of
   the program returned (`current().name = x`), what a constructor stored
-  (`wrap.inner.name = x`), or what a variable or property shares. For TypeScript it
-  also reports `eval`, `with`, JSX, a prototype that is set, and code that was not read.
+  (`wrap.inner.name = x`), what a variable or property shares, or what the library
+  passes to a function it calls. That includes an object a source fills:
+
+  ```ts
+  const shared: any = {}; function get() { return shared; }
+  fill(get());        // the source `call_argument_pointee("fill", 0)`
+  run(shared.name);   // no flow, and the answer is not complete
+  ```
+
+  For TypeScript it also reports `eval`, `with`, JSX, a prototype that is set, and code that was not read.
 - `UnknownOrigin` and `NoModel`: TypeScript and JavaScript only, see
   [below](#unknown-origins). Go sources are matched by types and names the compiler
   checked, so a Go question whose sources match nothing is complete.
@@ -283,6 +294,22 @@ answer says which:
 Most answers about a real server are not complete, because databases, clients and
 templates are libraries. Report the flows, and read the unknowns as the places the
 question is still open. A model of a library function settles its places.
+
+#### What a complete answer means
+
+`is_complete()` without a flow says: every place the value went to was followed, and
+none was the sink. It rests on what the analysis knows of the language and of the
+library, so it is not a proof. It does not hold where
+
+- a table says too much of a library function. The built-in ones follow the
+  documentation and the source of the Go standard library, and a repository can write
+  its own.
+- the value goes to a sink of the question that keeps it, such as a database, and
+  comes back from there.
+- `unsafe`, assembly or `cgo` moves it.
+
+So a complete answer is good evidence that there is no flow, and not the one check a
+security policy should rest on.
 
 #### What changed for a Go rule
 
@@ -293,8 +320,11 @@ Go used to follow looser rules. Now:
 - **Lower tiers.** A flow through a library function, a field, an element or a
   package variable was often `Exact` and is `Conservative`. A rule that keeps only
   `Exact` and `SetupAware` flows reports less, so check that filter.
-- **`is_complete()` is honest.** It was true even when a value was lost, and is now
-  false for most questions about a server.
+- **`is_complete()` says more.** It was true even when a value was lost. Now it is
+  false when a value goes where the analysis does not follow it, which is so for most
+  questions about a server. See [what it cannot promise](#what-a-complete-answer-means).
+- **A variadic argument has its position.** `call_argument("record", 0)` no longer gets
+  what is passed as the second argument of `record(items ...string)`.
 - A path no longer lists functions the compiler made, which have no line.
 
 ### How Go is analysed
@@ -323,7 +353,13 @@ Memory is not flow-sensitive: a field, element or map entry that once held a
 tracked value keeps it after it is overwritten, and a map's keys and values
 share one place. Such a flow is `Conservative`. A field stays certain only where
 nothing can change it: in a local variable whose address goes nowhere, or when no
-statement assigns the field once its object is made.
+statement assigns the field once its object is made, no library function gets the
+object, and no pointer to it is converted to another type. The bytes of a text stay
+certain until something can write to them.
+
+What `append` adds counts as written into the array of its first list too, and what a
+library function gives back shares memory with what it got, unless a table says that it
+is a copy.
 
 What a library function is given can be called by it: a function, or a method of an
 object (`fmt.Fprintf` calls the `Write` of its writer). The value is followed there
@@ -533,11 +569,25 @@ Propagators move a value:
 |---|---|
 | `from` | an argument's position, `"receiver"`, or `"any"` of them |
 | `to` | an argument's position, `"arguments"` or `"receiver"` (what they point to), or `"result"` |
+| `from`, `to` | with a field after a dot, only that part of the object: `"receiver.Stdout"`, `"0.Body"` |
 | `result` | with `to = "result"`: only this one of several results, from 0 |
-| `shares` | `true` when the result works on what it was made from: what is written to it reaches the arguments too (`json.NewEncoder(&buf)`) |
+| `fresh` | `true` when a copy goes over. Otherwise the two share memory: what is written later to the result reaches the arguments (`json.NewEncoder(&buf)`), and what is written to a stored object reaches it where it is stored |
+| `only` | `true` when nothing happens with what no table of the function names. Otherwise a value passed there is a `LeavesProgram` |
 
-What the propagators of a function say is all that happens to a value there. A
-function that also keeps it needs none: its values are then reported. `own_result`
+In `[[ts_flow_*]]` tables `fresh` and `only` are `true` unless written, in
+`[[go_flow_*]]` tables `false`. A function that keeps a value in a place no table can
+name needs none: its values are then reported.
+
+In Go an `error` that a library function gives can quote everything that went in. That
+holds for an opaque function and for one with a sanitizer table too; only a
+`sanitizer(function)` of the question itself stops it. An opaque table can also name a
+`parameter_type` instead of functions: what is written to an object of that type that
+code outside the program passes in ends there, or with `field` what is written to that
+field. The built-in one says so of the server's own `http.ResponseWriter`. It does not
+apply once the program makes an object of that interface itself (`unless_made` names
+another one).
+
+`own_result`
 on a source or a sink says whether its result holds nothing of its arguments. In
 `[[ts_flow_*]]` tables it is `true` unless written, in `[[go_flow_*]]` tables
 `false`. `fields`, for TypeScript only, are the properties of a source with a
