@@ -8705,7 +8705,8 @@ import (
 )
 func Run() {
 	var b bytes.Buffer
-	c := &exec.Cmd{Path: "/bin/echo", Args: []string{"echo", Input()}, Stdout: &b}
+	path, _ := exec.LookPath("echo")
+	c := &exec.Cmd{Path: path, Args: []string{"echo", Input()}, Stdout: &b}
 	c.Run()
 	Sink(b.String())
 }
