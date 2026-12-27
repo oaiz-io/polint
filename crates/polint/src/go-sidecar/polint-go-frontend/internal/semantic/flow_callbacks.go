@@ -1,8 +1,10 @@
 package semantic
 
 import (
+	"go/token"
 	"go/types"
 	"sort"
+	"strings"
 
 	"golang.org/x/tools/go/ssa"
 	"golang.org/x/tools/go/types/typeutil"
@@ -87,26 +89,32 @@ func beforeAny(value ssa.Value) ssa.Value {
 
 // of says which methods of a value the library can call: `calls` names the body that
 // calls them when the type of the object is known, and `can` what they are when only
-// an interface is. Both are "" when the program has no body of any.
+// an interface is. Both are "" when the program has no body of any. The library sees
+// the interface it is given the object as, and no other method the object has.
 func (l *libraryCallers) of(value ssa.Value) (calls, can string) {
-	value = beforeAny(value)
 	given, ok := value.Type().Underlying().(*types.Interface)
 	if !ok {
 		return "", ""
 	}
+	as := " as " + canonicalTypeString(value.Type())
+	value = beforeAny(value)
 	if boxed, ok := value.(*ssa.MakeInterface); ok {
-		name := canonicalTypeString(boxed.X.Type()) + " as " + canonicalTypeString(value.Type())
-		if l.body("library calls on "+name, given, []types.Type{boxed.X.Type()}) {
-			return "library calls on " + name, ""
+		name := canonicalTypeString(boxed.X.Type()) + as
+		if l.body(libraryCalls+name, given, []types.Type{boxed.X.Type()}) {
+			return libraryCalls + name, ""
 		}
 		return "", ""
 	}
-	if _, isConst := value.(*ssa.Const); isConst || given.NumMethods() == 0 {
+	known := value.Type().Underlying().(*types.Interface)
+	if _, isConst := value.(*ssa.Const); isConst || known.NumMethods() == 0 {
 		return "", ""
 	}
 	name := "a method of " + canonicalTypeString(value.Type())
-	if _, known := l.keeps[name]; !known {
-		objects := l.implementing(given)
+	if given.NumMethods() > 0 && !types.Identical(given, known) {
+		name += as
+	}
+	if _, ok := l.keeps[name]; !ok {
+		objects := l.implementing(known)
 		l.keeps[name] = false
 		for _, typ := range objects {
 			l.keeps[name] = l.keeps[name] || l.keepsGiven(typ, given)
@@ -167,10 +175,7 @@ func (l *libraryCallers) body(name string, given *types.Interface, objects []typ
 				}
 			}
 		}
-		for name := range found {
-			methods = append(methods, name)
-		}
-		sort.Strings(methods)
+		methods = sortedKeys(found)
 		l.bodies[name] = methods
 	}
 	return len(methods) > 0
@@ -219,9 +224,7 @@ func (l *libraryCallers) hidden(typ types.Type, outer bool, depth int) bool {
 			return false
 		}
 		if !outer {
-			for name := range l.methodsOf(typ) {
-				hides = hides || libraryMethods[name]
-			}
+			hides = l.hasLibraryMethod(typ) || l.hasLibraryMethod(types.NewPointer(typ))
 		}
 	}
 	switch typ := typ.Underlying().(type) {
@@ -244,6 +247,71 @@ func (l *libraryCallers) hidden(typ types.Type, outer bool, depth int) bool {
 		l.hides.Set(typ, hides)
 	}
 	return hides
+}
+
+func (l *libraryCallers) hasLibraryMethod(typ types.Type) bool {
+	set := l.prog.MethodSets.MethodSet(typ)
+	for i := range set.Len() {
+		if method := set.At(i).Obj(); libraryMethods[method.Name()] && l.declares(method) {
+			return true
+		}
+	}
+	return false
+}
+
+// declares says whether the program has the source of a method. SSA makes a body for
+// the pointer form of a library's value method as well.
+func (l *libraryCallers) declares(method types.Object) bool {
+	declared, ok := method.(*types.Func)
+	if !ok {
+		return false
+	}
+	fn := l.prog.FuncValue(declared.Origin())
+	return fn != nil && len(fn.Blocks) > 0
+}
+
+// ownInterface says whether an interface is one of the program, whose objects are
+// all made there.
+func (l *libraryCallers) ownInterface(typ types.Type) bool {
+	named, ok := types.Unalias(typ).(*types.Named)
+	return !ok || named.Obj().Pkg() != nil && l.isProgram(named)
+}
+
+// templateCall is the body that calls what a template can call by name: every
+// exported method of an object, and the functions it is given in a map.
+const templateCall = "a function or method a template calls"
+
+func (l *libraryCallers) runsTemplate(fn *ssa.Function) bool {
+	path := packagePath(fn.Pkg)
+	if path != "text/template" && path != "html/template" || fn.Name() != "Execute" && fn.Name() != "ExecuteTemplate" {
+		return false
+	}
+	if _, ok := l.bodies[templateCall]; !ok {
+		found := make(map[string]bool)
+		for _, typ := range l.implementing(types.NewInterfaceType(nil, nil)) {
+			for method, function := range l.methodsOf(typ) {
+				if token.IsExported(method) {
+					found[function] = true
+				}
+			}
+		}
+		for fn := range l.cg.funcs {
+			for _, block := range fn.Blocks {
+				for _, instr := range block.Instrs {
+					if boxed, ok := instr.(*ssa.MakeInterface); ok {
+						if _, ok := boxed.X.Type().Underlying().(*types.Signature); ok {
+							names, _ := functionsIn(boxed.X)
+							for _, name := range names {
+								found[name] = true
+							}
+						}
+					}
+				}
+			}
+		}
+		l.bodies[templateCall] = sortedKeys(found)
+	}
+	return len(l.bodies[templateCall]) > 0
 }
 
 // isProgram says whether the program has the source of a type's package.
@@ -282,8 +350,8 @@ func (l *libraryCallers) implementing(given *types.Interface) []types.Type {
 	return found
 }
 
-// methodsOf names the bodies of a type's methods. Every type that is made into an
-// interface has them built already.
+// methodsOf names the bodies of a type's methods that the program declares. Every
+// type that is made into an interface has them built already.
 func (l *libraryCallers) methodsOf(typ types.Type) map[string]string {
 	if known, ok := l.methods[typ]; ok {
 		return known
@@ -291,17 +359,24 @@ func (l *libraryCallers) methodsOf(typ types.Type) map[string]string {
 	methods := make(map[string]string)
 	set := l.prog.MethodSets.MethodSet(typ)
 	for i := range set.Len() {
-		fn := l.prog.MethodValue(set.At(i))
-		if fn != nil && l.cg.funcs[fn] && len(fn.Blocks) > 0 {
-			methods[set.At(i).Obj().Name()] = functionName(fn)
+		method := set.At(i)
+		if !l.declares(method.Obj()) {
+			continue
+		}
+		if fn := l.prog.MethodValue(method); fn != nil && l.cg.funcs[fn] && len(fn.Blocks) > 0 {
+			methods[method.Obj().Name()] = functionName(fn)
 		}
 	}
 	l.methods[typ] = methods
 	return methods
 }
 
+// libraryCalls begins the name of a body that calls the methods of an object whose
+// type is known.
+const libraryCalls = "library calls on "
+
 // emit writes the bodies: parameter 0 is the object, parameter 1 what the library
-// passes on.
+// passes on. One that says what a call can come to makes no call.
 func (l *libraryCallers) emit(e *emitter) {
 	names := make([]string, 0, len(l.bodies))
 	for name, methods := range l.bodies {
@@ -311,13 +386,18 @@ func (l *libraryCallers) emit(e *emitter) {
 	}
 	sort.Strings(names)
 	for _, name := range names {
-		args := []int{0}
-		for range maxLibraryArguments {
-			args = append(args, 1)
+		call := &flowStmt{Op: "call", Callees: l.bodies[name], Algorithm: "guess"}
+		switch {
+		case name == templateCall:
+			call.Algorithm = "by_name"
+		case strings.HasPrefix(name, libraryCalls):
+			call.Algorithm = "assumed"
+			call.Args = []int{0}
+			for range maxLibraryArguments {
+				call.Args = append(call.Args, 1)
+			}
 		}
-		body := &flowBody{Params: []int{0, 1}, Slots: 2, Stmts: []*flowStmt{
-			{Op: "call", Callees: l.bodies[name], Algorithm: "assumed", Args: args},
-		}}
+		body := &flowBody{Params: []int{0, 1}, Slots: 2, Stmts: []*flowStmt{call}}
 		e.add(Row{
 			"kind":         "flow_body",
 			"package_id":   "",
@@ -334,8 +414,10 @@ func (l *libraryCallers) emit(e *emitter) {
 const maxLibraryArguments = 8
 
 // libraryCalls writes the calls a function without a body can make of what it is
-// given: values are its arguments, a method's receiver first.
-func (b *flowBuilder) libraryCalls(call ssa.CallInstruction, values []ssa.Value) {
+// given: values are its arguments, a method's receiver first. When no candidate is
+// known (`named` is false), an object leaves the program and is reported there. Only a
+// function is still called: the library makes such functions of others.
+func (b *flowBuilder) libraryCalls(call ssa.CallInstruction, values []ssa.Value, named bool) {
 	var stmts []*flowStmt
 	var given int
 	made := false
@@ -378,6 +460,9 @@ func (b *flowBuilder) libraryCalls(call ssa.CallInstruction, values []ssa.Value)
 			stmts = append(stmts, stmt)
 			continue
 		}
+		if !named {
+			continue
+		}
 		if calls, can := b.library.of(value); calls != "" {
 			args := append([]int{b.operand(value)}, handed(1)...)
 			stmts = append(stmts, &flowStmt{Op: "call", Callees: []string{calls}, Algorithm: "assumed", Args: args})
@@ -386,7 +471,7 @@ func (b *flowBuilder) libraryCalls(call ssa.CallInstruction, values []ssa.Value)
 		}
 	}
 	for _, value := range values {
-		if b.library.hidesObject(value) {
+		if named && b.library.hidesObject(value) {
 			stmts = append(stmts, &flowStmt{Op: "call", Algorithm: "assumed", Iface: unseenObject, Args: handed(1)})
 			break
 		}

@@ -901,6 +901,9 @@ impl<'p> Solver<'p> {
                 }
             }
         }
+        for (guess, function) in &self.index.guesses {
+            reaching[*guess as usize] |= reaching[*function as usize];
+        }
         reaching
     }
 
@@ -1856,6 +1859,20 @@ impl<'p> Solver<'p> {
             },
             // What only went through the callee was there before.
             Origin::CallReturn { from, stmt } if from.slot != fact.slot => (stmt, Some(stmt)),
+            // All that a library function passes on is one value: what comes back
+            // below it was written there.
+            Origin::CallReturn { from, stmt }
+                if from.path.is_empty()
+                    && matches!(
+                        &stmts[stmt as usize].kind,
+                        StmtKind::Call {
+                            algorithm: Algorithm::Assumed,
+                            ..
+                        }
+                    ) =>
+            {
+                (stmt, Some(stmt))
+            }
             _ => return None,
         };
         Some((stmts[stmt as usize].pos.line, call))
@@ -2935,7 +2952,7 @@ impl<'p> Solver<'p> {
                 Algorithm::Vta if callees.len() > 1 => Precision::Conservative,
                 Algorithm::Vta => Precision::SetupAware,
                 Algorithm::Cha | Algorithm::Unknown => Precision::Conservative,
-                Algorithm::Assumed => Precision::Heuristic,
+                Algorithm::Assumed | Algorithm::Guess => Precision::Heuristic,
             },
             _ => Precision::Exact,
         }
@@ -3011,12 +3028,19 @@ enum Parent {
     Summary(SummaryKey),
 }
 
-/// What an argument points to: behind a pointer, or in a list. An object has no
-/// other parts than its properties.
+/// What an argument points to: behind a pointer, behind each pointer of a list
+/// (`Scan(&a, &b)`), or in a list. An object has no other parts than its properties.
 fn pointed_to(function: &FlowFunction, slot: Slot, k: usize) -> impl Iterator<Item = Fact> {
-    let elements = (!function.refers_to_object(slot)).then_some(Step::Elem);
-    let steps = std::iter::once(Step::Deref).chain(elements);
-    steps.map(move |step| Fact::new(slot, Path::limited([step], k)))
+    let places: &[&[Step]] = if function.refers_to_object(slot) {
+        &[&[Step::Deref]]
+    } else if !function.lists_pointers(slot) {
+        &[&[Step::Deref], &[Step::Elem]]
+    } else {
+        // The longer path first: the shorter one covers it.
+        &[&[Step::Deref], &[Step::Elem, Step::Deref], &[Step::Elem]]
+    };
+    let path = move |steps: &&[Step]| Path::limited(steps.iter().copied(), k);
+    places.iter().map(move |steps| Fact::new(slot, path(steps)))
 }
 
 /// Whether a call can reach a function without a body, or none is known.

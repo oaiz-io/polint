@@ -250,7 +250,7 @@ import (
 
 type level int
 
-func kinds(ctx context.Context, ok bool, n int, d time.Duration, l level, s string, p *int) {}
+func kinds(ctx context.Context, ok bool, n int, d time.Duration, l level, s string, p *int, a []any, b []int) {}
 
 func plain(p *int) *int { return p }
 `,
@@ -271,8 +271,8 @@ func plain(p *int) *int { return p }
 	for _, slot := range kinds.Params {
 		got.WriteByte(kinds.Classes[slot])
 	}
-	if got.String() != "cbnnns." {
-		t.Errorf("parameter classes = %q, want %q", got.String(), "cbnnns.")
+	if got.String() != "cbnnns.p." {
+		t.Errorf("parameter classes = %q, want %q", got.String(), "cbnnns.p.")
 	}
 	if plain := bodies["example.test/kinds.plain"]; plain == nil || plain.Classes != "" {
 		t.Errorf("a body without classed slots omits its classes: %+v", plain)
@@ -501,7 +501,7 @@ func sequence(s string) { for v := range strings.SplitSeq(s, ",") { _ = v } }
 	bodies := flowOf(t, source)
 	assumed := func(name string) (calls []string) {
 		for _, stmt := range bodies[name].Stmts {
-			if stmt.Algorithm == "assumed" {
+			if stmt.Algorithm == "assumed" || stmt.Algorithm == "guess" {
 				calls = append(calls, strings.Join(stmt.Callees, "|")+stmt.Iface)
 			}
 		}

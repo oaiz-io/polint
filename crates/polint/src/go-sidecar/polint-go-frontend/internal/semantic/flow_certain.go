@@ -104,7 +104,8 @@ func findFills(alloc *ssa.Alloc, rest []ssa.Instruction, fills map[*ssa.Store]bo
 
 // findChanges notes the fields an instruction can give another value: one it
 // assigns, one whose address it passes on, and those of an object it hands over
-// as an interface, which is how the library gets an object to fill.
+// as an interface, which is how the library gets an object to fill, or as an
+// unsafe pointer.
 func (c *certainMoves) findChanges(instr ssa.Instruction, fills map[*ssa.Store]bool) {
 	switch instr := instr.(type) {
 	case *ssa.Store:
@@ -126,6 +127,11 @@ func (c *certainMoves) findChanges(instr ssa.Instruction, fills map[*ssa.Store]b
 		}
 	case *ssa.MakeInterface:
 		c.changeBehind(instr.X.Type(), false, 0)
+	case *ssa.Convert:
+		// An unsafe pointer can be written through as any type.
+		if basic, ok := instr.Type().Underlying().(*types.Basic); ok && basic.Kind() == types.UnsafePointer {
+			c.changeBehind(instr.X.Type(), false, 0)
+		}
 	}
 }
 

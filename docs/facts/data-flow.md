@@ -330,8 +330,8 @@ object (`fmt.Fprintf` calls the `Write` of its writer). The value is followed th
 as a `Heuristic` flow when the call shows which function or type it is. When it shows
 only an interface (an `io.Writer` parameter, an `any`), the answer has a
 `LeavesProgram` if such a method can keep the value or reach a sink of the question.
-Not seen: functions in a `template.FuncMap`, a
-method a template calls by name, and what `log.SetOutput` gives the standard logger.
+A log line counts as arrived: a logger the program sets with `log.SetOutput` or
+`slog.SetDefault` is not followed.
 A function the program exports and also calls counts as called only there.
 
 Questions are answered at rule time, a few seconds each on a

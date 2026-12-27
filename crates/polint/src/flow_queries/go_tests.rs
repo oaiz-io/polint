@@ -129,7 +129,7 @@ fn answers(programs: &[Program]) -> Option<BTreeMap<usize, FlowAnswer>> {
             | FlowUnknown::UnresolvedCall { function, .. } => package(function),
             _ => None,
         };
-        let at = at.unwrap_or_else(|| panic!("an unknown of no program: {unknown:?}"));
+        let at = at.unwrap_or_else(|| panic!("an unknown names no program"));
         answers.entry(at).or_default().unknowns.push(unknown);
     }
     Some(answers)
@@ -157,6 +157,21 @@ fn summary(answer: &FlowAnswer) -> String {
     format!("{flow}{open}")
 }
 
+/// Where an answer says that a value was lost.
+fn places(answer: &FlowAnswer) -> String {
+    let place = |unknown: &FlowUnknown| match unknown {
+        FlowUnknown::LeavesProgram { line, callee, .. } => {
+            let callee = callee.as_deref().unwrap_or("the caller");
+            format!(", line {line} into {callee}")
+        }
+        FlowUnknown::UntrackedValue {
+            line, construct, ..
+        } => format!(", line {line}: {construct}"),
+        _ => String::new(),
+    };
+    answer.unknowns.iter().map(place).collect()
+}
+
 /// Whether an answer is true of a program: a value that arrives is found or
 /// reported, and one that does not is never certain.
 fn holds(program: &Program, answer: &str) -> bool {
@@ -181,8 +196,10 @@ fn every_go_program_gets_its_answer() {
         let got = summary(answer);
         if got != program.answer {
             other.push_str(&format!(
-                "{}: expected {}, got {got} {:?}\n",
-                program.name, program.answer, answer.unknowns
+                "{}: expected {}, got {got}{}\n",
+                program.name,
+                program.answer,
+                places(answer)
             ));
         }
         if !holds(program, &got) {
@@ -192,7 +209,8 @@ fn every_go_program_gets_its_answer() {
     assert!(other.is_empty(), "{other}");
     assert!(
         wrong.is_empty(),
-        "lost in silence or wrongly certain: {wrong:?}"
+        "lost in silence or wrongly certain: {}",
+        Vec::from_iter(wrong).join(", ")
     );
 }
 
@@ -246,7 +264,11 @@ fn every_go_program_does_what_the_table_says() {
         .filter(|(at, program)| reached.contains(at) != program.reached)
         .map(|(_, program)| program.name)
         .collect();
-    assert!(other.is_empty(), "the table is wrong about {other:?}");
+    assert!(
+        other.is_empty(),
+        "the table is wrong about: {}",
+        other.join(", ")
+    );
 }
 
 /// Asks about the Go and the TypeScript sources of one repository at once.

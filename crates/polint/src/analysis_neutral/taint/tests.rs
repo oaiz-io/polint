@@ -611,10 +611,10 @@ fn a_write_through_a_parameter_reaches_what_another_call_returned() {
         .collect();
     assert_eq!(sinks, ["app.Run"]);
     // Nothing in the program calls `Run`, so what it returns leaves.
-    let unknowns: Vec<_> = output.unknowns.iter().collect();
-    assert!(
-        matches!(&unknowns[..], [Unknown::LeavesProgram { function, callee: None, .. }]
-            if function == "app.Run"),
-        "{unknowns:?}"
-    );
+    let leaves = |unknown: &Unknown| {
+        matches!(unknown, Unknown::LeavesProgram { function, callee: None, .. }
+            if function == "app.Run")
+    };
+    assert_eq!(output.unknowns.len(), 1);
+    assert!(output.unknowns.iter().all(leaves));
 }

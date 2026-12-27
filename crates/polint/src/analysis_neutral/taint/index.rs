@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::analysis_neutral::taint::ir::{
-    Callee, FlowFunction, FlowProgram, FnId, NO_BODY, Operand, Slot, Step, StmtKind, Sym,
+    Algorithm, Callee, FlowFunction, FlowProgram, FnId, NO_BODY, Operand, Slot, Step, StmtKind, Sym,
 };
 use crate::analysis_neutral::taint::path::Path;
 
@@ -522,6 +522,9 @@ pub(crate) struct ProgramIndex {
     pub(crate) unit_of: Vec<u32>,
     /// For each body, the bodies that create a closure of it.
     pub(crate) creators: Vec<Vec<FnId>>,
+    /// The bodies that say what a library function's calls can come to, each with
+    /// one of the functions it names.
+    pub(crate) guesses: Vec<(FnId, FnId)>,
     /// Which objects more than one place can hold.
     pub(crate) shared_objects: SharedObjects,
 }
@@ -659,6 +662,7 @@ impl ProgramIndex {
                 .collect(),
             callers: vec![Vec::new(); program.functions.len()],
             creators: vec![Vec::new(); program.functions.len()],
+            guesses: Vec::new(),
             global_users: vec![Vec::new(); globals.len()],
             globals,
             unit_of: program
@@ -673,9 +677,15 @@ impl ProgramIndex {
         for (caller, function) in program.functions.iter().enumerate() {
             for (stmt_index, stmt) in function.stmts.iter().enumerate() {
                 match &stmt.kind {
-                    StmtKind::Call { callees, .. } => {
+                    StmtKind::Call {
+                        callees, algorithm, ..
+                    } => {
                         for callee in callees {
                             if let Callee::Body(callee) = callee {
+                                if *algorithm == Algorithm::Guess {
+                                    index.guesses.push((caller as FnId, *callee));
+                                    continue;
+                                }
                                 index.callers[*callee as usize]
                                     .push((caller as FnId, stmt_index as u32));
                             }

@@ -84,6 +84,9 @@ pub(crate) enum Algorithm {
     /// a candidate, `interface` says what it can be: the name of a body that calls
     /// them all, or a description.
     Assumed,
+    /// No call: a body with this statement says which functions an `Assumed` call
+    /// can come to.
+    Guess,
     /// No candidate is known.
     Unknown,
 }
@@ -202,8 +205,9 @@ pub(crate) struct FlowFunction {
     pub(crate) globals: BTreeMap<Slot, String>,
     pub(crate) consts: Vec<String>,
     /// The kind of value each slot holds (`c` a context, `b` a boolean, `n` a
-    /// number, `o` one that can only refer to an object, never to a variable,
-    /// `.` anything else); empty when every slot is `.`.
+    /// number, `s` text, `p` a list of pointers, `o` one that can only refer to an
+    /// object, never to a variable, `.` anything else); empty when every slot is
+    /// `.`.
     pub(crate) classes: Vec<u8>,
     pub(crate) stmts: Vec<Stmt>,
     /// What the frontend could not settle.
@@ -301,6 +305,11 @@ impl FlowFunction {
     /// its properties.
     pub(crate) fn refers_to_object(&self, slot: Slot) -> bool {
         self.classes.get(slot as usize) == Some(&b'o')
+    }
+
+    /// Whether a slot is a list whose elements point to something.
+    pub(crate) fn lists_pointers(&self, slot: Slot) -> bool {
+        self.classes.get(slot as usize) == Some(&b'p')
     }
 
     /// The names that are the body's own, for a question and for a model.

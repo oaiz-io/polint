@@ -37,7 +37,8 @@ import (
 //     `static` (the call names its callee), `vta` (variable-type analysis, or
 //     SSA knowing the one value a call through a function value calls), `cha`
 //     (class hierarchy), `assumed` (a function without a body can call it, because
-//     it is given it) or `unknown`; for a call of a closure value fv is that
+//     it is given it), `guess` or `by_name` (no call: what a call of a function
+//     without a body can come to, or one a template makes) or `unknown`; for a call of a closure value fv is that
 //     value, whose bindings are the callee's free variables; for an interface
 //     call iface names the interface method; builtin names a builtin, or is `given`
 //     for all that a function without a body gets and can pass on; va says that the last argument is the
@@ -50,8 +51,9 @@ import (
 //
 // `classes` has one character per slot naming what kind of value its type holds,
 // for queries that declare some kinds unable to carry the data they track: `c` a
-// context.Context, `b` a boolean, `n` a number, `s` text, `.` anything else. It is
-// omitted when every slot is `.`.
+// context.Context, `b` a boolean, `n` a number, `s` text, `p` a list or map whose
+// elements are pointers or interfaces, `.` anything else. It is omitted when every
+// slot is `.`.
 //
 // A slot is an index into the body's slots. Operands (`a`, `b`, `args`) are slots,
 // or -1-k for the constant k of `consts`; an omitted `a` or `b` is slot 0. The
@@ -223,7 +225,8 @@ func flowPackagePath(fn *ssa.Function) string {
 }
 
 // valueClass names the kind of value a type holds: `c` context.Context, `b` a
-// boolean, `n` a number, `s` text, `.` anything else.
+// boolean, `n` a number, `s` text, `p` a list or map of pointers or interfaces, `.`
+// anything else.
 func valueClass(typ types.Type) byte {
 	typ = types.Unalias(typ)
 	if named, ok := typ.(*types.Named); ok {
@@ -239,6 +242,14 @@ func valueClass(typ types.Type) byte {
 			return 'n'
 		case info&types.IsString != 0:
 			return 's'
+		}
+	}
+	if list, ok := typ.Underlying().(interface{ Elem() types.Type }); ok {
+		if _, isPointer := typ.Underlying().(*types.Pointer); !isPointer {
+			switch list.Elem().Underlying().(type) {
+			case *types.Pointer, *types.Interface:
+				return 'p'
+			}
 		}
 	}
 	return '.'
@@ -367,7 +378,9 @@ func (b *flowBuilder) instr(instr ssa.Instruction) {
 		case token.MUL:
 			b.add(&flowStmt{Op: "load", Dst: slotRef(b.slot(in)), A: b.operand(in.X), Step: "*", Certain: b.certain.moves[in]}, in.Pos())
 		case token.ARROW:
-			b.load(in, in.X, "[]", in.Pos())
+			if !in.CommaOk {
+				b.load(in, in.X, "[]", in.Pos())
+			}
 		default:
 			b.copy(in, in.X, in.Pos())
 		}
@@ -397,11 +410,13 @@ func (b *flowBuilder) instr(instr ssa.Instruction) {
 			b.copy(in, in.X, in.Pos())
 		}
 	case *ssa.TypeAssert:
-		b.copy(in, in.X, in.Pos())
+		if !in.CommaOk {
+			b.copy(in, in.X, in.Pos())
+		}
 	case *ssa.Range:
 		b.copy(in, in.X, in.Pos())
 	case *ssa.Extract:
-		b.load(in, in.Tuple, "r:"+strconv.Itoa(in.Index), in.Pos())
+		b.extract(in)
 	case *ssa.Field:
 		b.load(in, in.X, fieldStep(in.X.Type(), in.Field), in.Pos())
 	case *ssa.FieldAddr:
@@ -417,14 +432,12 @@ func (b *flowBuilder) instr(instr ssa.Instruction) {
 		}
 		b.add(&flowStmt{Op: "addr", Dst: slotRef(b.slot(in)), A: b.operand(in.X), Step: step}, in.Pos())
 	case *ssa.Lookup:
-		b.load(in, in.X, "[]", in.Pos())
-	case *ssa.Next:
-		b.load(in, in.Iter, "[]", in.Pos())
+		if !in.CommaOk {
+			b.load(in, in.X, "[]", in.Pos())
+		}
 	case *ssa.Select:
 		for _, state := range in.States {
-			if state.Dir == types.RecvOnly {
-				b.load(in, state.Chan, "[]", in.Pos())
-			} else {
+			if state.Dir == types.SendOnly {
 				b.add(&flowStmt{Op: "store", A: b.operand(state.Chan), B: b.operand(state.Send), Step: "[]"}, in.Pos())
 			}
 		}
@@ -452,6 +465,44 @@ func (b *flowBuilder) instr(instr ssa.Instruction) {
 	}
 }
 
+// extract takes one value out of a tuple. The tuple of a two-value form
+// (`v, ok := m[k]`), of a range step or of a select is no value of its own: what
+// is taken out comes from the map, the channel or the interface itself.
+func (b *flowBuilder) extract(in *ssa.Extract) {
+	switch tuple := in.Tuple.(type) {
+	case *ssa.Lookup:
+		if in.Index == 0 {
+			b.load(in, tuple.X, "[]", tuple.Pos())
+		}
+	case *ssa.UnOp:
+		if in.Index == 0 {
+			b.load(in, tuple.X, "[]", tuple.Pos())
+		}
+	case *ssa.TypeAssert:
+		if in.Index == 0 {
+			b.copy(in, tuple.X, tuple.Pos())
+		}
+	case *ssa.Next:
+		if in.Index > 0 {
+			b.load(in, tuple.Iter, "[]", tuple.Pos())
+		}
+	case *ssa.Select:
+		// The chosen case and whether it received come first.
+		received := 2
+		for _, state := range tuple.States {
+			if state.Dir != types.RecvOnly {
+				continue
+			}
+			if received == in.Index {
+				b.load(in, state.Chan, "[]", tuple.Pos())
+			}
+			received++
+		}
+	default:
+		b.load(in, in.Tuple, "r:"+strconv.Itoa(in.Index), in.Pos())
+	}
+}
+
 // call records a call: its candidate callees with the algorithm that found
 // them, its arguments (a method's receiver first) and its result.
 func (b *flowBuilder) call(call ssa.CallInstruction) {
@@ -468,6 +519,12 @@ func (b *flowBuilder) call(call ssa.CallInstruction) {
 		stmt.Callees, stmt.Algorithm, outside = b.dynamicCallees(call)
 		if common.Method != nil {
 			stmt.Iface = "(" + canonicalTypeString(common.Value.Type()) + ")." + common.Method.Name()
+			if len(stmt.Callees) > 0 && !b.library.ownInterface(common.Value.Type()) {
+				// The library makes objects with an interface it declares, and
+				// variable-type analysis sees none of them.
+				stmt.Callees = append(stmt.Callees, stmt.Iface)
+				outside = true
+			}
 		}
 	default:
 		if builtin, ok := common.Value.(*ssa.Builtin); ok {
@@ -516,7 +573,10 @@ func (b *flowBuilder) call(call ssa.CallInstruction) {
 				b.load(call.Value(), common.Value, "[]", call.Pos())
 			}
 		}
-		b.libraryCalls(call, values)
+		b.libraryCalls(call, values, len(stmt.Callees) > 0)
+		if fn := common.StaticCallee(); fn != nil && b.library.runsTemplate(fn) {
+			b.add(&flowStmt{Op: "call", Algorithm: "assumed", Iface: templateCall, Args: b.operands(args)}, call.Pos())
+		}
 	}
 }
 

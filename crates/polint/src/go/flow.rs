@@ -60,6 +60,8 @@ impl std::fmt::Debug for GoFlowProgram {
 #[derive(Default)]
 pub(crate) struct GoFlowProgramBuilder {
     program: FlowProgram,
+    /// The functions the library can call, because it is given them.
+    given: BTreeSet<String>,
     hasher: Option<Sha256>,
 }
 
@@ -71,6 +73,11 @@ impl GoFlowProgramBuilder {
         self.hasher
             .get_or_insert_with(Sha256::new)
             .update(line.as_bytes());
+        for stmt in row.flow.iter().flat_map(|flow| &flow.stmts) {
+            if matches!(stmt.alg.as_str(), "assumed" | "guess") {
+                self.given.extend(stmt.callees.iter().cloned());
+            }
+        }
         lower_flow_body(&mut self.program, row);
     }
 
@@ -79,7 +86,14 @@ impl GoFlowProgramBuilder {
         let hasher = self.hasher?;
         let mut program = self.program;
         program.link();
-        expose_given_functions(&mut program);
+        // A function the library can call returns to the library too, whoever else
+        // calls it. A body that stands for the library's calls is in no package.
+        for name in &self.given {
+            if let Some(id) = program.by_name.get(name) {
+                let function = &mut program.functions[*id as usize];
+                function.unsure.exposed = !function.unit.is_empty();
+            }
+        }
         let digest = hasher
             .finalize()
             .iter()
@@ -317,32 +331,6 @@ fn has_receiver(name: &str) -> bool {
     method.is_some_and(|(_, method)| !method.contains('$'))
 }
 
-/// A function the library is given returns to the library too, whoever else calls
-/// it.
-fn expose_given_functions(program: &mut FlowProgram) {
-    let mut given = BTreeSet::new();
-    for function in &program.functions {
-        for stmt in &function.stmts {
-            if let StmtKind::Call {
-                callees,
-                algorithm: Algorithm::Assumed,
-                ..
-            } = &stmt.kind
-            {
-                given.extend(callees.iter().filter_map(|callee| match callee {
-                    Callee::Body(id) => Some(*id),
-                    Callee::External(_) => None,
-                }));
-            }
-        }
-    }
-    for id in given {
-        let function = &mut program.functions[id as usize];
-        // A body that stands for the library's own calls belongs to no package.
-        function.unsure.exposed = !function.unit.is_empty();
-    }
-}
-
 /// Every slot a body names is below its slot count, and its classes, when
 /// present, cover every slot.
 fn valid(function: &FlowFunction, body: &GoFlowBodyFrame) -> bool {
@@ -475,6 +463,7 @@ fn lower_stmt(program: &mut FlowProgram, raw: &GoFlowStmtFrame) -> Option<Stmt> 
                 "vta" => Algorithm::Vta,
                 "cha" => Algorithm::Cha,
                 "assumed" => Algorithm::Assumed,
+                "guess" | "by_name" => Algorithm::Guess,
                 _ => Algorithm::Unknown,
             },
             builtin: (!raw.builtin.is_empty()).then(|| raw.builtin.clone()),
