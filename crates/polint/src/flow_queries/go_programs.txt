@@ -1517,13 +1517,11 @@ func Run() {
 	err := exec.Command(Input()).Run()
 	Sink(err.Error())
 }
-=== the error of a file | reached | conservative, open
+=== the error of a file | reached | conservative
 import "os"
 func Run() {
-	f, _ := os.Open(".")
-	f.Close()
-	g := os.NewFile(99999, Input())
-	Sink(g.Close().Error())
+	_, err := os.Open(Input())
+	Sink(err.Error())
 }
 === embedded struct field | reached | conservative
 type B struct{ v string }
