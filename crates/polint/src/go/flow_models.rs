@@ -213,8 +213,7 @@ function = "a.Compare"
             .propagators
             .iter()
             .filter(|propagator| {
-                propagator.callee.matches("app.F", false)
-                    || propagator.callee.matches("app.G", false)
+                propagator.callee.matches("app.F") || propagator.callee.matches("app.G")
             })
             .map(|propagator| propagator.from)
             .collect();

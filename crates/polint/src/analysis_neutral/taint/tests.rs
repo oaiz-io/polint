@@ -620,17 +620,17 @@ fn a_callback_parameter_is_the_closures_own_position() {
     assert_eq!((asked(0), asked(1)), (0, 1));
 }
 
-/// A name's brackets are type arguments outside a strict program, whatever a
-/// model writes.
+/// A name's brackets are type arguments, whatever a model writes, except in a name
+/// that a file's path begins.
 #[test]
 fn a_model_that_names_a_generic_instance_matches_no_call() {
     let target = |name: &str| Target {
         function: Some(name.to_string()),
         ..Target::default()
     };
-    assert!(target("app.Identity").matches("app.Identity[string]", false));
-    assert!(!target("app.Identity[string]").matches("app.Identity[string]", false));
-    assert!(target("app/[id]/route.ts#GET").matches("app/[id]/route.ts#GET", true));
+    assert!(target("app.Identity").matches("app.Identity[string]"));
+    assert!(!target("app.Identity[string]").matches("app.Identity[string]"));
+    assert!(target("app/[id]/route.ts#GET").matches("app/[id]/route.ts#GET"));
 }
 
 /// `p := Get(); Put(p); return *p`, where `Put` writes the mark through its

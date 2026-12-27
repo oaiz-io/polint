@@ -24,6 +24,9 @@ pub(crate) enum Step {
     Field(Sym),
     /// An element of a slice, array, map, string or channel.
     Elem,
+    /// A property whose name is not known: any property of the object, and any
+    /// element.
+    Property,
     /// What a pointer points to.
     Deref,
     /// The value a promise settles to.
@@ -44,7 +47,7 @@ impl Step {
     /// A step into memory another value may share: through a pointer, or into
     /// the elements a slice, map or channel refers to.
     pub(crate) fn is_memory(self) -> bool {
-        matches!(self, Step::Deref | Step::Elem)
+        matches!(self, Step::Deref | Step::Elem | Step::Property)
     }
 }
 
@@ -175,17 +178,23 @@ pub(crate) struct FlowFunction {
     /// The file the body is written in, as the frontend names it.
     pub(crate) file: String,
     pub(crate) params: Vec<Slot>,
+    /// Parameter 0 is the receiver, which the positions a question names do not
+    /// count.
+    pub(crate) receiver: bool,
     pub(crate) param_types: Vec<String>,
     pub(crate) free: Vec<Slot>,
     pub(crate) results: u16,
     pub(crate) slots: u32,
     /// Names of named slots: parameters, free variables, address-taken locals.
     pub(crate) names: BTreeMap<Slot, String>,
+    /// The named slots that hold the address of the variable they are named after.
+    pub(crate) addresses: BTreeSet<Slot>,
     /// The global each global-address slot stands for.
     pub(crate) globals: BTreeMap<Slot, String>,
     pub(crate) consts: Vec<String>,
-    /// The kind of value each slot's type holds (`c` a context, `b` a boolean,
-    /// `n` a number, `.` anything else); empty when every slot is `.`.
+    /// The kind of value each slot holds (`c` a context, `b` a boolean, `n` a
+    /// number, `o` one that can only refer to an object, never to a variable,
+    /// `.` anything else); empty when every slot is `.`.
     pub(crate) classes: Vec<u8>,
     pub(crate) stmts: Vec<Stmt>,
     /// What the frontend could not settle; empty for Go.
@@ -221,6 +230,9 @@ pub(crate) struct Unsure {
 /// What a frontend knows about how a call is written.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CallShape {
+    /// Argument 0 is the receiver, which the positions a question names do not
+    /// count.
+    pub(crate) receiver: bool,
     /// The first argument a spread can move: the ones from here on take any
     /// position from here on.
     pub(crate) spread: Option<u16>,
@@ -272,9 +284,10 @@ impl ValueKinds {
 }
 
 impl FlowFunction {
-    /// Whether the body is a method: its first parameter is the receiver.
-    pub(crate) fn is_method(&self) -> bool {
-        self.name.starts_with('(')
+    /// Whether all that a slot can refer to is an object, whose only parts are
+    /// its properties.
+    pub(crate) fn refers_to_object(&self, slot: Slot) -> bool {
+        self.classes.get(slot as usize) == Some(&b'o')
     }
 
     /// The names that are the body's own, for a question and for a model.
@@ -330,9 +343,8 @@ pub(crate) struct FlowProgram {
     pub(crate) by_name: BTreeMap<String, FnId>,
     pub(crate) symbols: Vec<String>,
     symbol_ids: BTreeMap<String, Sym>,
-    /// Every call has its receiver as argument 0, a value that leaves the
-    /// program is reported, an element may be any property, and an exact flow
-    /// is one whole value reaching a known sink.
+    /// A value that leaves the program is reported, and an exact flow is one whole
+    /// value reaching a known sink.
     pub(crate) strict: bool,
 }
 

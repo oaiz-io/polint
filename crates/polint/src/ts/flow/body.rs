@@ -1162,7 +1162,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
     fn put_element(&mut self, array: Slot, value: Slot) {
         self.put(
             Operand::Slot(array),
-            vec![Step::Deref, Step::Elem],
+            vec![Step::Deref, Step::Property],
             Operand::Slot(value),
         );
     }
@@ -1465,10 +1465,10 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             PlaceProjection::AwaitResult => (Step::Settled, true),
             PlaceProjection::IndexUnknown { evidence } => match evidence.as_str() {
                 NAMES => (Step::Names, true),
-                ITERATED | SPREAD | SPREAD_ARGUMENT => (Step::Elem, true),
-                _ => (Step::Elem, false),
+                ITERATED | SPREAD | SPREAD_ARGUMENT => (Step::Property, true),
+                _ => (Step::Property, false),
             },
-            PlaceProjection::Deref | PlaceProjection::CallReturn(_) => (Step::Elem, false),
+            PlaceProjection::Deref | PlaceProjection::CallReturn(_) => (Step::Property, false),
         }
     }
 
@@ -1476,7 +1476,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
     /// the same.
     fn key(&mut self, name: &str) -> Step {
         if name.starts_with(|first: char| first.is_ascii_digit()) {
-            Step::Elem
+            Step::Property
         } else {
             Step::Field(self.lowering.program.symbol(name))
         }
@@ -1738,7 +1738,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                         evidence: ITERATED.to_string(),
                     },
                 );
-                self.put(object, vec![Step::Deref, Step::Elem], element);
+                self.put(object, vec![Step::Deref, Step::Property], element);
             } else {
                 let contents = self.load(whole, Step::Deref);
                 self.put(object, vec![Step::Deref], contents);
@@ -1747,7 +1747,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         }
         let step = match (name, kind) {
             (Some(name), MirAggregateKind::Object) => self.key(name),
-            _ => Step::Elem,
+            _ => Step::Property,
         };
         let slot = self.slot();
         self.value(value, slot);
@@ -1954,6 +1954,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         let named = by_name || external.is_some();
         let unknown = name.is_some() && named && receiver == "?" && !plain;
         let shape = CallShape {
+            receiver: true,
             spread,
             bare: creates
                 || method.is_none()
@@ -2225,7 +2226,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             }
             results.push(Operand::Slot(result));
         }
-        let element = vec![Step::Deref, Step::Elem];
+        let element = vec![Step::Deref, Step::Property];
         if let Some(from) = model.elements_from {
             for value in args.iter().skip(from + 1) {
                 self.put(args[0], element.clone(), *value);

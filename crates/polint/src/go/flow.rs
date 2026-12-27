@@ -3,6 +3,7 @@
 //! solver reads. Rows are lowered as they are decoded, so a large program never
 //! holds its rows and its flow program at once.
 
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use serde::Deserialize;
@@ -10,8 +11,8 @@ use sha2::{Digest as _, Sha256};
 
 use crate::analysis_neutral::taint::index::ProgramIndex;
 use crate::analysis_neutral::taint::ir::{
-    Algorithm, CallMode, Callee, FlowFunction, FlowProgram, Operand, Pos, Slot, Step, Stmt,
-    StmtKind,
+    Algorithm, CallMode, CallShape, Callee, FlowFunction, FlowProgram, Operand, Pos, Slot, Step,
+    Stmt, StmtKind, Unsure,
 };
 
 /// A program's flow bodies, with the digest of the rows they were lowered from.
@@ -208,8 +209,17 @@ fn lower_flow_body(program: &mut FlowProgram, row: &GoFlowRowFrame) {
     else {
         return;
     };
+    // Parameters and captured variables are named after the value they hold.
+    let addresses = body
+        .names
+        .iter()
+        .map(|name| name.s)
+        .filter(|slot| !body.params.contains(slot) && !body.free.contains(slot))
+        .collect();
     let function = FlowFunction {
         name: row.function.clone(),
+        receiver: has_receiver(&row.function),
+        addresses,
         unit: row.package_path.clone(),
         file: row.file.clone(),
         params: body.params.clone(),
@@ -229,12 +239,52 @@ fn lower_flow_body(program: &mut FlowProgram, row: &GoFlowRowFrame) {
             .collect(),
         consts: body.consts.clone(),
         classes: body.classes.as_bytes().to_vec(),
+        unsure: Unsure {
+            calls: call_shapes(&stmts),
+            ..Unsure::default()
+        },
         stmts,
         ..FlowFunction::default()
     };
     if valid(&function, body) {
         program.add(function);
     }
+}
+
+/// What is particular about a body's calls.
+fn call_shapes(stmts: &[Stmt]) -> BTreeMap<u32, CallShape> {
+    let mut shapes = BTreeMap::new();
+    for (at, stmt) in stmts.iter().enumerate() {
+        let StmtKind::Call {
+            callees, interface, ..
+        } = &stmt.kind
+        else {
+            continue;
+        };
+        let named = callees.iter().any(|callee| match callee {
+            Callee::External(name) => has_receiver(name),
+            Callee::Body(_) => false,
+        });
+        if named || interface.as_deref().is_some_and(has_receiver) {
+            let shape = CallShape {
+                receiver: true,
+                ..CallShape::default()
+            };
+            shapes.insert(at as u32, shape);
+        }
+    }
+    shapes
+}
+
+/// Whether a function of this name takes its receiver as parameter 0: a method's
+/// name is `(T).M` or `(*T).M`. A function literal in a method, and one the
+/// compiler makes for a method used as a value, have a `$` in their names, and all
+/// their parameters are written ones.
+fn has_receiver(name: &str) -> bool {
+    let method = name
+        .strip_prefix('(')
+        .and_then(|name| name.rsplit_once(")."));
+    method.is_some_and(|(_, method)| !method.contains('$'))
 }
 
 /// Every slot a body names is below its slot count, and its classes, when

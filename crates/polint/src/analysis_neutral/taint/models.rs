@@ -24,25 +24,15 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    /// Whether it names a function. With `verbatim` a bracket in a name is part
-    /// of it (`app/[id]/route.ts#GET`), and otherwise the start of its type
-    /// arguments.
-    pub(crate) fn matches(&self, qualified: &str, verbatim: bool) -> bool {
-        let name = |name: &str| {
-            if verbatim {
-                name.to_string()
-            } else {
-                strip_type_args(name)
-            }
-        };
+    /// Whether it names a function.
+    pub(crate) fn matches(&self, qualified: &str) -> bool {
         if let Some((receiver, method)) = split_method(qualified) {
-            let receiver = name(receiver);
+            let receiver = strip_type_args(receiver);
             return self.methods.iter().any(|wanted| wanted == method)
-                && self.receivers.iter().any(|wanted| wanted == &receiver);
+                && self.receivers.iter().any(|wanted| wanted == receiver);
         }
-        let name = name(qualified);
-        self.function.as_deref() == Some(name.as_str())
-            || self.functions.iter().any(|wanted| wanted == &name)
+        let name = strip_type_args(qualified);
+        self.function.as_deref() == Some(name) || self.functions.iter().any(|wanted| wanted == name)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -59,11 +49,13 @@ fn split_method(qualified: &str) -> Option<(&str, &str)> {
     Some((receiver, method))
 }
 
-/// A name without its generic type arguments (`pkg.F[int]` → `pkg.F`).
-fn strip_type_args(name: &str) -> String {
+/// A name without its generic type arguments (`pkg.F[int]` → `pkg.F`). In a name
+/// that a file's path begins, a bracket is part of the path
+/// (`app/[id]/route.ts#GET`).
+fn strip_type_args(name: &str) -> &str {
     match name.find('[') {
-        Some(open) => name[..open].to_string(),
-        None => name.to_string(),
+        Some(open) if !name.contains('#') => &name[..open],
+        _ => name,
     }
 }
 

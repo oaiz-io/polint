@@ -421,6 +421,7 @@ impl<'db> Lowering<'db> {
         self.read_lengths();
         self.name_constructors();
         self.call_accessors();
+        self.state_facts();
         self.program.link();
         let index = ProgramIndex::new(&self.program);
         names::settle(&mut self, &index);
@@ -431,6 +432,30 @@ impl<'db> Lowering<'db> {
             program: self.program,
             index,
             unread: self.unread,
+        }
+    }
+
+    /// What is true of every function: `this` is its first parameter and the first
+    /// argument of each call, and a value refers to an object. The language has no
+    /// address of a variable; only the cells of shared variables hold one here.
+    fn state_facts(&mut self) {
+        for function in &mut self.program.functions {
+            function.receiver = true;
+            for (at, stmt) in function.stmts.iter().enumerate() {
+                if matches!(stmt.kind, StmtKind::Call { .. }) {
+                    let shape = function.unsure.calls.entry(at as u32).or_default();
+                    shape.receiver = true;
+                }
+            }
+            let cells = &function.globals;
+            let class = |slot| {
+                if cells.contains_key(&slot) {
+                    b'.'
+                } else {
+                    b'o'
+                }
+            };
+            function.classes = (0..function.slots).map(class).collect();
         }
     }
 

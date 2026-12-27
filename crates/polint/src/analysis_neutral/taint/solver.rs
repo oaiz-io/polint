@@ -73,20 +73,21 @@ impl Matcher {
         Matcher::Name(NamePattern(pattern.to_string()))
     }
 
-    /// Whether it names a function, whose name has no type arguments when it is
-    /// `verbatim`.
-    pub(crate) fn matches(&self, qualified: &str, verbatim: bool) -> bool {
+    /// Whether it names a function.
+    pub(crate) fn matches(&self, qualified: &str) -> bool {
         match self {
             Matcher::Name(pattern) => pattern.matches(qualified),
-            Matcher::Target(target) => target.matches(qualified, verbatim),
+            Matcher::Target(target) => target.matches(qualified),
         }
     }
 }
 
 /// The ways to write a function's name that a matcher can mean.
-fn spellings(name: &str, strict: bool) -> impl Iterator<Item = Cow<'_, str>> {
+fn spellings(name: &str) -> impl Iterator<Item = Cow<'_, str>> {
     // `child_process#exec` is also `exec` of `child_process`.
-    let dotted = (strict && name.contains('#')).then(|| Cow::Owned(name.replace('#', ".")));
+    let dotted = name
+        .contains('#')
+        .then(|| Cow::Owned(name.replace('#', ".")));
     std::iter::once(Cow::Borrowed(name)).chain(dotted)
 }
 
@@ -461,8 +462,8 @@ struct CallMatch {
 }
 
 impl CallMatch {
-    fn of(name: &str, query: &Query, models: &ExternalModels, verbatim: bool) -> CallMatch {
-        CallMatch::by(query, models, |matcher| matcher.matches(name, verbatim))
+    fn of(name: &str, query: &Query, models: &ExternalModels) -> CallMatch {
+        CallMatch::by(query, models, |matcher| matcher.matches(name))
     }
 
     /// What a name that is not certainly a function's own matches: a model's
@@ -471,7 +472,7 @@ impl CallMatch {
         CallMatch::by(
             query,
             &ExternalModels::default(),
-            |matcher| matches!(matcher, Matcher::Name(pattern) if spellings(name, true).any(|name| pattern.matches(&name))),
+            |matcher| matches!(matcher, Matcher::Name(pattern) if spellings(name).any(|name| pattern.matches(&name))),
         )
     }
 
@@ -790,13 +791,6 @@ impl<'p> Solver<'p> {
         solver
     }
 
-    fn callee_name(&self, callee: &'p Callee) -> &'p str {
-        match callee {
-            Callee::Body(id) => &self.program.function(*id).name,
-            Callee::External(name) => name,
-        }
-    }
-
     /// Matches every call statement once per distinct callee name: the names a
     /// call is known by are each candidate callee's and, for an interface call,
     /// the interface method's.
@@ -821,9 +815,8 @@ impl<'p> Solver<'p> {
                 let mut find = |name: &'p str| {
                     let entry = *by_name.entry(name).or_insert_with(|| {
                         let mut found = CallMatch::default();
-                        for name in spellings(name, program.strict) {
-                            let strict = program.strict;
-                            found.merge(&CallMatch::of(&name, self.query, models, strict));
+                        for name in spellings(name) {
+                            found.merge(&CallMatch::of(&name, self.query, models));
                         }
                         name_matches.push(found);
                         name_matches.len() - 1
@@ -904,33 +897,6 @@ impl<'p> Solver<'p> {
             }
         }
         reaching
-    }
-
-    /// Whether a call's candidates name a method (or every call has a receiver),
-    /// and whether some candidate has no body (or no candidate is known).
-    fn call_shape(&self, callees: &'p [Callee], interface: &'p Option<String>) -> (bool, bool) {
-        let method = self.program.strict
-            || callees
-                .iter()
-                .any(|callee| is_method_name(self.callee_name(callee)))
-            || interface.as_deref().is_some_and(is_method_name);
-        let external = callees.is_empty()
-            || callees
-                .iter()
-                .any(|callee| matches!(callee, Callee::External(_)));
-        (method, external)
-    }
-
-    /// Whether a call can reach a function without a body, beside those that stop
-    /// a value.
-    fn leaves_program(&self, callees: &[Callee], found: Option<&CallMatch>, any: bool) -> bool {
-        let Some(found) = found.filter(|found| !found.cleaning.is_empty()) else {
-            return any;
-        };
-        let passing = |(at, callee): (usize, &Callee)| {
-            matches!(callee, Callee::External(_)) && !found.cleaning.contains(&at)
-        };
-        callees.iter().enumerate().any(passing)
     }
 
     /// Runs the query: seeds the sources, closes every source body, returns taint
@@ -1367,8 +1333,9 @@ impl<'p> Solver<'p> {
                     facts_of.extend(facts);
                     continue;
                 };
-                let position = argument.saturating_add(u16::from(self.program.strict));
-                let spread = function.call_shape(*stmt).spread;
+                let shape = function.call_shape(*stmt);
+                let position = argument.saturating_add(u16::from(shape.receiver));
+                let spread = shape.spread;
                 let moved = spread.is_some_and(|first| position >= first);
                 let open = spread.is_none() && function.unsure.may.contains(stmt);
                 if moved || open || several || facts.len() > 1 {
@@ -1386,17 +1353,9 @@ impl<'p> Solver<'p> {
     fn call_source_facts(&self, function_id: FnId, stmt: u32, source: usize) -> Vec<(FnId, Fact)> {
         let k = self.query.k;
         let function = self.program.function(function_id);
-        let StmtKind::Call {
-            dst,
-            args,
-            callees,
-            interface,
-            ..
-        } = &function.stmts[stmt as usize].kind
-        else {
+        let StmtKind::Call { dst, args, .. } = &function.stmts[stmt as usize].kind else {
             return Vec::new();
         };
-        let (method, _) = self.call_shape(callees, interface);
         let mut out = Vec::new();
         match &self.query.sources[source] {
             SourceSpec::CallResult { result, .. } => {
@@ -1409,7 +1368,7 @@ impl<'p> Solver<'p> {
                 }
             }
             SourceSpec::CallArgumentPointee { argument, .. } => {
-                for slot in self.arguments_at(function, stmt, args, *argument, method) {
+                for slot in self.arguments_at(function, stmt, args, *argument) {
                     out.push((
                         function_id,
                         Fact::new(slot, Path::limited([Step::Deref], k)),
@@ -1421,15 +1380,13 @@ impl<'p> Solver<'p> {
                 parameter,
                 ..
             } => {
-                for slot in self.arguments_at(function, stmt, args, *argument, method) {
+                for slot in self.arguments_at(function, stmt, args, *argument) {
                     for target in self.closures_in(function_id, slot).0 {
-                        let target = (target, self.program.function(target));
-                        // A strict program's parameters start with `this`.
-                        let hidden = u16::from(self.program.strict);
-                        let at = parameter.saturating_add(hidden);
-                        let at = target.1.unsure.rest.map_or(at, |rest| at.min(rest));
-                        if let Some(param) = target.1.params.get(at as usize) {
-                            out.push((target.0, Fact::whole(*param)));
+                        let body = self.program.function(target);
+                        let at = parameter.saturating_add(u16::from(body.receiver));
+                        let at = body.unsure.rest.map_or(at, |rest| at.min(rest));
+                        if let Some(param) = body.params.get(at as usize) {
+                            out.push((target, Fact::whole(*param)));
                         }
                     }
                 }
@@ -1448,9 +1405,9 @@ impl<'p> Solver<'p> {
         stmt: u32,
         args: &[Operand],
         argument: u16,
-        method: bool,
     ) -> Vec<Slot> {
-        let position = argument.saturating_add(u16::from(method));
+        let receiver = function.call_shape(stmt).receiver;
+        let position = argument.saturating_add(u16::from(receiver));
         let none = FlowFunction::default();
         args[function.arguments_of(stmt, args.len(), &none, position)]
             .iter()
@@ -1528,7 +1485,7 @@ impl<'p> Solver<'p> {
                 else {
                     continue;
                 };
-                let given = self.arguments_at(function, *stmt, args, *argument, true);
+                let given = self.arguments_at(function, *stmt, args, *argument);
                 if given.iter().any(|slot| !self.closures_in(*id, *slot).1) {
                     hidden.push(Unknown::UntrackedValue {
                         function: function.name.clone(),
@@ -1557,15 +1514,12 @@ impl<'p> Solver<'p> {
                 type_name,
                 fields,
             } => {
-                let strict = self.program.strict;
                 let named = |pattern: &Matcher| {
-                    function
-                        .known_names()
-                        .flat_map(|name| spellings(name, strict))
-                        .any(|name| pattern.matches(&name, strict))
+                    let mut names = function.known_names().flat_map(spellings);
+                    names.any(|name| pattern.matches(&name))
                 };
                 if pattern.as_ref().is_none_or(named) {
-                    let receiver = usize::from(self.program.strict || function.is_method());
+                    let receiver = usize::from(function.receiver);
                     for (position, slot) in function.params.iter().enumerate() {
                         if position < receiver && index.is_some() {
                             continue;
@@ -1608,7 +1562,6 @@ impl<'p> Solver<'p> {
                     let StmtKind::Call {
                         dst,
                         callees,
-                        interface,
                         args,
                         builtin: None,
                         ..
@@ -1617,9 +1570,8 @@ impl<'p> Solver<'p> {
                         continue;
                     };
                     let at = at as u32;
-                    let (_, external) = self.call_shape(callees, interface);
                     let found = self.matches.get(&(id, at));
-                    let external = self.leaves_program(callees, found, external);
+                    let external = leaves_program(callees, found);
                     let shape = function.call_shape(at);
                     if shape.translated || shape.settled {
                         continue;
@@ -1636,7 +1588,7 @@ impl<'p> Solver<'p> {
                     }
                     // An unknown callee can also fill an object it is given, and
                     // those the object refers to.
-                    let any = Path::limited([Step::Deref, Step::Elem], k);
+                    let any = Path::limited([Step::Deref, Step::Property], k);
                     let given = args.iter().filter_map(|arg| arg.slot()).collect();
                     let slots = self.index.bodies[id as usize].stored_in(given);
                     out.extend(
@@ -1660,10 +1612,10 @@ impl<'p> Solver<'p> {
                     if function.free.contains(slot) || !matches(name) {
                         continue;
                     }
-                    let path = if self.program.strict || function.params.contains(slot) {
-                        Path::EMPTY
-                    } else {
+                    let path = if function.addresses.contains(slot) {
                         Path::limited([Step::Deref], k)
+                    } else {
+                        Path::EMPTY
                     };
                     out.push(Fact::new(*slot, path));
                 }
@@ -1765,8 +1717,8 @@ impl<'p> Solver<'p> {
         let body = &index.bodies[function_id as usize];
         let k = query.k;
         let strict = self.program.strict;
+        let function = self.program.function(function_id);
         if strict && !start.is_empty() {
-            let function = self.program.function(function_id);
             for (line, construct) in &function.unsure.untracked {
                 self.frames[frame].unknowns.insert(Unknown::UntrackedValue {
                     function: function.name.clone(),
@@ -1807,20 +1759,13 @@ impl<'p> Solver<'p> {
             // Moves out of the fact's slot.
             for edge_id in &body.by_src[slot] {
                 let edge = &body.edges[*edge_id as usize];
-                if let Some(mut path) = forward(
-                    &fact.path,
-                    edge.src_path.steps(),
-                    edge.dst_path.steps(),
-                    k,
-                    strict,
-                ) {
-                    if strict
-                        && path.steps() == [Step::Deref]
-                        && body.global_of[edge.dst as usize].is_none()
-                    {
+                if let Some(mut path) =
+                    forward(&fact.path, edge.src_path.steps(), edge.dst_path.steps(), k)
+                {
+                    if path.steps() == [Step::Deref] && function.refers_to_object(edge.dst) {
                         // The properties of one object are copied to another,
                         // not the objects they refer to.
-                        path = Path::limited([Step::Deref, Step::Elem], k);
+                        path = Path::limited([Step::Deref, Step::Property], k);
                     }
                     derived.push((
                         Fact::new(edge.dst, path),
@@ -1831,7 +1776,7 @@ impl<'p> Solver<'p> {
                     ));
                 }
             }
-            move_back(body, fact, k, strict, &mut derived);
+            move_back(body, fact, k, &mut derived);
             // Leaving the body.
             for (stmt, position) in &body.returns[slot] {
                 self.frames[frame].leave(Exit::Return(*position, fact.path));
@@ -1960,7 +1905,6 @@ impl<'p> Solver<'p> {
         for stmt in &self.index.bodies[id as usize].results[fact.slot as usize] {
             let StmtKind::Call {
                 callees,
-                interface,
                 args,
                 builtin: None,
                 ..
@@ -1982,8 +1926,7 @@ impl<'p> Solver<'p> {
                     Returned::New => false,
                 }
             });
-            let (_, external) = self.call_shape(callees, interface);
-            let outside = external || function.unsure.open.contains(stmt);
+            let outside = is_external(callees) || function.unsure.open.contains(stmt);
             let matched = self.matches.get(&(id, *stmt));
             let passes = matched.is_some_and(|matched| !matched.propagators.is_empty());
             let text = |arg: &Operand| {
@@ -2013,7 +1956,7 @@ impl<'p> Solver<'p> {
         let mut derived = Vec::new();
         let mut first: Option<u32> = None;
         for (fact, line) in covered {
-            move_back(body, fact, self.query.k, true, &mut derived);
+            move_back(body, fact, self.query.k, &mut derived);
             let unseen = derived
                 .drain(..)
                 .any(|(fact, _)| !text.contains(&fact.slot) && !self.holds(frame, fact));
@@ -2148,13 +2091,12 @@ impl<'p> Solver<'p> {
                 && position == Some(1)
                 && let Some(Operand::Slot(target)) = args.first()
             {
-                let path = forward(&fact.path, &[Step::Elem], &[Step::Elem], k, false)
+                let path = forward(&fact.path, &[Step::Elem], &[Step::Elem], k)
                     .unwrap_or_else(|| Path::limited([Step::Elem], k));
                 derived.push((Fact::new(*target, path), Origin::Move { from: fact, stmt }));
             }
             return;
         }
-        let (method, external) = self.call_shape(callees, interface);
         let matched = self.matches.get(&(function_id, stmt));
         let shape = function.call_shape(stmt);
         // The first position a spread can move the argument to.
@@ -2175,10 +2117,10 @@ impl<'p> Solver<'p> {
                 };
                 let hit = if let Some(first) = moved {
                     arguments.reaches(first - 1)
-                } else if method && position == 0 {
+                } else if shape.receiver && position == 0 {
                     *receiver && !shape.bare
                 } else {
-                    arguments.contains(if method { position - 1 } else { position })
+                    arguments.contains(position - u16::from(shape.receiver))
                 };
                 if hit && !self.untracked(function_id, fact.slot) {
                     self.frames[frame].hits.push(Hit {
@@ -2203,7 +2145,7 @@ impl<'p> Solver<'p> {
             if position.is_some_and(|position| position > 0) {
                 self.frames[frame].leaves.insert((line, Some(stmt)));
             } else if self.origins && position == Some(0) {
-                let any = Path::limited([Step::Deref, Step::Elem], k);
+                let any = Path::limited([Step::Deref, Step::Property], k);
                 let filled = args[1..]
                     .iter()
                     .filter_map(|arg| arg.slot())
@@ -2233,8 +2175,7 @@ impl<'p> Solver<'p> {
                 line: function.stmts[stmt as usize].pos.line,
             });
         }
-        let external =
-            self.leaves_program(callees, matched, external) || function.unsure.open.contains(&stmt);
+        let external = leaves_program(callees, matched) || function.unsure.open.contains(&stmt);
         let unmodelled = matched.is_some_and(|matched| matched.unmodelled);
         // What a sink of the question gets has arrived, and a strict program's
         // modelled source or sink gives a value of its own.
@@ -2284,7 +2225,7 @@ impl<'p> Solver<'p> {
         for (from, to) in &propagators {
             let taken = match from {
                 Taken::Argument(argument) => {
-                    let wanted = argument.saturating_add(u16::from(method));
+                    let wanted = argument.saturating_add(u16::from(shape.receiver));
                     position == Some(wanted) || moved.is_some_and(|first| wanted >= first)
                 }
                 Taken::Receiver => position == Some(0),
@@ -2295,7 +2236,7 @@ impl<'p> Solver<'p> {
             }
             let given = match to {
                 Given::Argument(to) => self
-                    .arguments_at(function, stmt, args, *to, method)
+                    .arguments_at(function, stmt, args, *to)
                     .into_iter()
                     .map(|target| Fact::new(target, Path::limited([Step::Deref], k)))
                     .collect::<Vec<_>>(),
@@ -2948,13 +2889,13 @@ impl<'p> Solver<'p> {
         precision
     }
 
-    /// How sure a move inside a body is. One property read as "some element", or
-    /// the other way round, is only possible.
+    /// How sure a move inside a body is. One property read as "some property",
+    /// or the other way round, is only possible.
     fn move_precision(&self, function: FnId, from: Fact, stmt: u32) -> Precision {
         let function = self.program.function(function);
         let other_property = match &function.stmts[stmt as usize].kind {
             StmtKind::Load { step, .. } => {
-                matches!(step, Step::Field(_) | Step::Elem)
+                matches!(step, Step::Field(_) | Step::Elem | Step::Property)
                     && from.path.steps().first().is_some_and(|held| held != step)
             }
             _ => false,
@@ -3071,6 +3012,24 @@ enum Parent {
     Summary(SummaryKey),
 }
 
+/// Whether a call can reach a function without a body, or none is known.
+fn is_external(callees: &[Callee]) -> bool {
+    let external = |callee: &Callee| matches!(callee, Callee::External(_));
+    callees.is_empty() || callees.iter().any(external)
+}
+
+/// Whether a call can reach a function without a body, beside those that stop a
+/// value.
+fn leaves_program(callees: &[Callee], found: Option<&CallMatch>) -> bool {
+    let Some(found) = found.filter(|found| !found.cleaning.is_empty()) else {
+        return is_external(callees);
+    };
+    let passing = |(at, callee): (usize, &Callee)| {
+        matches!(callee, Callee::External(_)) && !found.cleaning.contains(&at)
+    };
+    callees.iter().enumerate().any(passing)
+}
+
 /// The name of the function without a body that a call can reach.
 fn outside_callee(function: &FlowFunction, call: u32) -> Option<String> {
     let StmtKind::Call {
@@ -3143,44 +3102,30 @@ fn entry_path(steps: &[Step]) -> Path {
 }
 
 /// The steps of a path after `prefix`, when it begins with it.
-fn below<'a>(path: &'a Path, prefix: &[Step], any_property: bool) -> Option<&'a [Step]> {
+fn below<'a>(path: &'a Path, prefix: &[Step]) -> Option<&'a [Step]> {
     let steps = path.steps();
-    (steps.len() >= prefix.len() && same_steps(steps, prefix, any_property))
-        .then(|| &steps[prefix.len()..])
+    (steps.len() >= prefix.len() && same_steps(steps, prefix)).then(|| &steps[prefix.len()..])
 }
 
 /// Whether two paths name the same place as far as the shorter one goes.
-fn same_steps(left: &[Step], right: &[Step], any_property: bool) -> bool {
+fn same_steps(left: &[Step], right: &[Step]) -> bool {
     left.iter().zip(right).all(|(left, right)| {
         left == right
-            || (any_property
-                && matches!(
-                    (left, right),
-                    (Step::Elem, Step::Field(_)) | (Step::Field(_), Step::Elem)
-                ))
+            || matches!(
+                (left, right),
+                (Step::Property, Step::Field(_)) | (Step::Field(_), Step::Property)
+            )
     })
-}
-
-/// A method's qualified name is `(T).M` or `(*T).M`.
-pub(crate) fn is_method_name(name: &str) -> bool {
-    name.starts_with('(')
 }
 
 /// The path a fact on `fact_path` gives the destination of a move from
 /// `src_path` to `dst_path`: the rest below the source prefix, or the whole
-/// destination prefix when the fact covers the source prefix. With `any_property`
-/// an element stands for every property.
-fn forward(
-    fact_path: &Path,
-    src_path: &[Step],
-    dst_path: &[Step],
-    k: usize,
-    any_property: bool,
-) -> Option<Path> {
-    if let Some(rest) = below(fact_path, src_path, any_property) {
+/// destination prefix when the fact covers the source prefix.
+fn forward(fact_path: &Path, src_path: &[Step], dst_path: &[Step], k: usize) -> Option<Path> {
+    if let Some(rest) = below(fact_path, src_path) {
         return Some(Path::join(dst_path, rest, k));
     }
-    if fact_path.len() <= src_path.len() && same_steps(fact_path.steps(), src_path, any_property) {
+    if fact_path.len() <= src_path.len() && same_steps(fact_path.steps(), src_path) {
         return Some(Path::limited(dst_path.iter().copied(), k));
     }
     None
@@ -3188,20 +3133,14 @@ fn forward(
 
 /// Moves into a fact's slot, backwards: memory below the destination is shared
 /// with the source; an alias is the same place both ways.
-fn move_back(
-    body: &BodyIndex,
-    fact: Fact,
-    k: usize,
-    strict: bool,
-    derived: &mut Vec<(Fact, Origin)>,
-) {
+fn move_back(body: &BodyIndex, fact: Fact, k: usize, derived: &mut Vec<(Fact, Origin)>) {
     for edge_id in &body.by_dst[fact.slot as usize] {
         let edge = &body.edges[*edge_id as usize];
         let (dst, src) = (edge.dst_path.steps(), edge.src_path.steps());
         let path = if edge.alias {
-            forward(&fact.path, dst, src, k, strict)
+            forward(&fact.path, dst, src, k)
         } else {
-            backward(&fact.path, dst, src, k, strict)
+            backward(&fact.path, dst, src, k)
         };
         if let Some(path) = path {
             derived.push((
@@ -3217,14 +3156,8 @@ fn move_back(
 
 /// The path at the source of a move for a fact below a memory step of its
 /// destination, which both now share.
-fn backward(
-    fact_path: &Path,
-    dst_path: &[Step],
-    src_path: &[Step],
-    k: usize,
-    any_property: bool,
-) -> Option<Path> {
-    let rest = below(fact_path, dst_path, any_property)?;
+fn backward(fact_path: &Path, dst_path: &[Step], src_path: &[Step], k: usize) -> Option<Path> {
+    let rest = below(fact_path, dst_path)?;
     if !rest.iter().any(|step| step.is_memory()) {
         return None;
     }
