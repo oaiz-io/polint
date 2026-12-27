@@ -442,16 +442,22 @@ struct Summary {
 struct CallMatch {
     sinks: Vec<usize>,
     sources: Vec<usize>,
-    /// A sanitizer or an opaque function: nothing flows through the call.
+    /// A sanitizer or an opaque function: nothing flows through the call. In a
+    /// strict program that is every function it can reach.
     blocked: bool,
+    /// The callees, by position, that are one where not all of them are.
+    cleaning: Vec<usize>,
+    /// The call can reach a function outside the program that no model or sink
+    /// names beside one that some does.
+    unmodelled: bool,
     /// Modelled moves into an argument's pointee or the result.
     propagators: Vec<(Taken, Given)>,
     /// A source or sink model names the callee.
     known: bool,
-    /// The sinks and sources only the name written at the call matches. The
-    /// function it reaches can have another name.
-    sinks_by_call: Vec<usize>,
-    sources_by_call: Vec<usize>,
+    /// The sinks and sources that no certain name of a callee matches: only a
+    /// possible one, or the name written at the call.
+    possible_sinks: Vec<usize>,
+    possible_sources: Vec<usize>,
 }
 
 impl CallMatch {
@@ -459,12 +465,13 @@ impl CallMatch {
         CallMatch::by(query, models, |matcher| matcher.matches(name, verbatim))
     }
 
-    /// What a name written at a call matches: a model's names are of functions.
-    fn written(name: &str, query: &Query) -> CallMatch {
+    /// What a name that is not certainly a function's own matches: a model's
+    /// names are of functions.
+    fn possible(name: &str, query: &Query) -> CallMatch {
         CallMatch::by(
             query,
             &ExternalModels::default(),
-            |matcher| matches!(matcher, Matcher::Name(pattern) if pattern.matches(name)),
+            |matcher| matches!(matcher, Matcher::Name(pattern) if spellings(name, true).any(|name| pattern.matches(&name))),
         )
     }
 
@@ -511,16 +518,60 @@ impl CallMatch {
         }
     }
 
-    /// Adds what the name written at the call matches. It says what the reader
-    /// of a call sees, so only the question's own names are looked for.
-    fn merge_written(&mut self, written: &CallMatch) {
+    /// Adds the sinks and sources a possible name matches.
+    fn merge_possible(&mut self, other: &CallMatch) {
         let new = |found: &[usize], known: &[usize]| {
             let found = found.iter().filter(|at| !known.contains(at));
             found.copied().collect::<Vec<_>>()
         };
-        self.sinks_by_call = new(&written.sinks, &self.sinks);
-        self.sources_by_call = new(&written.sources, &self.sources);
-        self.merge(written);
+        let (sinks, sources) = (
+            new(&other.sinks, &self.sinks),
+            new(&other.sources, &self.sources),
+        );
+        self.sinks.extend(&sinks);
+        self.sources.extend(&sources);
+        self.possible_sinks.extend(sinks);
+        self.possible_sources.extend(sources);
+    }
+
+    /// Decides what a call that can reach several functions does: a value is
+    /// only stopped when each of them stops it.
+    fn choose(&mut self, callees: &[Callee], targets: &[CallMatch], open: bool) {
+        // An open call can reach another function than its callees.
+        let other = open && !callees.is_empty();
+        let stops = targets.iter().all(|target| target.blocked);
+        if !callees.is_empty() {
+            self.blocked = stops && !other;
+        }
+        if !self.blocked {
+            let cleaning = (0..targets.len()).filter(|at| targets[*at].blocked);
+            self.cleaning = cleaning.collect();
+        }
+        // A function declared without a body is named by its declaration too.
+        let declares = |name: &str| {
+            callees.iter().any(|callee| match callee {
+                Callee::External(other) => name
+                    .strip_suffix(other.as_str())
+                    .is_some_and(|file| file.ends_with('#')),
+                Callee::Body(_) => false,
+            })
+        };
+        let unnamed = callees
+            .iter()
+            .zip(targets)
+            .filter(|(callee, target)| match callee {
+                Callee::External(name) => !target.settles() && !declares(name),
+                Callee::Body(_) => false,
+            });
+        // What a sink of an open call gets has arrived.
+        let moves = |target: &CallMatch| target.blocked || !target.propagators.is_empty();
+        self.unmodelled =
+            (other && targets.iter().any(moves)) || (targets.len() > 1 && unnamed.count() > 0);
+    }
+
+    /// Whether what a call does to a value is known from a name.
+    fn settles(&self) -> bool {
+        self.blocked || self.known || !self.propagators.is_empty() || !self.sinks.is_empty()
     }
 
     fn is_empty(&self) -> bool {
@@ -529,6 +580,8 @@ impl CallMatch {
             && !self.blocked
             && !self.known
             && self.propagators.is_empty()
+            && self.cleaning.is_empty()
+            && !self.unmodelled
     }
 
     fn merge(&mut self, other: &CallMatch) {
@@ -750,7 +803,7 @@ impl<'p> Solver<'p> {
     fn match_calls(&self, models: &ExternalModels) -> FxHashMap<(FnId, u32), CallMatch> {
         let mut by_name: FxHashMap<&'p str, usize> = FxHashMap::default();
         let mut name_matches: Vec<CallMatch> = Vec::new();
-        let mut by_written: FxHashMap<&'p str, CallMatch> = FxHashMap::default();
+        let mut by_possible: FxHashMap<&'p str, CallMatch> = FxHashMap::default();
         let mut matches = FxHashMap::default();
         let program = self.program;
         for (id, function) in program.functions.iter().enumerate() {
@@ -765,16 +818,7 @@ impl<'p> Solver<'p> {
                     continue;
                 };
                 let mut call = CallMatch::default();
-                let bodies = callees.iter().filter_map(|callee| match callee {
-                    Callee::Body(id) => Some(program.function(*id).known_names()),
-                    Callee::External(_) => None,
-                });
-                let outside = callees.iter().filter_map(|callee| match callee {
-                    Callee::Body(_) => None,
-                    Callee::External(name) => Some(name.as_str()),
-                });
-                let names = bodies.flatten().chain(outside).chain(interface.as_deref());
-                for name in names {
+                let mut find = |name: &'p str| {
                     let entry = *by_name.entry(name).or_insert_with(|| {
                         let mut found = CallMatch::default();
                         for name in spellings(name, program.strict) {
@@ -784,13 +828,42 @@ impl<'p> Solver<'p> {
                         name_matches.push(found);
                         name_matches.len() - 1
                     });
-                    call.merge(&name_matches[entry]);
+                    name_matches[entry].clone()
+                };
+                let mut targets: Vec<CallMatch> = Vec::new();
+                for callee in callees {
+                    let mut target = CallMatch::default();
+                    match callee {
+                        Callee::Body(id) => {
+                            let names = program.function(*id).known_names();
+                            names.for_each(|name| target.merge(&find(name)));
+                        }
+                        // A method outside the program is known by both names.
+                        Callee::External(name) => {
+                            let names = std::iter::once(name.as_str()).chain(interface.as_deref());
+                            names.for_each(|name| target.merge(&find(name)));
+                        }
+                    }
+                    targets.push(target);
                 }
-                if let Some(written) = function.unsure.called_as.get(&(stmt_index as u32)) {
-                    let found = by_written.entry(written);
-                    let found = found.or_insert_with(|| CallMatch::written(written, self.query));
-                    if !found.is_empty() {
-                        call.merge_written(found);
+                if let Some(method) = interface {
+                    call.merge(&find(method));
+                }
+                targets.iter().for_each(|target| call.merge(target));
+                if program.strict {
+                    let stmt = stmt_index as u32;
+                    call.choose(callees, &targets, function.unsure.open.contains(&stmt));
+                    let bodies = callees.iter().filter_map(|callee| match callee {
+                        Callee::Body(id) => Some(&program.function(*id).possible_names),
+                        Callee::External(_) => None,
+                    });
+                    let written = function.unsure.called_as.get(&stmt);
+                    for name in bodies.flatten().chain(written) {
+                        let found = by_possible.entry(name);
+                        let found = found.or_insert_with(|| CallMatch::possible(name, self.query));
+                        call.merge_possible(found);
+                        // The reader of the call sees the sanitizer's name.
+                        call.blocked |= found.blocked && written == Some(name);
                     }
                 }
                 if !call.is_empty() {
@@ -846,6 +919,18 @@ impl<'p> Solver<'p> {
                 .iter()
                 .any(|callee| matches!(callee, Callee::External(_)));
         (method, external)
+    }
+
+    /// Whether a call can reach a function without a body, beside those that stop
+    /// a value.
+    fn leaves_program(&self, callees: &[Callee], found: Option<&CallMatch>, any: bool) -> bool {
+        let Some(found) = found.filter(|found| !found.cleaning.is_empty()) else {
+            return any;
+        };
+        let passing = |(at, callee): (usize, &Callee)| {
+            matches!(callee, Callee::External(_)) && !found.cleaning.contains(&at)
+        };
+        callees.iter().enumerate().any(passing)
     }
 
     /// Runs the query: seeds the sources, closes every source body, returns taint
@@ -1255,20 +1340,38 @@ impl<'p> Solver<'p> {
             for source in &call.sources {
                 let function = self.program.function(*id);
                 let facts = self.call_source_facts(*id, *stmt, *source);
-                if call.sources_by_call.contains(source) {
+                if call.possible_sources.contains(source) {
                     possible.extend(facts);
                     continue;
                 }
+                // One of several functions, or an open call to one of the program.
+                let open_call = function.unsure.open.contains(stmt);
+                let several = match &function.stmts[*stmt as usize].kind {
+                    StmtKind::Call { callees, .. } => {
+                        let body = |callee: &Callee| matches!(callee, Callee::Body(_));
+                        callees.iter().any(body) && (callees.len() > 1 || open_call)
+                    }
+                    _ => false,
+                };
                 let SourceSpec::CallbackParameter { argument, .. } = &self.query.sources[*source]
                 else {
-                    certain.extend(facts);
+                    let filled = matches!(
+                        self.query.sources[*source],
+                        SourceSpec::CallArgumentPointee { .. }
+                    );
+                    let facts_of = if several && filled {
+                        &mut possible
+                    } else {
+                        &mut certain
+                    };
+                    facts_of.extend(facts);
                     continue;
                 };
                 let position = argument.saturating_add(u16::from(self.program.strict));
                 let spread = function.call_shape(*stmt).spread;
                 let moved = spread.is_some_and(|first| position >= first);
                 let open = spread.is_none() && function.unsure.may.contains(stmt);
-                if moved || open || facts.len() > 1 {
+                if moved || open || several || facts.len() > 1 {
                     possible.extend(facts);
                 } else {
                     certain.extend(facts);
@@ -1516,12 +1619,14 @@ impl<'p> Solver<'p> {
                     let at = at as u32;
                     let (_, external) = self.call_shape(callees, interface);
                     let found = self.matches.get(&(id, at));
+                    let external = self.leaves_program(callees, found, external);
                     let shape = function.call_shape(at);
                     if shape.translated || shape.settled {
                         continue;
                     }
-                    let modelled =
-                        found.is_some_and(|call| call.blocked || !call.propagators.is_empty());
+                    let modelled = found.is_some_and(|call| {
+                        call.blocked || (!call.propagators.is_empty() && !call.unmodelled)
+                    });
                     if modelled || !(external || function.unsure.open.contains(&at)) {
                         continue;
                     }
@@ -2128,19 +2233,26 @@ impl<'p> Solver<'p> {
                 line: function.stmts[stmt as usize].pos.line,
             });
         }
-        let external = external || function.unsure.open.contains(&stmt);
+        let external =
+            self.leaves_program(callees, matched, external) || function.unsure.open.contains(&stmt);
+        let unmodelled = matched.is_some_and(|matched| matched.unmodelled);
         // What a sink of the question gets has arrived, and a strict program's
         // modelled source or sink gives a value of its own.
         let known = matched.is_some_and(|matched| matched.known);
         let own_result = program.strict && known;
         let arrives = known || matched.is_some_and(|matched| !matched.sinks.is_empty());
-        if program.strict && external && propagators.is_empty() && !arrives {
+        if program.strict && external && (unmodelled || (propagators.is_empty() && !arrives)) {
             self.frames[frame].leaves.insert((line, Some(stmt)));
         }
-        for callee in callees {
+        let cleaning = matched.map(|matched| matched.cleaning.clone());
+        let cleaning = cleaning.unwrap_or_default();
+        for (at, callee) in callees.iter().enumerate() {
             let Callee::Body(target) = callee else {
                 continue;
             };
+            if cleaning.contains(&at) {
+                continue;
+            }
             let entries: Vec<Entry> = match (position, closure) {
                 (Some(position), _) => function
                     .parameters_of(stmt, position, program.function(*target))
@@ -2200,8 +2312,7 @@ impl<'p> Solver<'p> {
                 )
             }));
         }
-        if propagators.is_empty()
-            && !own_result
+        if (unmodelled || (propagators.is_empty() && !own_result))
             && let Some(dst) = dst
             && position.is_some()
         {
@@ -2641,7 +2752,7 @@ impl<'p> Solver<'p> {
             // The sink is only possible, or gets something that holds the value.
             precision = precision.max(self.call_precision(hit_frame, hit.stmt));
             let call = self.matches.get(&(sink_function, hit.stmt));
-            if call.is_some_and(|call| call.sinks_by_call.contains(&hit.sink)) {
+            if call.is_some_and(|call| call.possible_sinks.contains(&hit.sink)) {
                 precision = precision.max(Precision::Conservative);
             }
             if !hit.fact.path.is_empty() {

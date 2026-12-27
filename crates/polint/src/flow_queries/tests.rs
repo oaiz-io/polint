@@ -84,9 +84,20 @@ fn analyze(root: &Path, files: &[(String, String)]) -> AnalysisDb {
 }
 
 fn ask(files: &[(String, String)], source: FlowSource, sink: FlowSink) -> FlowAnswer {
+    ask_cleaned(files, source, sink, None)
+}
+
+fn ask_cleaned(
+    files: &[(String, String)],
+    source: FlowSource,
+    sink: FlowSink,
+    sanitizer: Option<&str>,
+) -> FlowAnswer {
     let root = tempfile::tempdir().expect("a directory");
     let db = analyze(root.path(), files);
-    crate::flow_queries::flows(&db, &FlowSpec::new().source(source).sink(sink))
+    let spec = FlowSpec::new().source(source).sink(sink);
+    let spec = sanitizer.into_iter().fold(spec, FlowSpec::sanitizer);
+    crate::flow_queries::flows(&db, &spec)
 }
 
 /// A flow's sink argument and the places it names where a value leaves.
@@ -129,7 +140,16 @@ fn every_program_gets_its_answer_and_no_flow_is_lost_in_silence() {
                 } else {
                     FlowSource::call_result("input")
                 };
-            let answer = ask(&program.files, source, FlowSink::model("exec"));
+            // The name these programs give the function that cleans a value.
+            let sanitizer = if program.name.starts_with("one of two: name") {
+                Some("clean")
+            } else {
+                program
+                    .name
+                    .starts_with("one of two: ")
+                    .then_some("sanitize")
+            };
+            let answer = ask_cleaned(&program.files, source, FlowSink::model("exec"), sanitizer);
             let summary = summary(&answer);
             let honest = match program.truth {
                 "flow" | "may flow" => summary != "none",
@@ -470,6 +490,34 @@ fn work_grows_no_faster_than_the_program() {
             "{shape}: {small} for 15 cases, {large} for 60"
         );
     }
+}
+
+/// A call is matched by the names of each function it can reach, so a variable
+/// that many functions are assigned to must not give each of them the name of
+/// every place that reads it.
+#[test]
+fn names_grow_no_faster_than_the_program() {
+    let names = |cases: usize| {
+        let mut text = format!("{HEAD}let held: any;\n");
+        for case in 0..cases {
+            text.push_str(&format!(
+                "function set{case}() {{ held = () => \"x\"; }}\n\
+                 function get{case}() {{ const read{case} = held; exec(read{case}()); }}\n\
+                 set{case}(); get{case}();\n"
+            ));
+        }
+        let root = tempfile::tempdir().expect("a directory");
+        let db = analyze(root.path(), &[("app.ts".to_string(), text)]);
+        let lowered = db.ts_flow_program();
+        let functions = &lowered.program().functions;
+        functions
+            .iter()
+            .map(|function| function.written_names.len() + function.possible_names.len())
+            .sum::<usize>()
+    };
+    let (small, large) = (names(15), names(60));
+    assert!(small > 0);
+    assert!(large < 5 * small, "{small} for 15 cases, {large} for 60");
 }
 
 #[test]
@@ -1102,7 +1150,7 @@ fn a_function_is_found_by_each_of_its_names() {
         (
             "app.ts#other",
             one("function read() { return \"x\"; } const other = read; exec(read());"),
-            "exact",
+            "conservative",
         ),
         (
             "b",
@@ -1142,7 +1190,7 @@ fn a_function_is_found_by_each_of_its_names() {
                 "import { read as get } from \"./b.ts\"; exec(get());",
                 "function inner() { return \"x\"; } export { inner as read };",
             ),
-            "exact",
+            "conservative",
         ),
         (
             "inner",
@@ -1271,4 +1319,142 @@ fn a_model_does_not_match_the_name_at_a_call() {
             .flows
             .is_empty()
     );
+}
+
+/// Another function than the asked one can be where the name is: a value the
+/// analysis follows there gives a possible name, which cleans nothing.
+#[test]
+fn a_name_a_value_may_have_is_never_certain() {
+    let head = format!(
+        "{HEAD}function raw(x: any): any {{ return x; }}\n\
+         function other(x: any): any {{ return \"ls\"; }}\n"
+    );
+    for (scrub, possible) in [
+        (
+            "let choice: any = raw; choice = other;\n\
+             function init() { const scrub = choice; return scrub; }\ninit();",
+            false,
+        ),
+        ("const scrub = \"label\" + raw;", false),
+        ("const scrub = other || raw;", true),
+        ("const scrub = other ?? raw;", true),
+        ("const scrub = 1 ? other : raw;", true),
+        ("const given: any = { scrub: raw };", true),
+        ("let scrub: any = raw; scrub = other;", true),
+        ("function run(scrub: any = raw) {} run();", false),
+    ] {
+        let text = format!("{head}{scrub}\nexec(raw(input()));\n");
+        let root = tempfile::tempdir().expect("a directory");
+        let db = analyze(root.path(), &[("app.ts".to_string(), text)]);
+        let ask = |spec: FlowSpec| {
+            let found = summary(&crate::flow_queries::flows(&db, &spec));
+            found.trim_end_matches(", open").to_string()
+        };
+        let input = || FlowSpec::new().source(FlowSource::call_result("input"));
+        let expected = if possible { "conservative" } else { "none" };
+        let exec = || FlowSink::model("exec");
+        let named = FlowSpec::new().source(FlowSource::call_result("scrub"));
+        assert_eq!(ask(named.sink(exec())), expected, "source: {scrub}");
+        let sink = FlowSink::call_argument("scrub", 0);
+        assert_eq!(ask(input().sink(sink)), expected, "sink: {scrub}");
+        let cleaned = input().sink(exec()).sanitizer("scrub");
+        assert_eq!(ask(cleaned), "exact", "sanitizer: {scrub}");
+    }
+}
+
+/// A declaration without a body is another name of the function outside.
+#[test]
+fn a_declared_global_is_the_function_its_model_names() {
+    let text = format!("{HEAD}declare function fetch(x: any): any;\nfetch(input());\n");
+    let files = [("app.ts".to_string(), text)];
+    let input = FlowSource::call_result("input");
+    let answer = ask(&files, input, FlowSink::model("url"));
+    assert!(answer.is_complete() && answer.flows.len() == 1);
+}
+
+/// A sanitizer stops a value only when every function the call can reach is
+/// one, or when the call itself is written with its name.
+#[test]
+fn a_call_is_cleaned_only_when_each_of_its_targets_cleans() {
+    let head = format!(
+        "import {{ clean, load }} from \"some-package\";\n{HEAD}\
+         function sanitize(x: any): any {{ return String(x); }}\n\
+         function fixed(x: any): any {{ return \"ls\"; }}\n\
+         function identity(x: any): any {{ return x; }}\n\
+         const raw = process.argv.length > 0;\n"
+    );
+    for (text, answer) in [
+        ("const f = sanitize; exec(f(input()));", "none"),
+        (
+            "const f = raw ? fixed : sanitize; exec(f(input()));",
+            "none",
+        ),
+        (
+            "const f = raw ? identity : sanitize; exec(f(input()));",
+            "conservative",
+        ),
+        (
+            "const f: any = raw ? identity : Number; exec(f(input()));",
+            "conservative, open",
+        ),
+        (
+            "const go = (f: any, x: any) => { exec(f(x)); }; go(sanitize, 1); go(identity, input());",
+            "conservative",
+        ),
+        (
+            "const go = (sanitize: any, x: any) => { exec(sanitize(x)); }; go(identity, input());",
+            "none",
+        ),
+        (
+            "const f: any = raw ? clean : sanitize; exec(f(input()));",
+            "conservative, open",
+        ),
+        (
+            "const f: any = raw ? load() : sanitize; exec(f(input()));",
+            "conservative, open",
+        ),
+    ] {
+        let root = tempfile::tempdir().expect("a directory");
+        let db = analyze(
+            root.path(),
+            &[("app.ts".to_string(), format!("{head}{text}\n"))],
+        );
+        let spec = FlowSpec::new()
+            .source(FlowSource::call_result("input"))
+            .sink(FlowSink::model("exec"))
+            .sanitizer("sanitize");
+        assert_eq!(
+            summary(&crate::flow_queries::flows(&db, &spec)),
+            answer,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_source_or_a_sink_that_is_one_of_several_targets_is_only_possible() {
+    let head = format!(
+        "{HEAD}function load(given: any, done: any) {{ given.x = \"x\"; done(\"x\"); }}\n\
+         function fill(given: any, done: any) {{}}\nfunction ls() {{ return \"ls\"; }}\n\
+         const raw = process.argv.length > 0;\n"
+    );
+    let callback = || FlowSource::callback_parameter("load", 1, 0);
+    let pointee = || FlowSource::call_argument_pointee("load", 0);
+    let result = || FlowSource::call_result("input");
+    for (text, source) in [
+        (
+            "const f = raw ? load : fill; f({}, (a: any) => exec(a));",
+            callback(),
+        ),
+        (
+            "const f = raw ? load : fill; const o: any = {}; f(o, 1); exec(o.x);",
+            pointee(),
+        ),
+        ("const f = raw ? input : ls; exec(f());", result()),
+        ("const f: any = raw ? exec : ls; f(input());", result()),
+    ] {
+        let files = [("app.ts".to_string(), format!("{head}{text}\n"))];
+        let answer = ask(&files, source, FlowSink::model("exec"));
+        assert!(summary(&answer).starts_with("conservative"), "{text}");
+    }
 }

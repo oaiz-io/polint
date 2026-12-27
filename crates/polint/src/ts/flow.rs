@@ -79,7 +79,8 @@ struct Lowering<'db> {
     /// The written name of each function whose name in the flow program also
     /// says where it is, because the file has another one of that name.
     written_names: HashMap<String, String>,
-    /// The names functions and classes have of themselves.
+    /// The names functions and classes have of themselves and of where they are
+    /// written.
     own_names: Vec<(String, String)>,
     /// The properties and shared variables that hold a value.
     bindings: Vec<(FnId, Slot, Sym)>,

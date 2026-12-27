@@ -93,8 +93,6 @@ struct File<'a, 'db> {
     calls: HashMap<CallSiteId, (&'a MirValue, &'a [PlaceId])>,
     /// Global names the file assigns, which then may not be the platform's.
     replaced: HashSet<&'a str>,
-    /// The class whose field a body initializes.
-    field_classes: HashMap<usize, String>,
     /// Each body's parameter roots, by position.
     parameters: Vec<BTreeMap<u32, &'a PlaceRoot>>,
     /// The lines and names of the constructs that can use any name of a body.
@@ -200,7 +198,6 @@ impl<'a, 'db> File<'a, 'db> {
             required: HashMap::new(),
             calls: HashMap::new(),
             replaced: HashSet::new(),
-            field_classes: HashMap::new(),
             parameters: vec![BTreeMap::new(); bodies.len()],
             opaque: vec![BTreeSet::new(); bodies.len()],
         };
@@ -234,20 +231,6 @@ impl<'a, 'db> File<'a, 'db> {
             } = &operation.kind
             {
                 file.calls.insert(*site, (callee, arguments));
-            }
-        }
-        for (class, shape) in &mir.syntax.classes {
-            let Some(class) = file.class_name(lowering, *class) else {
-                continue;
-            };
-            let written = lowering.written_name(&class).strip_prefix(file.path);
-            let Some(name) = written.and_then(|name| name.strip_prefix('#')) else {
-                continue;
-            };
-            for field in shape.fields.iter().chain(&shape.statics) {
-                if let Some(body) = mir.bodies.get(field) {
-                    file.field_classes.insert(body.0 as usize, name.to_string());
-                }
             }
         }
         file.declare(bodies);
@@ -553,7 +536,7 @@ impl<'a, 'db> File<'a, 'db> {
             .filter_map(|method| self.body_name(*method))
             .collect();
         lowering.methods.insert(name.clone(), methods);
-        if let Some(own) = &shape.name {
+        for own in &shape.names {
             let written = format!("{}#{own}", self.path);
             lowering.own_names.push((name.clone(), written));
         }
@@ -1662,9 +1645,6 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         }
         if let PlaceProjection::Property(name) | PlaceProjection::IndexKnown(name) = last {
             self.bind(value, name);
-            if let Some(class) = self.file.field_classes.get(&self.at) {
-                self.bind(value, &format!("{class}.{name}"));
-            }
         }
         let base = self.read_part(place, before.len());
         let (step, certain) = self.step(last);

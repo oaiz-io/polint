@@ -5,10 +5,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use oxc_ast::ast::{
-    ArrowFunctionExpression, AssignmentExpression, CallExpression, Class, ClassElement, Expression,
+    ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, CallExpression, Class,
+    ClassElement, ExportDefaultDeclaration, ExportDefaultDeclarationKind, Expression,
     FormalParameters, Function, IdentifierReference, ImportExpression, MethodDefinitionKind,
     NewExpression, ObjectProperty, Program, PropertyKey, PropertyKind, Statement, TSType,
     TSTypeName, TaggedTemplateExpression, UpdateExpression, VariableDeclaration,
+    VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::ScopeFlags;
@@ -63,7 +65,7 @@ pub(crate) struct BodyShape {
     /// The function has a rest parameter, after every declared one.
     pub(crate) rest: bool,
     pub(crate) role: Role,
-    /// The function's own name, and that of a property it is defined as.
+    /// The function's own name, and those of the places it is written in.
     pub(crate) names: Vec<String>,
 }
 
@@ -82,7 +84,8 @@ pub(crate) enum Role {
 /// A class: its members run on an object the class creates.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ClassShape {
-    pub(crate) name: Option<String>,
+    /// The class's own name, and those of the places it is written in.
+    pub(crate) names: Vec<String>,
     pub(crate) derived: bool,
     /// The parent, when it is a name.
     pub(crate) parent: Option<String>,
@@ -111,7 +114,7 @@ pub(super) fn read_syntax(program: &Program<'_>, source: &str) -> FileSyntax {
         source,
         out: FileSyntax::default(),
         key: None,
-        defined: None,
+        placed: BTreeMap::new(),
         functions: Vec::new(),
     };
     reader.visit_program(program);
@@ -124,8 +127,8 @@ struct Reader<'s> {
     out: FileSyntax,
     /// The span and role of the member whose function is visited next.
     key: Option<(Span, Role)>,
-    /// The function that is the value of a property defined by its name.
-    defined: Option<(Span, String)>,
+    /// The names of the places a function or class not visited yet is written in.
+    placed: BTreeMap<Bytes, Vec<String>>,
     /// The enclosing functions, outermost first.
     functions: Vec<Bytes>,
 }
@@ -161,17 +164,31 @@ impl Reader<'_> {
                 .collect()
         });
         self.functions.push(bytes(key));
-        let defined = self.defined.take_if(|(value, _)| *value == span);
+        let placed = self.placed.remove(&bytes(span)).unwrap_or_default();
         let shape = self.out.bodies.entry(bytes(key)).or_default();
         shape.scope = bytes(span);
-        if let Role::Getter(Some(name)) | Role::Setter(Some(name)) = &role {
-            shape.names.push(name.clone());
-        }
-        shape.names.extend(defined.map(|(_, name)| name));
+        shape.names.extend(placed);
         shape.role = role;
         shape.parameters = types;
         shape.rest = parameters.is_some_and(|parameters| parameters.rest.is_some());
         shape
+    }
+
+    /// Notes the name of the place a function or class is written in.
+    fn place(&mut self, name: Option<String>, value: &Expression<'_>) {
+        let value = value.get_inner_expression();
+        if let (
+            Some(name),
+            Expression::FunctionExpression(_)
+            | Expression::ArrowFunctionExpression(_)
+            | Expression::ClassExpression(_),
+        ) = (name, value)
+        {
+            self.placed
+                .entry(bytes(value.span()))
+                .or_default()
+                .push(name);
+        }
     }
 
     fn call(&mut self, span: Span) -> CallSiteId {
@@ -217,8 +234,40 @@ impl<'a> Visit<'a> for Reader<'_> {
         self.functions.pop();
     }
 
+    fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
+        if let Some(value) = &declarator.init {
+            let name = declarator.id.get_identifier_name();
+            self.place(name.map(|name| name.to_string()), value);
+        }
+        walk::walk_variable_declarator(self, declarator);
+    }
+
+    fn visit_assignment_expression(&mut self, assignment: &AssignmentExpression<'a>) {
+        let operator = assignment.operator;
+        if operator.is_assign() || operator.is_logical() {
+            self.place(assigned_name(&assignment.left), &assignment.right);
+        }
+        walk::walk_assignment_expression(self, assignment);
+    }
+
+    fn visit_export_default_declaration(&mut self, export: &ExportDefaultDeclaration<'a>) {
+        let span = match &export.declaration {
+            ExportDefaultDeclarationKind::FunctionDeclaration(function) => Some(function.span),
+            ExportDefaultDeclarationKind::ClassDeclaration(class) => Some(class.span),
+            _ => None,
+        };
+        let name = "default".to_string();
+        if let Some(span) = span {
+            self.placed.entry(bytes(span)).or_default().push(name);
+        } else if let Some(value) = export.declaration.as_expression() {
+            self.place(Some(name), value);
+        }
+        walk::walk_export_default_declaration(self, export);
+    }
+
     fn visit_object_property(&mut self, property: &ObjectProperty<'a>) {
         let name = || property_name(&property.key, property.computed);
+        self.place(name(), &property.value);
         if let Expression::FunctionExpression(function) = &property.value {
             let role = match property.kind {
                 PropertyKind::Get => Role::Getter(name()),
@@ -245,8 +294,11 @@ impl<'a> Visit<'a> for Reader<'_> {
         if class.declare {
             return;
         }
+        let own = class.id.as_ref().map(|id| id.name.to_string());
+        let mut names = self.placed.remove(&bytes(class.span)).unwrap_or_default();
+        names.extend(own);
         let mut shape = ClassShape {
-            name: class.id.as_ref().map(|id| id.name.to_string()),
+            names,
             derived: class.super_class.is_some(),
             parent: class
                 .super_class
@@ -310,6 +362,12 @@ impl<'a> Visit<'a> for Reader<'_> {
                         Role::Field(property_name(&property.key, property.computed)),
                     ));
                     self.enter(span, None);
+                    if let Some(name) = property_name(&property.key, property.computed) {
+                        for class in &shape.names {
+                            self.place(Some(format!("{class}.{name}")), value);
+                        }
+                        self.place(Some(name), value);
+                    }
                     self.visit_expression(value);
                     self.functions.pop();
                 }
@@ -334,7 +392,9 @@ impl<'a> Visit<'a> for Reader<'_> {
 
     fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
         self.call(normalized_call_expression_span(self.source, call));
-        self.defined = defined_property(call).or(self.defined.take());
+        if let Some((name, value)) = defined_property(call) {
+            self.place(Some(name), value);
+        }
         walk::walk_call_expression(self, call);
     }
 
@@ -355,9 +415,24 @@ impl<'a> Visit<'a> for Reader<'_> {
     }
 }
 
+/// The variable or property an assignment writes, when its name is written out.
+fn assigned_name(target: &AssignmentTarget<'_>) -> Option<String> {
+    match target {
+        AssignmentTarget::AssignmentTargetIdentifier(id) => Some(id.name.to_string()),
+        AssignmentTarget::StaticMemberExpression(member) => Some(member.property.name.to_string()),
+        AssignmentTarget::PrivateFieldExpression(member) => Some(format!("#{}", member.field.name)),
+        AssignmentTarget::ComputedMemberExpression(member) => match &member.expression {
+            Expression::StringLiteral(text) => Some(text.value.to_string()),
+            Expression::NumericLiteral(number) => Some(number.value.to_string()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The function `Object.defineProperty(o, "name", { value: function () {} })`
 /// gives a property, with the property's name.
-fn defined_property(call: &CallExpression<'_>) -> Option<(Span, String)> {
+fn defined_property<'c, 'a>(call: &'c CallExpression<'a>) -> Option<(String, &'c Expression<'a>)> {
     let method = call.callee.as_member_expression()?;
     if method.static_property_name() != Some("defineProperty") {
         return None;
@@ -374,9 +449,9 @@ fn defined_property(call: &CallExpression<'_>) -> Option<(Span, String)> {
     let value = descriptor.properties.iter().find_map(|property| {
         let property = property.as_property()?;
         let key = property_name(&property.key, property.computed)?;
-        (key == "value").then(|| property.value.get_inner_expression().span())
+        (key == "value").then_some(&property.value)
     })?;
-    Some((value, name.value.to_string()))
+    Some((name.value.to_string(), value))
 }
 
 /// Whether an expression assigns a variable while it is evaluated. A value read

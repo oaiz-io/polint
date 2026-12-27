@@ -1568,3 +1568,108 @@ exec((Leaf.prototype.constructor as any).token);
 === static property: by prototype other | no flow | none
 class Base { static token: any = input(); static other = "ls"; } class Leaf extends Base {}
 exec((Leaf as any).other); exec(String((Leaf.prototype as any).name));
+=== one of two: chosen | flow | conservative
+function sanitize(x: any): any { return String(x).replace("MARK-7f3a", ""); }
+function identity(x: any): any { return x; }
+const raw = process.argv.length > 0;
+const f = raw ? identity : sanitize; exec(f(input()));
+=== one of two: interface | flow | conservative
+function sanitize(x: any): any { return String(x).replace("MARK-7f3a", ""); }
+function identity(x: any): any { return x; }
+const raw = process.argv.length > 0;
+class Html { clean(x: any) { return sanitize(x); } } class Raw { clean(x: any) { return x; } }
+const go = (c: any, x: any) => { exec(c.clean(x)); }; go(new Html(), "a"); go(new Raw(), input());
+=== one of two: argument | flow | conservative
+function sanitize(x: any): any { return String(x).replace("MARK-7f3a", ""); }
+function identity(x: any): any { return x; }
+const raw = process.argv.length > 0;
+const go = (f: any, x: any) => { exec(f(x)); }; go(sanitize, "a"); go(identity, input());
+=== one of two: replaced | flow | conservative
+function sanitize(x: any): any { return String(x).replace("MARK-7f3a", ""); }
+function identity(x: any): any { return x; }
+const raw = process.argv.length > 0;
+let f: any = sanitize; if (raw) f = identity; exec(f(input()));
+=== one of two: both clean | no flow | none
+function sanitize(x: any): any { return String(x).replace("MARK-7f3a", ""); }
+function identity(x: any): any { return x; }
+const raw = process.argv.length > 0;
+function other(x: any) { return sanitize(x); } const f = raw ? other : sanitize; exec(f(input()));
+=== one of two: only clean | no flow | none
+function sanitize(x: any): any { return String(x).replace("MARK-7f3a", ""); }
+function identity(x: any): any { return x; }
+const raw = process.argv.length > 0;
+const f = sanitize; exec(f(input()));
+=== one of two: nothing back | no flow | none
+function sanitize(x: any): any { return String(x).replace("MARK-7f3a", ""); }
+function identity(x: any): any { return x; }
+const raw = process.argv.length > 0;
+function fixed(x: any) { return "ls"; } const f = raw ? fixed : sanitize; exec(f(input()));
+=== one of two: sink inside | flow | conservative
+function sanitize(x: any): any { return String(x).replace("MARK-7f3a", ""); }
+function identity(x: any): any { return x; }
+const raw = process.argv.length > 0;
+function run(x: any) { exec(x); return ""; } const f = raw ? run : sanitize; f(input());
+=== one of two: number | flow | conservative, open
+function sanitize(x: any): any { return String(x).replace("MARK-7f3a", ""); }
+function identity(x: any): any { return x; }
+const raw = process.argv.length > 0;
+const f: any = raw ? identity : Number; exec(f(input()));
+=== one of two: opaque | flow | conservative, open
+function sanitize(x: any): any { return String(x).replace("MARK-7f3a", ""); }
+function identity(x: any): any { return x; }
+const raw = process.argv.length > 0;
+const f: any = raw ? identity : isNaN; exec(f(input()));
+=== one of two: package | may flow | conservative, open
+--- app.ts
+import { exec } from "child_process";
+import { basename } from "node:path";
+import { clean, load } from "some-package";
+export function input(): string { return process.argv[2]; }
+const f: any = process.argv.length > 0 ? clean : Number;
+exec(f(input()));
+=== one of two: unknown | may flow | conservative, open
+--- app.ts
+import { exec } from "child_process";
+import { basename } from "node:path";
+import { clean, load } from "some-package";
+export function input(): string { return process.argv[2]; }
+function sanitize(x: any): any { return "clean"; }
+const f: any = process.argv.length > 0 ? load() : sanitize;
+exec(f(input()));
+=== one of two: propagator | may flow | conservative, open
+--- app.ts
+import { exec } from "child_process";
+import { basename } from "node:path";
+import { clean, load } from "some-package";
+export function input(): string { return process.argv[2]; }
+const f: any = process.argv.length > 0 ? clean : basename;
+exec(f("a", input()));
+=== one of two: sink of two | flow | conservative
+function none(x: any) {} const f: any = process.argv.length > 0 ? exec : none; f(input());
+=== one of two: source of two | flow | conservative
+function other() { return "ls"; } const f = process.argv.length > 0 ? input : other; exec(f());
+=== one of two: not given | no flow | none
+function sanitize(x: any): any { return String(x).replace("MARK-7f3a", ""); }
+function identity(x: any): any { return x; }
+const raw = process.argv.length > 0;
+export function go(sanitize: any) { exec(sanitize(input())); }
+=== one of two: name chosen | flow | exact
+function sanitize(x: any): any { return String(x).replace("MARK-7f3a", ""); }
+function identity(x: any): any { return x; }
+const raw = process.argv.length > 0;
+const clean = raw ? identity : sanitize; exec(identity(input()));
+=== one of two: name default | flow | exact
+function sanitize(x: any): any { return String(x).replace("MARK-7f3a", ""); }
+function identity(x: any): any { return x; }
+const raw = process.argv.length > 0;
+function run(clean: any = identity) { exec(identity(input())); } run();
+=== one of two: name replaced | flow | exact
+function sanitize(x: any): any { return String(x).replace("MARK-7f3a", ""); }
+function identity(x: any): any { return x; }
+const raw = process.argv.length > 0;
+let clean: any = identity; clean = sanitize; exec(identity(input()));
+=== one of two: name property | flow | exact
+function sanitize(x: any): any { return String(x).replace("MARK-7f3a", ""); }
+function identity(x: any): any { return x; }
+const raw = process.argv.length > 0;
+const given = { clean: identity }; exec(identity(input()));

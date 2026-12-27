@@ -308,13 +308,16 @@ Functions and values outside the program are named like this, in `FlowSource`,
 | Any other method | `(?).trim` |
 | A function of the program | `src/db.ts#raw`, `src/db.ts#Store.find` |
 
-A last name (`exec`, `Store.find`) works too. A function of the program has several
-names: its own, and that of every variable, property (`api.read`, `api["read"]`,
-`Object.defineProperty(api, "read", ...)`), class and export it is bound to. A name
-finds every function that has it. The name written at a call counts as well: a rule
-that asks for `read` finds `o.read()` where the function got there without that
-name, such as through a parameter. Such a flow is at most `Conservative`, and a
-model never matches this way. When a file has
+A last name (`exec`, `Store.find`) works too. The name of a function of the program is
+its own, and that of the variable, property (`api["read"] = () => ...`), class member
+or export it is written as the value of. A name finds every function that has it. A
+function whose value can also be in another named place (`exports.read = inner`, a
+second variable, one side of a condition), and a function called under the name,
+count for a source, a sink and a callback as well, with at most a `Conservative`
+flow; a model does not match them.
+A sanitizer cleans a call when every function the call can reach is one, or when the
+call itself is written with the sanitizer's name. An alias that no call is written
+with and that got its value from a property (`const alias = api.read`) is not found. When a file has
 several, a flow names the second one with its place, `src/db.ts#raw@120`, and that
 full name finds only this one. `parameter_of_type` takes a written
 type as `express#Request`, or `Request` for a global one.

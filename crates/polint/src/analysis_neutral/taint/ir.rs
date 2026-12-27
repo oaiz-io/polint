@@ -168,6 +168,8 @@ pub(crate) struct FlowFunction {
     pub(crate) name: String,
     /// The other names the body is written with, as qualified as `name`.
     pub(crate) written_names: Vec<String>,
+    /// The names of places its value can be in.
+    pub(crate) possible_names: Vec<String>,
     /// The package (the unit) the body belongs to.
     pub(crate) unit: String,
     /// The file the body is written in, as the frontend names it.
@@ -275,7 +277,7 @@ impl FlowFunction {
         self.name.starts_with('(')
     }
 
-    /// The names a question or a model finds the body by.
+    /// The names that are the body's own, for a question and for a model.
     pub(crate) fn known_names(&self) -> impl Iterator<Item = &str> {
         let written = self.written_names.iter().map(String::as_str);
         std::iter::once(self.name.as_str()).chain(written)

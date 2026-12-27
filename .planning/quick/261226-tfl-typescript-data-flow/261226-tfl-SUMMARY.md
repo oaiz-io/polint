@@ -7,6 +7,7 @@
 - Go answers do not change. What can change one applies to strict programs only, and Go shares the parts that save work.
 - `forbidden()` still answers TypeScript from the value-flow graph.
 - What a strict program alone needs to report a write to a shared object is one optional part of the index, so no step for it can run on a Go program.
-- A question finds a function by each of its names: its own, and that of every variable, property, class and export its value reaches. The name written at a call counts for a question too, never for a model, and gives at most a conservative flow. The place that tells two functions of one name apart is part of the shown name and is asked for only when a question names it.
+- A function's own name and that of the place it is written in are certain, for questions and models. A place its value is only followed to, and the name written at a call, give possible names: they find a source or a sink with at most a conservative flow, and no model matches them. A value is followed only in the body that writes it, so the names grow with the program.
+- A call that can reach several functions is cleaned only when each of them cleans, or when it is written with the sanitizer's name. The place that tells two functions of one name apart is part of the shown name and is asked for only when a question names it.
 - A source on a field of a parameter counts for what reads the field without naming it, also when no path of the program names the field.
 - A platform method gives its callback the object it is passed for it, and a class has the static properties of its parent.
