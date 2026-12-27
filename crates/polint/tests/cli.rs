@@ -5,6 +5,9 @@
 mod app_models;
 mod common;
 
+#[cfg(feature = "lang-go")]
+#[path = "cli/go_flows.rs"]
+mod go_flows;
 #[cfg(all(unix, feature = "lang-go", feature = "lang-typescript"))]
 #[path = "cli/shared_syntax.rs"]
 mod shared_syntax;
@@ -12013,7 +12016,7 @@ pub(crate) fn coverage(
         ));
         assert!(
             diagnostic_has_evidence(flows[0], "flow_precision", "conservative"),
-            "fmt.Sprintf has no model, so the flow is conservative: {json:#?}"
+            "fmt.Sprintf is a library function, so the flow is conservative: {json:#?}"
         );
         assert!(
             diagnostics_for_rule(&json, "local/request-to-sql")

@@ -12,7 +12,7 @@
 # include the receiver.
 #
 # What a table says is taken as all that happens to a value, so a function that
-# also keeps it (`flag.Set`, `os.Setenv`, `slog.SetDefault`), ties two values
+# also keeps it (`flag.Set`, `os.Setenv`, a write to a file), ties two values
 # together (`io.Pipe`) or calls by reflection has none. Such a value is reported
 # as one that leaves the program.
 
@@ -198,8 +198,8 @@ methods = [
 [[opaque]]
 receivers = ["bufio.Reader", "bufio.Writer", "bufio.ReadWriter", "bufio.Scanner"]
 methods = [
-  "Available", "AvailableBuffer", "Buffered", "Discard", "Err", "Flush", "Scan", "Size",
-  "Split", "UnreadByte", "UnreadRune",
+  "Available", "AvailableBuffer", "Buffered", "Discard", "Scan", "Size", "Split",
+  "UnreadByte", "UnreadRune",
 ]
 
 [[opaque]]
@@ -223,7 +223,7 @@ receivers = [
   "compress/zlib.Writer", "encoding/csv.Writer", "encoding/xml.Encoder",
   "text/tabwriter.Writer",
 ]
-methods = ["Close", "Error", "Flush", "Seek", "Size", "Sync", "UnreadByte", "UnreadRune"]
+methods = ["Size", "UnreadByte", "UnreadRune"]
 
 [[opaque]]
 receivers = ["encoding/json.Decoder", "encoding/xml.Decoder", "encoding/csv.Reader"]
@@ -266,10 +266,6 @@ functions = [
 [[opaque]]
 receivers = ["net/http.ResponseWriter", "net/http.Flusher"]
 methods = ["Write", "WriteHeader", "Flush"]
-
-[[opaque]]
-receivers = ["os/exec.Cmd"]
-methods = ["Run", "Start", "Wait"]
 
 # A type, a kind or a yes and no says nothing of the value.
 
@@ -329,13 +325,12 @@ functions = [
   "io.NewSectionReader", "io.NopCloser", "io.ReadAll", "bufio.NewReader",
   "bufio.NewReaderSize", "bufio.NewScanner", "bufio.ScanBytes", "bufio.ScanLines",
   "bufio.ScanRunes", "bufio.ScanWords", "sync.NewCond", "sync.OnceFunc", "sync.OnceValue",
-  "sync.OnceValues", "os.Create", "os.DirFS", "os.Expand", "os.ExpandEnv", "os.Getenv",
-  "os.LookupEnv", "os.Lstat", "os.Open", "os.OpenFile", "os.OpenInRoot", "os.OpenRoot",
-  "os.ReadDir", "os.ReadFile", "os.Readlink", "os.Stat", "net.JoinHostPort", "net.ParseCIDR",
-  "net.ParseIP", "net.ParseMAC", "net.SplitHostPort", "mime.ExtensionsByType",
-  "mime.FormatMediaType", "mime.ParseMediaType", "mime.TypeByExtension",
-  "net/http.CanonicalHeaderKey", "net/http.DetectContentType", "net/http.FS",
-  "net/http.FileServer", "net/http.FileServerFS", "net/http.MaxBytesHandler",
+  "sync.OnceValues", "os.DirFS", "os.Expand", "os.ExpandEnv", "os.Getenv", "os.LookupEnv",
+  "os.Lstat", "os.Open", "os.ReadDir", "os.ReadFile", "os.Readlink", "os.Stat",
+  "net.JoinHostPort", "net.ParseCIDR", "net.ParseIP", "net.ParseMAC", "net.SplitHostPort",
+  "mime.ExtensionsByType", "mime.FormatMediaType", "mime.ParseMediaType",
+  "mime.TypeByExtension", "net/http.CanonicalHeaderKey", "net/http.DetectContentType",
+  "net/http.FS", "net/http.FileServer", "net/http.FileServerFS", "net/http.MaxBytesHandler",
   "net/http.MaxBytesReader", "net/http.NewRequest", "net/http.NewRequestWithContext",
   "net/http.ParseCookie", "net/http.ParseHTTPVersion", "net/http.ParseSetCookie",
   "net/http.ParseTime", "net/http.ProxyURL", "net/http.ReadRequest", "net/http.ReadResponse",
@@ -430,8 +425,8 @@ receivers = [
   "database/sql.Row", "database/sql.Stmt",
 ]
 methods = [
-  "Close", "Commit", "Err", "Next", "NextResultSet", "Ping", "PingContext", "Rollback",
-  "SetConnMaxIdleTime", "SetConnMaxLifetime", "SetMaxIdleConns", "SetMaxOpenConns",
+  "Next", "NextResultSet", "SetConnMaxIdleTime", "SetConnMaxLifetime", "SetMaxIdleConns",
+  "SetMaxOpenConns",
 ]
 
 [[propagator]]
@@ -442,7 +437,10 @@ to = "result"
 
 [[propagator]]
 receivers = ["os/exec.Cmd"]
-methods = ["CombinedOutput", "Environ", "Output", "StderrPipe", "StdoutPipe", "String"]
+methods = [
+  "CombinedOutput", "Environ", "Output", "Run", "Start", "StderrPipe", "StdoutPipe",
+  "String", "Wait",
+]
 from = "any"
 to = "result"
 
@@ -469,7 +467,7 @@ receivers = [
   "strings.Builder", "bytes.Buffer", "bufio.Writer", "bufio.ReadWriter", "io.Writer",
   "io.WriteCloser", "io.ReadWriter", "io.ReadWriteCloser", "io.WriteSeeker",
   "io.ReadWriteSeeker", "io.StringWriter", "io.ByteWriter", "io.WriterAt", "io.OffsetWriter",
-  "os.File", "hash.Hash", "hash.Hash32", "hash.Hash64", "fmt.State", "compress/gzip.Writer",
+  "hash.Hash", "hash.Hash32", "hash.Hash64", "fmt.State", "compress/gzip.Writer",
   "compress/flate.Writer", "compress/zlib.Writer", "text/tabwriter.Writer",
   "encoding/csv.Writer", "mime/multipart.Writer",
 ]
@@ -649,6 +647,75 @@ methods = ["GobDecode", "Scan", "Set", "UnmarshalBinary", "UnmarshalJSON", "Unma
 from = "any"
 to = "receiver"
 
+# An error quotes what was read, and names the file, the address or the stream it is
+# about.
+
+[[propagator]]
+functions = [
+  "fmt.Fprint", "fmt.Fprintf", "fmt.Fprintln", "io.Copy", "io.CopyBuffer", "io.CopyN",
+  "io.ReadAtLeast", "io.ReadFull", "io.WriteString", "encoding/binary.Read",
+  "encoding/binary.Write", "encoding/json.Compact", "encoding/json.Indent",
+  "encoding/hex.Decode",
+]
+from = "any"
+to = "result"
+
+[[propagator]]
+receivers = [
+  "io.Closer", "io.ReadCloser", "io.WriteCloser", "io.ReadWriteCloser", "io.ReadSeekCloser",
+  "io.Reader", "io.Writer", "io.ReadWriter", "io.Seeker", "io.ReadSeeker", "io.WriteSeeker",
+  "io.ReadWriteSeeker", "io.ReaderAt", "io.WriterAt", "io.WriterTo", "io.StringWriter",
+  "io.ByteWriter", "io.SectionReader", "io.OffsetWriter", "io/fs.File", "net/http.File",
+  "mime/multipart.File", "mime/multipart.Part", "mime/multipart.Writer", "bufio.Reader",
+  "bufio.Writer", "bufio.ReadWriter", "bufio.Scanner", "compress/gzip.Reader",
+  "compress/gzip.Writer", "compress/flate.Writer", "compress/zlib.Writer",
+  "encoding/csv.Writer", "encoding/json.Encoder", "encoding/xml.Encoder",
+  "encoding/gob.Encoder", "text/tabwriter.Writer",
+]
+methods = [
+  "Close", "Encode", "EncodeElement", "EncodeToken", "EncodeValue", "Err", "Error", "Flush",
+  "Read", "ReadAt", "ReadFrom", "Seek", "Sync", "Write", "WriteAll", "WriteAt", "WriteByte",
+  "WriteField", "WriteRune", "WriteString", "WriteTo",
+]
+from = "any"
+to = "result"
+
+[[propagator]]
+receivers = ["net.Conn", "os.File"]
+methods = ["Chdir", "Chmod", "Close", "Read", "ReadAt", "Seek", "Sync", "Truncate", "WriteTo"]
+from = "receiver"
+to = "result"
+
+[[propagator]]
+receivers = [
+  "database/sql.DB", "database/sql.Tx", "database/sql.Conn", "database/sql.Rows",
+  "database/sql.Stmt",
+]
+methods = ["Close", "Commit", "Ping", "PingContext", "Rollback"]
+from = "receiver"
+to = "result"
+
+[[propagator]]
+functions = ["encoding/json.Unmarshal", "encoding/xml.Unmarshal"]
+from = 0
+to = "result"
+
+[[propagator]]
+receivers = [
+  "encoding/json.Decoder", "encoding/xml.Decoder", "encoding/gob.Decoder",
+  "database/sql.Rows", "database/sql.Row", "database/sql.Scanner",
+  "encoding.TextUnmarshaler", "encoding.BinaryUnmarshaler", "encoding/json.Unmarshaler",
+  "time.Time", "net/url.URL", "net/netip.Addr", "net/netip.AddrPort", "net/netip.Prefix",
+  "regexp.Regexp", "net.IP", "github.com/google/uuid.UUID", "log/slog.Level",
+  "log/slog.LevelVar", "text/template.Template", "html/template.Template",
+]
+methods = [
+  "Decode", "DecodeElement", "DecodeValue", "Err", "Execute", "ExecuteTemplate", "GobDecode",
+  "Scan", "UnmarshalBinary", "UnmarshalJSON", "UnmarshalText",
+]
+from = "any"
+to = "result"
+
 # Templates: the text and the data come out where the template is written to.
 
 [[propagator]]
@@ -765,9 +832,7 @@ to = "result"
 
 [[propagator]]
 receivers = ["container/list.List"]
-methods = [
-  "InsertAfter", "InsertBefore", "PushBack", "PushBackList", "PushFront", "PushFrontList",
-]
+methods = ["InsertAfter", "InsertBefore", "PushBack", "PushBackList", "PushFront", "PushFrontList"]
 from = "any"
 to = "receiver"
 
@@ -848,7 +913,7 @@ to = "result"
 [[propagator]]
 receivers = ["net/http.Request"]
 methods = [
-  "BasicAuth", "Context", "Cookie", "Cookies", "CookiesNamed", "FormFile", "FormValue",
+  "BasicAuth", "Context", "Cookies", "FormFile", "FormValue",
   "MultipartReader", "PathValue", "PostFormValue", "Referer", "UserAgent",
 ]
 from = "receiver"
@@ -865,6 +930,14 @@ receivers = ["net/http.Request"]
 methods = ["AddCookie", "ParseForm", "ParseMultipartForm", "SetBasicAuth", "SetPathValue"]
 from = "any"
 to = "receiver"
+
+# A cookie has the name it is asked for, and an error quotes the form.
+
+[[propagator]]
+receivers = ["net/http.Request"]
+methods = ["Cookie", "CookiesNamed", "ParseForm", "ParseMultipartForm"]
+from = "any"
+to = "result"
 
 [[propagator]]
 receivers = ["net/http.Request", "net/http.Response"]
@@ -1008,9 +1081,10 @@ to = "result"
 [[propagator]]
 receivers = ["gorm.io/gorm.DB"]
 methods = [
-  "Assign", "Association", "Attrs", "Begin", "Clauses", "Count", "Debug", "Find", "First",
-  "FirstOrInit", "Last", "Limit", "Model", "Offset", "Omit", "Pluck", "Preload", "Row",
-  "Rows", "Scan", "Scopes", "Session", "Table", "Take", "Unscoped", "WithContext",
+  "Assign", "Association", "Attrs", "Begin", "Clauses", "Commit", "Count", "Debug", "Find",
+  "First", "FirstOrInit", "Last", "Limit", "Model", "Offset", "Omit", "Pluck", "Preload",
+  "Rollback", "Row", "Rows", "Scan", "Scopes", "Session", "Table", "Take", "Unscoped",
+  "WithContext",
 ]
 from = "any"
 to = "result"
@@ -1020,10 +1094,6 @@ receivers = ["gorm.io/gorm.DB"]
 methods = ["Count", "Find", "First", "FirstOrInit", "Last", "Pluck", "Scan", "ScanRows", "Take"]
 from = "any"
 to = "arguments"
-
-[[opaque]]
-receivers = ["gorm.io/gorm.DB"]
-methods = ["Commit", "Rollback"]
 
 # --- gin ----------------------------------------------------------------------------
 

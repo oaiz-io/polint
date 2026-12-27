@@ -511,13 +511,13 @@ func sequence(s string) { for v := range strings.SplitSeq(s, ",") { _ = v } }
 		"literal":                            "example.test/p.literal$1",
 		"param":                              "a function given to the library",
 		"object":                             "library calls on *example.test/p.log as io.Writer",
-		"unknown":                            "library calls on io.Writer",
+		"unknown":                            "a method of io.Writer that can keep it",
 		"none":                               "",
-		"failed":                             "library calls on error, " + unseenObject,
+		"failed":                             "a method of error, " + unseenObject,
 		"inside":                             unseenObject,
 		"sequence":                           "example.test/p.sequence$1",
 		"library calls on *log as io.Writer": "(*example.test/p.log).Write",
-		"library calls on io.Writer":         "(*example.test/p.log).Write",
+		"a method of io.Writer":              "(*example.test/p.log).Write",
 	} {
 		if bodies[name] == nil {
 			t.Fatalf("no body %q", name)

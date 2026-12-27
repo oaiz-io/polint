@@ -337,19 +337,27 @@ impl BodyIndex {
         for kept in [Returned::Shared, Returned::NewOutside] {
             while let Some(slot) = work.pop() {
                 let at = slot as usize;
-                let plain = function.unsure.text.contains(&slot) || self.closure_of[at].is_some();
-                if plain || !seen.insert(slot) {
+                if function.unsure.text.contains(&slot) || !seen.insert(slot) {
                     continue;
+                }
+                if let Some(stmt) = self.closure_of[at] {
+                    // Two closures can share a variable of the body.
+                    match &function.stmts[stmt as usize].kind {
+                        StmtKind::Closure { bindings, .. } if bindings.is_empty() => continue,
+                        _ => return kept,
+                    }
                 }
                 let edge = |id: &u32| &self.edges[*id as usize];
                 let (sources, stores): (Vec<&Edge>, Vec<&Edge>) = self.by_dst[at]
                     .iter()
                     .map(edge)
                     .partition(|edge| value(&edge.dst_path));
-                let (copies, kept_in): (Vec<&Edge>, Vec<&Edge>) = self.by_src[at]
+                let (parts, uses): (Vec<&Edge>, Vec<&Edge>) = self.by_src[at]
                     .iter()
                     .map(edge)
-                    .partition(|edge| value(&edge.dst_path));
+                    .partition(|edge| edge.alias);
+                let (copies, kept_in): (Vec<&Edge>, Vec<&Edge>) =
+                    uses.into_iter().partition(|edge| value(&edge.dst_path));
                 let passed = !self.arg_uses[at].is_empty()
                     || !self.closure_uses[at].is_empty()
                     || !self.results[at].is_empty()
@@ -359,6 +367,11 @@ impl BodyIndex {
                 if passed || !copied || !known {
                     return kept;
                 }
+                let parts = parts.iter().map(|edge| edge.dst).collect();
+                let Some(stored) = self.stored_through(parts, &mut seen) else {
+                    return kept;
+                };
+                below.extend(stored);
                 work.extend(sources.iter().map(|edge| edge.src));
                 work.extend(copies.iter().map(|edge| edge.dst));
                 below.extend(stores.iter().map(|edge| edge.src));
@@ -366,6 +379,39 @@ impl BodyIndex {
             work = std::mem::take(&mut below);
         }
         Returned::New
+    }
+
+    /// What the body stores and reads through the addresses of parts of an object, or
+    /// none when an address goes elsewhere.
+    fn stored_through(
+        &self,
+        mut addresses: Vec<Slot>,
+        seen: &mut FxHashSet<Slot>,
+    ) -> Option<Vec<Slot>> {
+        let mut stored = Vec::new();
+        while let Some(address) = addresses.pop() {
+            let at = address as usize;
+            if !seen.insert(address) {
+                continue;
+            }
+            if !self.arg_uses[at].is_empty()
+                || !self.closure_uses[at].is_empty()
+                || !self.returns[at].is_empty()
+            {
+                return None;
+            }
+            for edge in &self.by_src[at] {
+                let edge = &self.edges[*edge as usize];
+                match edge.src_path.steps() {
+                    _ if edge.alias => addresses.push(edge.dst),
+                    [] => return None,
+                    _ => stored.push(edge.dst),
+                }
+            }
+            let into = self.by_dst[at].iter().map(|id| &self.edges[*id as usize]);
+            stored.extend(into.filter(|edge| !edge.alias).map(|edge| edge.src));
+        }
+        Some(stored)
     }
 
     /// Where the body stores an object below one of its parameters.
@@ -382,6 +428,23 @@ impl BodyIndex {
                 }
                 for edge in &self.by_src[slot as usize] {
                     let edge = &self.edges[*edge as usize];
+                    if edge.alias {
+                        // The address of a part of the object, or a list of it.
+                        let steps = edge.src_path.steps().iter();
+                        let step = steps.copied().find(|step| *step != Step::Deref);
+                        let at = at.or(step.map(StoredAt::of));
+                        let into = self.by_dst[edge.dst as usize].iter();
+                        let mut stores = into.map(|id| &self.edges[*id as usize]);
+                        if let Some(at) = at
+                            && stores.any(|store| {
+                                !store.alias && !function.unsure.text.contains(&store.src)
+                            })
+                        {
+                            found.push(Storing::Here(parameter, at));
+                        }
+                        work.push((edge.dst, at));
+                        continue;
+                    }
                     if !edge.dst_path.is_empty() {
                         continue;
                     }
@@ -459,13 +522,12 @@ pub(crate) struct ProgramIndex {
     pub(crate) unit_of: Vec<u32>,
     /// For each body, the bodies that create a closure of it.
     pub(crate) creators: Vec<Vec<FnId>>,
-    /// Which objects of a strict program more than one place can hold. Another
-    /// program has none of this, and nothing that needs it runs there.
-    pub(crate) shared_objects: Option<SharedObjects>,
+    /// Which objects more than one place can hold.
+    pub(crate) shared_objects: SharedObjects,
 }
 
-/// The objects of a strict program that more than one place can hold.
-#[derive(Debug)]
+/// The objects that more than one place can hold.
+#[derive(Debug, Default)]
 pub(crate) struct SharedObjects {
     /// Where bodies store an object below a parameter.
     stored: StoredPlaces,
@@ -605,11 +667,9 @@ impl ProgramIndex {
                 .map(|function| unit_ids[&function.unit])
                 .collect(),
             units,
-            shared_objects: None,
+            shared_objects: SharedObjects::default(),
         };
-        index.shared_objects = program
-            .strict
-            .then(|| SharedObjects::new(program, &index.bodies));
+        index.shared_objects = SharedObjects::new(program, &index.bodies);
         for (caller, function) in program.functions.iter().enumerate() {
             for (stmt_index, stmt) in function.stmts.iter().enumerate() {
                 match &stmt.kind {

@@ -39,7 +39,8 @@ import (
 //     (class hierarchy), `assumed` (a function without a body can call it, because
 //     it is given it) or `unknown`; for a call of a closure value fv is that
 //     value, whose bindings are the callee's free variables; for an interface
-//     call iface names the interface method; va says that the last argument is the
+//     call iface names the interface method; builtin names a builtin, or is `given`
+//     for all that a function without a body gets and can pass on; va says that the last argument is the
 //     list the compiler makes of variadic ones.
 //   - ret:     the body returns args (one per result).
 //

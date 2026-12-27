@@ -5,7 +5,7 @@ use crate::analysis_neutral::taint::ir::{
 };
 use crate::analysis_neutral::taint::models::Target;
 use crate::analysis_neutral::taint::solver::{
-    Arguments, ExternalModels, Matcher, Query, SinkSpec, Solver, SourceSpec,
+    Arguments, ExternalModels, Matcher, Query, SinkSpec, Solver, SourceSpec, Unknown,
 };
 
 /// Builds one body: named parameters first, then statements.
@@ -610,5 +610,11 @@ fn a_write_through_a_parameter_reaches_what_another_call_returned() {
         .map(|flow| program.function(flow.sink_function).name.as_str())
         .collect();
     assert_eq!(sinks, ["app.Run"]);
-    assert!(output.unknowns.is_empty());
+    // Nothing in the program calls `Run`, so what it returns leaves.
+    let unknowns: Vec<_> = output.unknowns.iter().collect();
+    assert!(
+        matches!(&unknowns[..], [Unknown::LeavesProgram { function, callee: None, .. }]
+            if function == "app.Run"),
+        "{unknowns:?}"
+    );
 }

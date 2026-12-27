@@ -43,36 +43,6 @@ func Sink(s string) {
 }
 "#;
 
-/// Programs whose value today's rules lose in silence or call certain although it
-/// does not arrive.
-const WRONG: &[&str] = &[
-    "a list of functions of which one cleans",
-    "a value returned through twelve functions",
-    "a helper that drops the value",
-    "a field of an object a function returns",
-    "a field of an inner object a function returns",
-    "an object a constructor keeps",
-    "an object stored below an argument",
-    "a value of a panic",
-    "an inner object that is kept elsewhere",
-    "a new object that is kept elsewhere",
-    "an inner object another object keeps",
-    "an element of a kept list",
-    "a pointer to a field a helper returns",
-    "a pipe",
-    "an environment variable",
-    "a flag",
-    "a text method that is formatted",
-    "a logger on a buffer",
-    "a structured logger on a buffer",
-    "a writer that is reset to a buffer",
-    "a request header",
-    "decoded bytes",
-    "read bytes",
-    "a file",
-    "a part of a list of bytes",
-];
-
 struct Program {
     name: &'static str,
     reached: bool,
@@ -220,7 +190,10 @@ fn every_go_program_gets_its_answer() {
         }
     }
     assert!(other.is_empty(), "{other}");
-    assert_eq!(wrong, WRONG.iter().copied().collect());
+    assert!(
+        wrong.is_empty(),
+        "lost in silence or wrongly certain: {wrong:?}"
+    );
 }
 
 /// Runs every program with each way its conditions can go, and compares the
@@ -245,7 +218,7 @@ fn every_go_program_does_what_the_table_says() {
          \t\t*choices = way\n\
          \t\tfunc() {{ defer func() {{ recover() }}(); run() }}()\n\
          \t}}\n\
-         \tif *reached {{ fmt.Println(at) }}\n\
+         \tif *reached {{ fmt.Printf(\"\\nREACHED %d\\n\", at) }}\n\
          }}\n\n\
          func main() {{\n{runs}}}\n"
     );
@@ -264,6 +237,7 @@ fn every_go_program_does_what_the_table_says() {
     assert!(output.status.success(), "{errors}");
     let reached: BTreeSet<usize> = String::from_utf8_lossy(&output.stdout)
         .lines()
+        .filter_map(|line| line.strip_prefix("REACHED "))
         .map(|at| at.parse().expect("a position"))
         .collect();
     let other: Vec<&str> = programs
@@ -273,4 +247,55 @@ fn every_go_program_does_what_the_table_says() {
         .map(|(_, program)| program.name)
         .collect();
     assert!(other.is_empty(), "the table is wrong about {other:?}");
+}
+
+/// Asks about the Go and the TypeScript sources of one repository at once.
+#[cfg(feature = "lang-typescript")]
+#[test]
+fn a_scan_of_two_languages_answers_for_each_as_a_scan_of_it_alone() {
+    let go = "package app\n\nimport (\n\t\"os\"\n\t\"strings\"\n)\n\n\
+        type box struct{ v string }\n\n\
+        func run() {\n\tb := &box{v: input()}\n\tsink(strings.TrimSpace(b.v))\n\
+        \tos.Setenv(\"A\", b.v)\n\tsink(input())\n}\n\n\
+        func input() string { return \"a\" }\n\nfunc sink(string) {}\n";
+    let ts = "function input() { return process.argv[2]; }\nfunction sink(text: string) {}\n\
+        export function run(o: any) {\n  const b = { v: input() };\n  sink(b.v.trim());\n\
+        \u{20} o.keep(b.v);\n  sink(input());\n}\n";
+    let module = ("go.mod", "module example.com/app\n\ngo 1.23\n");
+    let answer = |files: &[(&str, &str)]| {
+        let root = tempfile::tempdir().expect("a directory");
+        for (path, text) in files {
+            write(root.path(), path, text);
+        }
+        let db = analyze(root.path());
+        let loaded = crate::go::semantic::process::typed_frontend_loaded_for_tests(&db);
+        let spec = FlowSpec::new()
+            .source(FlowSource::call_result("input"))
+            .sink(FlowSink::call("sink"));
+        let mut answer = crate::flow_queries::flows(&db, &spec);
+        // A file's number depends on the scan.
+        for flow in &mut answer.flows {
+            let ends = [&mut flow.source, &mut flow.sink];
+            for step in flow.steps.iter_mut().chain(ends) {
+                step.file = None;
+            }
+        }
+        (loaded, answer)
+    };
+    let (loaded, go_alone) = answer(&[module, ("app.go", go)]);
+    if !loaded {
+        eprintln!("skipping: the typed Go frontend loaded no package here");
+        return;
+    }
+    let (_, ts_alone) = answer(&[("app.ts", ts)]);
+    let (_, both) = answer(&[module, ("app.go", go), ("app.ts", ts)]);
+    for alone in [&go_alone, &ts_alone] {
+        assert_eq!(alone.flows.len(), 2);
+        assert!(!alone.is_complete());
+    }
+    assert_eq!(both.flows, [go_alone.flows, ts_alone.flows].concat());
+    assert_eq!(
+        both.unknowns,
+        [go_alone.unknowns, ts_alone.unknowns].concat()
+    );
 }

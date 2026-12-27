@@ -1,4 +1,4 @@
-=== an interface that one type cleans and another does not | reached | setup-aware
+=== an interface that one type cleans and another does not | reached | conservative
 type W interface{ W(string) string }
 type A struct{}
 type Z struct{}
@@ -10,7 +10,7 @@ func Run() {
 		Sink(w.W(Input()))
 	}
 }
-=== a list of functions of which one cleans | reached | none
+=== a list of functions of which one cleans | reached | conservative
 var fs = []func(string) string{Clean, keep}
 func keep(s string) string { return s }
 func Run() {
@@ -18,7 +18,7 @@ func Run() {
 		Sink(f(Input()))
 	}
 }
-=== a value returned through twelve functions | reached | none
+=== a value returned through twelve functions | reached | exact
 func r0() string  { return r1() }
 func r1() string  { return r2() }
 func r2() string  { return r3() }
@@ -35,19 +35,19 @@ func r12() string { return Input() }
 func Run() {
 	Sink(r0())
 }
-=== a helper that goes through a package variable | reached | exact
+=== a helper that goes through a package variable | reached | conservative
 var g string
 func viaGlobal(s string) string { g = s; return g }
 func Run() {
 	Sink(viaGlobal(Input()))
 }
-=== a helper that uses the library | reached | exact
+=== a helper that uses the library | reached | conservative
 import "strings"
 func up(s string) string { return strings.ToUpper(s) }
 func Run() {
 	Sink(up(Input()))
 }
-=== a helper that drops the value | not | exact
+=== a helper that drops the value | not | conservative
 type P struct{ a, b string }
 func pick(s string) string { p := P{a: s}; p.a = "x"; return p.a }
 func Run() {
@@ -72,7 +72,7 @@ func walk(s string, n int) string {
 func Run() {
 	Sink(walk(Input(), 2))
 }
-=== a field of an object a function returns | reached | none
+=== a field of an object a function returns | reached | none, open
 type S struct{ x string }
 var st = &S{}
 func getStore() *S { return st }
@@ -80,7 +80,7 @@ func Run() {
 	getStore().x = Input()
 	Sink(getStore().x)
 }
-=== a field of an inner object a function returns | reached | none
+=== a field of an inner object a function returns | reached | none, open
 type I struct{ x string }
 type S struct{ in *I }
 var st = &S{in: &I{}}
@@ -89,7 +89,7 @@ func Run() {
 	in().x = Input()
 	Sink(st.in.x)
 }
-=== an object a constructor keeps | reached | none
+=== an object a constructor keeps | reached | none, open
 type I struct{ x string }
 type S struct{ in *I }
 func wrap(i *I) *S { return &S{in: i} }
@@ -99,7 +99,7 @@ func Run() {
 	w.in.x = Input()
 	Sink(i.x)
 }
-=== an object stored below an argument | reached | none
+=== an object stored below an argument | reached | none, open
 type I struct{ x string }
 type S struct{ in *I }
 func put(s *S, i *I) { s.in = i }
@@ -118,7 +118,7 @@ func Run() {
 	}
 	Sink(<-c)
 }
-=== a value of a panic | reached | none
+=== a value of a panic | reached | none, open
 func Run() {
 	func() {
 		defer func() {
@@ -153,12 +153,12 @@ func Run() {
 	f := D.Do
 	f(D{}, Input())
 }
-=== the sink as a value | reached | exact
+=== the sink as a value | reached | setup-aware
 func Run() {
 	f := Sink
 	f(Input())
 }
-=== a declared function given to the library | reached | exact
+=== a declared function given to the library | reached | conservative
 import "strings"
 func each(r rune) rune { return r }
 func Run() {
@@ -171,7 +171,7 @@ func Run() {
 	var o sync.Once
 	o.Do(func() { Sink(v) })
 }
-=== a closure the library calls that writes | reached | heuristic
+=== a closure the library calls that writes | reached | conservative
 import "sync"
 func Run() {
 	v := ""
@@ -186,7 +186,7 @@ func Run() {
 	strings.FieldsFunc("a", func(r rune) bool { return false })
 	_ = slices.IndexFunc([]string{Input()}, func(s string) bool { Sink(s); return true })
 }
-=== a method of an embedded pointer | reached | setup-aware
+=== a method of an embedded pointer | reached | conservative
 type T struct{ v string }
 func (t *T) Set(s string) { t.v = s }
 func (t T) Get() string   { return t.v }
@@ -258,12 +258,12 @@ func Run() {
 	go func() { c <- Input() }()
 	Sink(<-c)
 }
-=== a value a returned closure returns | reached | setup-aware
+=== a value a returned closure returns | reached | conservative
 func mk(s string) func() string { return func() string { return s } }
 func Run() {
 	Sink(mk(Input())())
 }
-=== a variadic argument | reached | exact
+=== a variadic argument | reached | conservative
 func join(s ...string) string { return s[1] }
 func Run() {
 	Sink(join("a", Input()))
@@ -282,21 +282,21 @@ func Run() {
 		Sink(v)
 	}
 }
-=== a text builder | reached | exact
+=== a text builder | reached | conservative
 import "strings"
 func Run() {
 	var b strings.Builder
 	b.WriteString(Input())
 	Sink(b.String())
 }
-=== a buffer | reached | exact
+=== a buffer | reached | conservative
 import "bytes"
 func Run() {
 	b := bytes.NewBufferString("a")
 	b.WriteString(Input())
 	Sink(b.String())
 }
-=== a print into a buffer | reached | exact
+=== a print into a buffer | reached | conservative
 import "bytes"
 import "fmt"
 func Run() {
@@ -304,7 +304,7 @@ func Run() {
 	fmt.Fprintf(&b, "%s", Input())
 	Sink(b.String())
 }
-=== a formatted text | reached | exact
+=== a formatted text | reached | conservative
 import "fmt"
 func Run() {
 	Sink(fmt.Sprintf("a %s", Input()))
@@ -324,7 +324,7 @@ func Run() {
 	json.Unmarshal(raw, &j)
 	Sink(j.A)
 }
-=== an encoder on a buffer | reached | exact
+=== an encoder on a buffer | reached | conservative
 import "encoding/json"
 import "bytes"
 type J struct{ A string }
@@ -333,14 +333,14 @@ func Run() {
 	json.NewEncoder(&b).Encode(J{A: Input()})
 	Sink(b.String())
 }
-=== a value of a context | reached | exact
+=== a value of a context | reached | conservative
 import "context"
 type k struct{}
 func Run() {
 	ctx := context.WithValue(context.Background(), k{}, Input())
 	Sink(ctx.Value(k{}).(string))
 }
-=== a synchronised map | reached | exact
+=== a synchronised map | reached | conservative
 import "sync"
 func Run() {
 	var m sync.Map
@@ -348,21 +348,21 @@ func Run() {
 	v, _ := m.Load("a")
 	Sink(v.(string))
 }
-=== an atomic value | reached | exact
+=== an atomic value | reached | conservative
 import "sync/atomic"
 func Run() {
 	var v atomic.Value
 	v.Store(Input())
 	Sink(v.Load().(string))
 }
-=== the values of an address | reached | exact
+=== the values of an address | reached | conservative
 import "net/url"
 func Run() {
 	v := url.Values{}
 	v.Set("a", Input())
 	Sink(v.Encode())
 }
-=== a reader that is read to its end | reached | exact
+=== a reader that is read to its end | reached | conservative
 import "io"
 import "strings"
 func Run() {
@@ -385,7 +385,7 @@ func Run() {
 	*p = Input()
 	Sink(x)
 }
-=== a generic box | reached | exact
+=== a generic box | reached | conservative
 type Box[X any] struct{ v X }
 func (b *Box[X]) Put(x X) { b.v = x }
 func (b *Box[X]) Get() X  { return b.v }
@@ -420,7 +420,7 @@ func Run() {
 	save(Input())
 	Sink(load())
 }
-=== a function in a field | reached | exact
+=== a function in a field | reached | setup-aware
 type T struct{ f func(string) }
 func Run() {
 	t := T{f: Sink}
@@ -430,7 +430,7 @@ func Run() {
 func Run() {
 	Sink(max(Input(), "A"))
 }
-=== a list copied into another | reached | exact
+=== a list copied into another | reached | conservative
 func Run() {
 	b := make([]byte, 3)
 	copy(b, Input())
@@ -991,7 +991,7 @@ func show(s string) {
 func Run() {
 	show(Input())
 }
-=== an inner object that is kept elsewhere | reached | none
+=== an inner object that is kept elsewhere | reached | none, open
 type I struct{ x string }
 type N struct{ in *I }
 var g *I
@@ -1001,7 +1001,7 @@ func Run() {
 	n.in.x = Input()
 	Sink(g.x)
 }
-=== a new object that is kept elsewhere | reached | none
+=== a new object that is kept elsewhere | reached | none, open
 type I struct{ x string }
 var g *I
 func New() *I { n := &I{}; g = n; return n }
@@ -1010,7 +1010,7 @@ func Run() {
 	n.x = Input()
 	Sink(g.x)
 }
-=== an inner object another object keeps | reached | none
+=== an inner object another object keeps | reached | none, open
 type I struct{ x string }
 type N struct{ in *I }
 type S struct{ i *I }
@@ -1030,7 +1030,7 @@ func Run() {
 	n.in.x = Input()
 	Sink(n.in.x)
 }
-=== an element of a kept list | reached | none
+=== an element of a kept list | reached | none, open
 var all = []string{"a"}
 func list() []string { return all }
 func Run() {
@@ -1049,7 +1049,7 @@ func Run() {
 	*p = Input()
 	Sink(t.v)
 }
-=== a pointer to a field a helper returns | reached | none
+=== a pointer to a field a helper returns | reached | none, open
 type T struct {
 	v string
 	w string
@@ -1060,7 +1060,7 @@ func Run() {
 	*t.at() = Input()
 	Sink(t.v)
 }
-=== a writer around a buffer | reached | exact
+=== a writer around a buffer | reached | conservative
 import "bufio"
 import "bytes"
 func Run() {
@@ -1079,7 +1079,7 @@ func Run() {
 	mac.Write([]byte(Input()))
 	Sink(string(key))
 }
-=== a pipe | reached | none
+=== a pipe | reached | none, open
 import "io"
 func Run() {
 	r, w := io.Pipe()
@@ -1087,7 +1087,7 @@ func Run() {
 	raw, _ := io.ReadAll(r)
 	Sink(string(raw))
 }
-=== a copy to a hash | reached | exact
+=== a copy to a hash | reached | conservative
 import "bytes"
 import "io"
 import "strings"
@@ -1123,7 +1123,7 @@ func Run() {
 	n, _ := strconv.Atoi(Input() + "1")
 	Sink(strconv.Itoa(n))
 }
-=== a template | reached | exact
+=== a template | reached | conservative
 import "strings"
 import "text/template"
 func Run() {
@@ -1132,7 +1132,7 @@ func Run() {
 	t.Execute(&b, Input())
 	Sink(b.String())
 }
-=== a scanner | reached | exact
+=== a scanner | reached | conservative
 import "bufio"
 import "strings"
 func Run() {
@@ -1148,20 +1148,20 @@ func Run() {
 	errors.As(err, &e)
 	Sink(e.Unwrap()[0].Error())
 }
-=== an environment variable | reached | none
+=== an environment variable | reached | none, open
 import "os"
 func Run() {
-	os.Setenv("A_B", Input())
-	Sink(os.Getenv("A_B"))
+	os.Setenv("POLINT_FLOW", Input())
+	Sink(os.Getenv("POLINT_FLOW"))
 }
-=== a list of the library | reached | exact
+=== a list of the library | reached | conservative
 import "container/list"
 func Run() {
 	l := list.New()
 	l.PushBack(Input())
 	Sink(l.Front().Value.(string))
 }
-=== a flag | reached | none
+=== a flag | reached | none, open
 import "flag"
 func Run() {
 	f := flag.NewFlagSet("a", flag.ContinueOnError)
@@ -1192,21 +1192,21 @@ func Run() {
 	w.Wait()
 	Sink(x)
 }
-=== a text method that is formatted | not | exact
+=== a text method that is formatted | reached | conservative
 import "fmt"
 type T struct{ v string }
 func (t T) String() string { return t.v }
 func Run() {
 	Sink(fmt.Sprintf("%v", T{Input()}))
 }
-=== a text method that is printed | not | heuristic
+=== a text method that is printed | reached | heuristic
 import "fmt"
 type T struct{ v string }
 func (t T) String() string { Sink(t.v); return "a" }
 func Run() {
 	fmt.Println(T{Input()})
 }
-=== a text method of a value kept as any | not | conservative, open
+=== a text method of a value kept as any | reached | conservative, open
 import "fmt"
 type T struct{ v string }
 func (t T) String() string { return t.v }
@@ -1214,7 +1214,7 @@ func Run() {
 	m := map[string]any{"a": T{Input()}}
 	Sink(fmt.Sprint(m["a"]))
 }
-=== a text method with the sink of a value kept as any | not | none, open
+=== a text method with the sink of a value kept as any | reached | none, open
 import "fmt"
 type T struct{ v string }
 func (t T) String() string { Sink(t.v); return "a" }
@@ -1222,7 +1222,7 @@ func Run() {
 	m := map[string]any{"a": T{Input()}}
 	_ = fmt.Sprint(m["a"])
 }
-=== a text method with the sink of a printed any | not | none, open
+=== a text method with the sink of a printed any | reached | none, open
 import "fmt"
 type T struct{ v string }
 func (t T) String() string { Sink(t.v); return "a" }
@@ -1230,14 +1230,14 @@ func show(v any)           { fmt.Println(v) }
 func Run() {
 	show(T{Input()})
 }
-=== a text method with the sink in a printed list | not | none, open
+=== a text method with the sink in a printed list | reached | none, open
 import "fmt"
 type T struct{ v string }
 func (t T) String() string { Sink(t.v); return "a" }
 func Run() {
 	fmt.Println([]T{{Input()}})
 }
-=== a text method with the sink of passed on arguments | not | none, open
+=== a text method with the sink of passed on arguments | reached | none, open
 import "fmt"
 type T struct{ v string }
 func (t T) String() string       { Sink(t.v); return "a" }
@@ -1245,14 +1245,14 @@ func logf(f string, args ...any) { fmt.Printf(f, args...) }
 func Run() {
 	logf("%v\n", T{Input()})
 }
-=== a text method that makes the value | not | none
+=== a text method that makes the value | reached | none, open
 import "fmt"
 type T struct{}
 func (T) String() string { return Input() }
 func Run() {
 	Sink(fmt.Sprint(T{}))
 }
-=== a text method that makes the value and is called too | not | none
+=== a text method that makes the value and is called too | reached | none, open
 import "fmt"
 type T struct{}
 func (T) String() string { return Input() }
@@ -1260,7 +1260,7 @@ func Run() {
 	_ = T{}.String()
 	Sink(fmt.Sprint(T{}))
 }
-=== an error of the program that is wrapped | not | conservative
+=== an error of the program that is wrapped | reached | conservative
 import "fmt"
 type E struct{ v string }
 func (e E) Error() string { return e.v }
@@ -1268,14 +1268,14 @@ func Run() {
 	err := fmt.Errorf("a: %w", E{Input()})
 	Sink(err.Error())
 }
-=== an error of the program that is joined | not | conservative
+=== an error of the program that is joined | reached | conservative
 import "errors"
 type E struct{ v string }
 func (e E) Error() string { return e.v }
 func Run() {
 	Sink(errors.Join(E{Input()}, E{"a"}).Error())
 }
-=== an error of the program found again | not | conservative
+=== an error of the program found again | reached | conservative
 import "errors"
 import "fmt"
 type E struct{ v string }
@@ -1287,7 +1287,7 @@ func Run() {
 		Sink(e.v)
 	}
 }
-=== a writer of the program | not | heuristic
+=== a writer of the program | reached | heuristic
 import "fmt"
 type W struct{ last string }
 func (w *W) Write(p []byte) (int, error) { w.last = string(p); return len(p), nil }
@@ -1296,14 +1296,14 @@ func Run() {
 	fmt.Fprintf(w, "%s", Input())
 	Sink(w.last)
 }
-=== a writer of the program with the sink | not | heuristic
+=== a writer of the program with the sink | reached | heuristic
 import "fmt"
 type w struct{}
 func (w) Write(p []byte) (int, error) { Sink(string(p)); return len(p), nil }
 func Run() {
 	fmt.Fprint(w{}, Input())
 }
-=== a writer given as an interface | not | conservative
+=== a writer given as an interface | reached | conservative, open
 import "io"
 type W struct{ last string }
 func (w *W) Write(p []byte) (int, error) { w.last = string(p); return len(p), nil }
@@ -1313,7 +1313,7 @@ func Run() {
 	put(x)
 	Sink(x.last)
 }
-=== a reader of the program | not | conservative
+=== a reader of the program | reached | conservative, open
 import "io"
 type R struct {
 	v    string
@@ -1330,27 +1330,27 @@ func Run() {
 	raw, _ := io.ReadAll(&R{v: Input()})
 	Sink(string(raw))
 }
-=== a JSON method with the sink | not | none, open
+=== a JSON method with the sink | reached | none, open
 import "encoding/json"
 type T struct{ v string }
 func (t T) MarshalJSON() ([]byte, error) { Sink(t.v); return []byte("1"), nil }
 func Run() {
 	json.Marshal(map[string]T{"a": {Input()}})
 }
-=== a function that is given on | not | none, open
+=== a function that is given on | reached | none, open
 import "slices"
 func each(l []string, f func(string) bool) { slices.IndexFunc(l, f) }
 func Run() {
 	each([]string{Input()}, func(s string) bool { Sink(s); return true })
 }
-=== a sequence of the library | not | conservative
+=== a sequence of the library | reached | conservative
 import "strings"
 func Run() {
 	for v := range strings.SplitSeq(Input(), ",") {
 		Sink(v)
 	}
 }
-=== a pulled sequence | not | conservative, open
+=== a pulled sequence | reached | conservative, open
 import "iter"
 import "slices"
 func Run() {
@@ -1359,13 +1359,13 @@ func Run() {
 	v, _ := next()
 	Sink(v)
 }
-=== a function that runs once | not | none
+=== a function that runs once | reached | none, open
 import "sync"
 func Run() {
 	get := sync.OnceValue(func() string { return Input() })
 	Sink(get())
 }
-=== a getter and a setter | not | none
+=== a getter and a setter | reached | none, open
 func box() (func() string, func(string)) {
 	x := "a"
 	return func() string { return x }, func(s string) { x = s }
@@ -1375,7 +1375,7 @@ func Run() {
 	set(Input())
 	Sink(get())
 }
-=== a closure kept in a field | not | conservative
+=== a closure kept in a field | reached | conservative
 type T struct{ f func() string }
 var x string
 func Run() {
@@ -1384,7 +1384,7 @@ func Run() {
 	x = Input()
 	Sink(t.f())
 }
-=== a setter that makes the value | not | none
+=== a setter that makes the value | reached | conservative, open
 func box() (func() string, func()) {
 	x := "a"
 	return func() string { return x }, func() { x = Input() }
@@ -1394,13 +1394,13 @@ func Run() {
 	set()
 	Sink(get())
 }
-=== the error of a parser | not | conservative
+=== the error of a parser | reached | conservative
 import "strconv"
 func Run() {
 	_, err := strconv.Atoi(Input())
 	Sink(err.Error())
 }
-=== a logger on a buffer | not | exact
+=== a logger on a buffer | reached | conservative
 import "bytes"
 import "log"
 func Run() {
@@ -1409,7 +1409,7 @@ func Run() {
 	l.Print(Input())
 	Sink(b.String())
 }
-=== a structured logger on a buffer | not | exact
+=== a structured logger on a buffer | reached | conservative
 import "bytes"
 import "log/slog"
 func Run() {
@@ -1418,7 +1418,7 @@ func Run() {
 	l.With("a", "b").Info("x", "k", Input())
 	Sink(b.String())
 }
-=== a writer that is reset to a buffer | not | exact
+=== a writer that is reset to a buffer | reached | conservative
 import "bufio"
 import "bytes"
 func Run() {
@@ -1429,7 +1429,7 @@ func Run() {
 	w.Flush()
 	Sink(b.String())
 }
-=== an object kept in a synchronised map | not | conservative
+=== an object kept in a synchronised map | reached | conservative
 import "sync"
 func Run() {
 	type T struct{ v string }
@@ -1440,21 +1440,21 @@ func Run() {
 	u, _ := m.Load("a")
 	Sink(u.(*T).v)
 }
-=== a request header | not | exact
+=== a request header | reached | conservative
 import "net/http"
 func Run() {
 	r, _ := http.NewRequest("GET", "http://a", nil)
 	r.Header.Set("a", Input())
 	Sink(r.Header.Get("a"))
 }
-=== decoded bytes | not | exact
+=== decoded bytes | reached | conservative
 import "encoding/hex"
 func Run() {
 	d := make([]byte, 8)
 	n, _ := hex.Decode(d, []byte(hex.EncodeToString([]byte(Input()))))
 	Sink(string(d[:n]))
 }
-=== read bytes | not | exact
+=== read bytes | reached | conservative
 import "io"
 import "strings"
 func Run() {
@@ -1462,26 +1462,26 @@ func Run() {
 	io.ReadFull(strings.NewReader(Input()), p)
 	Sink(string(p))
 }
-=== text without a copy | not | conservative
+=== text without a copy | reached | conservative
 import "unsafe"
 func Run() {
 	b := []byte(Input())
 	Sink(unsafe.String(unsafe.SliceData(b), len(b)))
 }
-=== a value of a call by reflection | not | none
+=== a value of a call by reflection | reached | none, open
 import "reflect"
 func Run() {
 	v := reflect.ValueOf(Sink)
 	v.Call([]reflect.Value{reflect.ValueOf(Input())})
 }
-=== a copied map | not | conservative
+=== a copied map | reached | conservative
 import "maps"
 func Run() {
 	m := map[string]string{}
 	maps.Copy(m, map[string]string{"a": Input()})
 	Sink(m["a"])
 }
-=== a file | not | exact
+=== a file | reached | none, open
 import "os"
 func Run() {
 	f, _ := os.CreateTemp("", "p")
@@ -1490,11 +1490,38 @@ func Run() {
 	raw, _ := os.ReadFile(f.Name())
 	Sink(string(raw))
 }
-=== a part of a list of bytes | not | exact
+=== a part of a list of bytes | reached | conservative
 import "bytes"
 func Run() {
 	b := []byte(" abc ")
 	c := bytes.TrimSpace(b)
 	copy(c, Input())
 	Sink(string(b))
+}
+=== a file opened by name | reached | none, open
+import "fmt"
+import "os"
+import "path/filepath"
+func Run() {
+	n := filepath.Join(os.TempDir(), "polint-flow")
+	defer os.Remove(n)
+	f, _ := os.Create(n)
+	fmt.Fprint(f, Input())
+	f.Close()
+	raw, _ := os.ReadFile(n)
+	Sink(string(raw))
+}
+=== the error of a command | reached | conservative
+import "os/exec"
+func Run() {
+	err := exec.Command(Input()).Run()
+	Sink(err.Error())
+}
+=== the error of a file | reached | conservative, open
+import "os"
+func Run() {
+	f, _ := os.Open(".")
+	f.Close()
+	g := os.NewFile(99999, Input())
+	Sink(g.Close().Error())
 }

@@ -752,36 +752,33 @@ fn a_method_of_a_guessed_request_is_a_guess() {
 }
 
 #[test]
-fn only_a_strict_programs_added_bodies_are_left_out_of_a_path() {
-    for (strict, steps) in [(false, 3), (true, 2)] {
-        let mut program = FlowProgram::default();
-        program.strict = strict;
-        for file in ["app.go", ""] {
-            program.add(FlowFunction {
-                name: format!("body of {file}"),
-                file: file.to_string(),
-                ..FlowFunction::default()
-            });
-        }
-        let at = |line| Pos {
-            line,
-            ..Pos::default()
-        };
-        let flow = solver::Flow {
-            source: SourceSpec::UnknownOrigin,
-            source_function: 0,
-            source_pos: at(1),
-            sink: SinkSpec::Return,
-            sink_function: 0,
-            sink_pos: at(3),
-            sink_argument: None,
-            steps: vec![(0, at(1)), (1, at(2)), (0, at(3))],
-            precision: solver::Precision::Exact,
-            unknowns: std::collections::BTreeSet::new(),
-        };
-        let flow = sdk_flow(&program, &std::collections::BTreeMap::new(), &flow);
-        assert_eq!(flow.steps.len(), steps, "strict: {strict}");
+fn bodies_without_a_file_are_left_out_of_a_path() {
+    let mut program = FlowProgram::default();
+    for file in ["app.go", ""] {
+        program.add(FlowFunction {
+            name: format!("body of {file}"),
+            file: file.to_string(),
+            ..FlowFunction::default()
+        });
     }
+    let at = |line| Pos {
+        line,
+        ..Pos::default()
+    };
+    let flow = solver::Flow {
+        source: SourceSpec::UnknownOrigin,
+        source_function: 0,
+        source_pos: at(1),
+        sink: SinkSpec::Return,
+        sink_function: 0,
+        sink_pos: at(3),
+        sink_argument: None,
+        steps: vec![(0, at(1)), (1, at(2)), (0, at(3))],
+        precision: solver::Precision::Exact,
+        unknowns: std::collections::BTreeSet::new(),
+    };
+    let flow = sdk_flow(&program, &std::collections::BTreeMap::new(), &flow);
+    assert_eq!(flow.steps.len(), 2);
 }
 
 #[test]

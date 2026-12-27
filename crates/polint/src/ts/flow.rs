@@ -343,10 +343,8 @@ impl<'db> Lowering<'db> {
                 )
             })
             .collect();
-        let mut program = FlowProgram::default();
-        program.strict = true;
         Lowering {
-            program,
+            program: FlowProgram::default(),
             names,
             written_names,
             own_names: Vec::new(),

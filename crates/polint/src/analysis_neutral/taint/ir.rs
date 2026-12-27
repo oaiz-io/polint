@@ -40,6 +40,10 @@ pub(crate) enum Step {
     Capture(FnId, u16),
 }
 
+/// What stands for a library function's arguments when it calls something itself:
+/// one value, that holds any of them.
+pub(crate) const GIVEN: &str = "given";
+
 /// The function id a capture step names when the closure's body is unknown.
 pub(crate) const NO_BODY: FnId = FnId::MAX;
 
@@ -146,7 +150,8 @@ pub(crate) enum StmtKind {
     },
     /// A call: `dst` is its result (a tuple when the callee has several), `args`
     /// its arguments (a method's receiver first), `closure` the called closure
-    /// value whose bindings are the callee's free variables.
+    /// value whose bindings are the callee's free variables. The `builtin` named
+    /// [`GIVEN`] gives all that a library function gets and can pass on.
     Call {
         dst: Option<Slot>,
         callees: Vec<Callee>,
@@ -351,9 +356,6 @@ pub(crate) struct FlowProgram {
     pub(crate) by_name: BTreeMap<String, FnId>,
     pub(crate) symbols: Vec<String>,
     symbol_ids: BTreeMap<String, Sym>,
-    /// A value that leaves the program is reported, and an exact flow is one whole
-    /// value reaching a known sink.
-    pub(crate) strict: bool,
 }
 
 impl FlowProgram {
