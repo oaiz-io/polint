@@ -1656,7 +1656,7 @@ func Run() {
 	pick(pick(g, &T{v: Input()}), &T{v: "a"}).v = id(id(Input()))
 	Sink(g.v)
 }
-=== a function out of many given to the library | reached | heuristic
+=== a function out of many given to the library | reached | conservative
 import "sync"
 var fs = map[string]func(){}
 var n int
@@ -1995,7 +1995,7 @@ func (t T) Show() string { Sink(t.v); return "" }
 func Run() {
 	template.Must(template.New("a").Parse("{{.Show}}")).Execute(io.Discard, T{Input()})
 }
-=== unmarshaler of the program | reached | conservative
+=== unmarshaler of the program | reached | conservative, open
 import "encoding/json"
 type T struct{ v string }
 func (t *T) UnmarshalJSON(b []byte) error { t.v = string(b); return nil }
@@ -2036,7 +2036,7 @@ func Run() {
 	}
 	Sink(err.Error())
 }
-=== log with set output | reached | none, open
+=== log with set output | reached | conservative, open
 import "io"
 import "log"
 import "strings"
@@ -3988,7 +3988,7 @@ func Run() {
 	}
 	Sink(y)
 }
-=== another case: y:="";for v:=range strings.SplitSeq(x,""){y+=v} | reached | heuristic, open
+=== another case: y:="";for v:=range strings.SplitSeq(x,""){y+=v} | reached | conservative, open
 import "strings"
 func Run() {
 	x := Input()
@@ -4058,7 +4058,7 @@ func Run() {
 	done = make(chan struct{})
 	choose(func() { Sink(x); close(done) })
 }
-=== a function out of a list given to the library | reached | heuristic
+=== a function out of a list given to the library | reached | conservative
 import "sync"
 func Run() {
 	x := Input()
@@ -5515,7 +5515,7 @@ func Run() {
 	var b bytes.Buffer
 	slog.New(slog.NewTextHandler(&b, &slog.HandlerOptions{ReplaceAttr: func(g []string, a slog.Attr) slog.Attr { Sink(a.Value.String()); return a }})).Info(Input())
 }
-=== gob own | reached | conservative
+=== gob own | reached | conservative, open
 import (
 	"bytes"
 	"encoding/gob"
@@ -7885,7 +7885,7 @@ func Run() {
 	f := factory(x)
 	o.Do(f)
 }
-=== checked again: var o sync.Once; fs:=[]func(){};fs=append(fs,func(){Sink(x)});o.Do(fs[0]) | reached | heuristic
+=== checked again: var o sync.Once; fs:=[]func(){};fs=append(fs,func(){Sink(x)});o.Do(fs[0]) | reached | conservative
 import (
 	"sync"
 )
@@ -8455,7 +8455,7 @@ func Run() {
 === function from an interface value | reached | heuristic
 import "sync"
 func Run() { s := Input(); var v any = func() { Sink(s) }; var o sync.Once; o.Do(v.(func())) }
-=== function of a named type from a context | reached | heuristic
+=== function of a named type from a context | reached | heuristic, open
 import (
 	"context"
 	"sync"
@@ -8483,7 +8483,7 @@ import "slices"
 type t struct{ s string }
 func (t t) has() bool { Sink(t.s); return true }
 func Run()            { slices.IndexFunc([]t{{Input()}}, t.has) }
-=== many functions of one type | reached | heuristic
+=== many functions of one type | reached | conservative
 import "sync"
 func Run() {
 	var fs []func()
@@ -9075,7 +9075,7 @@ func Run() {
 	var w sync.Once
 	w.Do(x.F)
 }
-=== callback out of a generic container | reached | none, open
+=== callback out of a generic container | reached | conservative, open
 import "sync"
 type q[T any] struct{ l []T }
 func (q *q[T]) push(v T) { q.l = append(q.l, v) }
@@ -9087,7 +9087,7 @@ func Run() {
 	var o sync.Once
 	o.Do(x.pop())
 }
-=== callback in an array copied | reached | heuristic
+=== callback in an array copied | reached | conservative
 import "sync"
 func Run() {
 	s := Input()
@@ -9096,7 +9096,7 @@ func Run() {
 	var o sync.Once
 	o.Do(b[1])
 }
-=== callbacks copied between lists | reached | heuristic
+=== callbacks copied between lists | reached | conservative
 import "sync"
 func Run() {
 	s := Input()
@@ -9156,3 +9156,933 @@ func or(b, d []byte) []byte {
 	return d
 }
 func Run() { buf := []byte(Input()); line := or(buf, nil); copy(buf, "new"); Sink(string(line)) }
+=== envelope decode into a pointer | reached | conservative
+import "encoding/json"
+type user struct{ Name string }
+func decode(b []byte, out *user) error { env := struct{ Data *user `json:"data"` }{out}; return json.Unmarshal(b, &env) }
+func Run() { var u user; if decode([]byte(`{"data":{"Name":"`+Input()+`"}}`), &u) == nil { Sink(u.Name) } }
+=== envelope decode into any | reached | conservative, open
+import "encoding/json"
+type user struct{ Name string }
+type envelope struct{ Data any `json:"data"`; Error string `json:"error"` }
+func decode(b []byte, out any) error { env := envelope{Data: out}; return json.Unmarshal(b, &env) }
+func Run() { var u user; if decode([]byte(`{"data":{"Name":"`+Input()+`"}}`), &u) == nil { Sink(u.Name) } }
+=== envelope decode from a response body | reached | conservative, open
+import ("encoding/json"; "io"; "strings")
+type user struct{ Name string }
+func read(r io.Reader, out any) error { return json.NewDecoder(r).Decode(&struct{ Data any `json:"data"` }{out}) }
+func Run() { var u user; if read(strings.NewReader(`{"data":{"Name":"`+Input()+`"}}`), &u) == nil { Sink(u.Name) } }
+=== envelope decode in one function | reached | conservative
+import "encoding/json"
+type user struct{ Name string }
+func Run() { var u user; env := struct{ User *user `json:"user"` }{&u}; json.Unmarshal([]byte(`{"user":{"Name":"`+Input()+`"}}`), &env); Sink(u.Name) }
+=== envelope decode of a list | reached | conservative
+import "encoding/json"
+type user struct{ Name string }
+func list(b []byte) ([]user, error) { var us []user; err := json.Unmarshal(b, &struct{ Items *[]user `json:"items"` }{&us}); return us, err }
+func Run() { us, _ := list([]byte(`{"items":[{"Name":"`+Input()+`"}]}`)); for _, u := range us { Sink(u.Name) } }
+=== generic envelope decode | reached | conservative
+import "encoding/json"
+type user struct{ Name string }
+type env[T any] struct{ Data T `json:"data"` }
+func decode[T any](b []byte) (T, error) { var e env[T]; err := json.Unmarshal(b, &e); return e.Data, err }
+func Run() { u, _ := decode[user]([]byte(`{"data":{"Name":"`+Input()+`"}}`)); Sink(u.Name) }
+=== alias trick in an unmarshaler | reached | conservative
+import "encoding/json"
+type user struct{ Name string; n int }
+func (u *user) UnmarshalJSON(b []byte) error { type plain user; aux := &struct{ *plain; N string }{plain: (*plain)(u)}; return json.Unmarshal(b, aux) }
+func Run() { var u user; json.Unmarshal([]byte(`{"Name":"`+Input()+`"}`), &u); Sink(u.Name) }
+=== alias trick called directly | reached | conservative, open
+import "encoding/json"
+type user struct{ Name string; n int }
+func (u *user) UnmarshalJSON(b []byte) error { type plain user; aux := &struct{ *plain; N string }{plain: (*plain)(u)}; if err := json.Unmarshal(b, aux); err != nil { return err }; u.n = len(aux.N); return nil }
+func Run() { u := &user{}; u.UnmarshalJSON([]byte(`{"Name":"`+Input()+`"}`)); Sink(u.Name) }
+=== decode into a list of targets | reached | conservative, open
+import "encoding/json"
+func Run() { var k, v string; json.Unmarshal([]byte(`["a","`+Input()+`"]`), &[]any{&k, &v}); Sink(v) }
+=== xml envelope | reached | conservative, open
+import "encoding/xml"
+type body struct{ Msg string }
+type soap struct{ XMLName xml.Name `xml:"Envelope"`; Body any `xml:"Body"` }
+func Run() { var b body; xml.Unmarshal([]byte(`<Envelope><Body><Msg>`+Input()+`</Msg></Body></Envelope>`), &soap{Body: &b}); Sink(b.Msg) }
+=== scan through a list of pointers | reached | conservative, open
+import "fmt"
+func scan(s string, dst []any) { fmt.Sscan(s, dst...) }
+func Run() { var a, b string; scan("x "+Input(), []any{&a, &b}); Sink(b) }
+=== client with an envelope method | reached | heuristic, open
+import ("encoding/json"; "fmt"; "io"; "net/http"; "strings")
+type rt func(*http.Request) (*http.Response, error)
+func (f rt) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+type envelope struct{ OK bool `json:"ok"`; Error string `json:"error"`; Result any `json:"result"` }
+type client struct{ hc *http.Client; base string }
+func (c *client) call(path string, out any) error { resp, err := c.hc.Get(c.base + path); if err != nil { return err }; defer resp.Body.Close(); env := envelope{Result: out}; if err := json.NewDecoder(resp.Body).Decode(&env); err != nil { return err }; if !env.OK { return fmt.Errorf("api: %s", env.Error) }; return nil }
+type repo struct{ Name string `json:"name"` }
+func (c *client) repo(n string) (*repo, error) { var r repo; if err := c.call("/repos/"+n, &r); err != nil { return nil, err }; return &r, nil }
+func Run() { c := &client{&http.Client{Transport: rt(func(r *http.Request) (*http.Response, error) { return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"ok":true,"result":{"name":"` + Input() + `"}}`))}, nil })}, "http://a"}; r, err := c.repo("x"); if err == nil { Sink(r.Name) } }
+=== rows scanned through a list | reached | conservative, open
+import "fmt"
+type user struct{ id, name string }
+func scanUser(s string) (*user, error) { u := &user{}; dst := []any{&u.id, &u.name}; if _, err := fmt.Sscan(s, dst...); err != nil { return nil, err }; return u, nil }
+func Run() { u, err := scanUser("1 " + Input()); if err == nil { Sink(u.name) } }
+=== targets appended to a list | reached | conservative, open
+import "fmt"
+type memo struct{ id, content string }
+func one(s string, full bool) (*memo, error) { var m memo; dests := []any{&m.id}; if full { dests = append(dests, &m.content) }; if _, err := fmt.Sscan(s, dests...); err != nil { return nil, err }; return &m, nil }
+func Run() { m, err := one("1 "+Input(), true); if err == nil { Sink(m.content) } }
+=== handler decodes an envelope | reached | conservative, open
+import ("encoding/json"; "net/http"; "net/http/httptest"; "strings")
+type item struct{ Title string }
+func body(r *http.Request, key any) error { return json.NewDecoder(r.Body).Decode(&struct{ Data any `json:"data"` }{key}) }
+func create(w http.ResponseWriter, r *http.Request) { var it item; if err := body(r, &it); err != nil { http.Error(w, "bad", 400); return }; Sink(it.Title) }
+func Run() { create(httptest.NewRecorder(), httptest.NewRequest("POST", "/", strings.NewReader(`{"data":{"Title":"`+Input()+`"}}`))) }
+=== oauth2 style alias decode | reached | conservative, open
+import ("encoding/json"; "time")
+type resp struct{ UserCode string `json:"user_code"`; Expiry time.Time `json:"-"` }
+func (d *resp) UnmarshalJSON(data []byte) error { type Alias resp; aux := &struct{ Exp int64 `json:"expires_in"`; *Alias }{Alias: (*Alias)(d)}; if err := json.Unmarshal(data, &aux); err != nil { return err }; if aux.Exp != 0 { d.Expiry = time.Now() }; return nil }
+func get(b []byte) (*resp, error) { d := &resp{}; if err := json.Unmarshal(b, d); err != nil { return nil, err }; return d, nil }
+func Run() { d, err := get([]byte(`{"user_code":"` + Input() + `"}`)); if err == nil { Sink(d.UserCode) } }
+=== a worker started before its jobs | reached | conservative, open
+func Run() {
+ x:=Input()
+ jobs:=make(chan func(),1);done:=make(chan string,1);go func(){for job:=range jobs{job()}}();jobs<-func(){done<-x};close(jobs);y:=<-done
+ Sink(y)
+}
+=== a worker that takes one job | reached | conservative, open
+func Run() {
+ x:=Input()
+ jobs:=make(chan func(),1);done:=make(chan string,1);go func(){job:=<-jobs;job()}();jobs<-func(){done<-x};y:=<-done
+ Sink(y)
+}
+=== a worker function that gets a channel | reached | conservative, open
+func worker(jobs <-chan func()){for f:=range jobs{f()}}
+func Run() {
+ x:=Input()
+ jobs:=make(chan func(),1);done:=make(chan string,1);go worker(jobs);jobs<-func(){done<-x};close(jobs);y:=<-done
+ Sink(y)
+}
+=== a worker with a wait group | reached | conservative, open
+import (
+"sync"
+)
+func worker(jobs <-chan func()){for f:=range jobs{f()}}
+func Run() {
+ x:=Input()
+ jobs:=make(chan func(),1);go worker(jobs);var y string;var wg sync.WaitGroup;wg.Add(1);jobs<-func(){defer wg.Done();y=x};close(jobs);wg.Wait()
+ Sink(y)
+}
+=== a worker literal with a wait group | reached | conservative, open
+import (
+"sync"
+)
+func Run() {
+ x:=Input()
+ jobs:=make(chan func(),1);var y string;var wg sync.WaitGroup;wg.Add(1);go func(){for job:=range jobs{job()}}();jobs<-func(){defer wg.Done();y=x};close(jobs);wg.Wait()
+ Sink(y)
+}
+=== jobs that wait before the worker starts | reached | conservative, open
+func Run() {
+ x:=Input()
+ jobs:=make(chan func(),1);done:=make(chan string,1);jobs<-func(){done<-x};close(jobs);go func(){for job:=range jobs{job()}}();y:=<-done
+ Sink(y)
+}
+=== a list of functions that write a variable | reached | conservative
+func run(jobs []func()){for _,job:=range jobs{job()}}
+func Run() {
+ x:=Input()
+ var y string;run([]func(){func(){y=x}})
+ Sink(y)
+}
+=== variadic functions that write a variable | reached | conservative
+func run(jobs ...func()){for _,job:=range jobs{job()}}
+func Run() {
+ x:=Input()
+ var y string;run(func(){y=x})
+ Sink(y)
+}
+=== variadic functions that write to a builder | reached | conservative
+import (
+"strings"
+)
+func run(jobs ...func()){for _,job:=range jobs{job()}}
+func Run() {
+ x:=Input()
+ var b strings.Builder;run(func(){b.WriteString(x)});y:=b.String()
+ Sink(y)
+}
+=== a route table that writes to a builder | reached | conservative
+import (
+"strings"
+)
+func dispatch(routes map[string]func(),key string){routes[key]()}
+func Run() {
+ x:=Input()
+ var b strings.Builder;routes:=map[string]func(){"home":func(){b.WriteString(x)}};dispatch(routes,"home");y:=b.String()
+ Sink(y)
+}
+=== a task object that writes to a builder | reached | conservative
+import (
+"strings"
+)
+type task struct{run func()}; func run(t task){t.run()}
+func Run() {
+ x:=Input()
+ var b strings.Builder;run(task{run:func(){b.WriteString(x)}});y:=b.String()
+ Sink(y)
+}
+=== a pool of functions in a channel | reached | conservative, open
+func run(pool <-chan func()){for job:=range pool{job()}}
+func Run() {
+ x:=Input()
+ var y string; pool:=make(chan func(),1);pool<-func(){y=x};close(pool);run(pool)
+ Sink(y)
+}
+=== a callback in a configuration object | reached | conservative
+type config struct{OnMessage func()}; func(c config)Dispatch(){c.OnMessage()}
+func Run() {
+ x:=Input()
+ var y string;cfg:=config{OnMessage:func(){y=x}};cfg.Dispatch()
+ Sink(y)
+}
+=== functions of a list send to a channel | reached | conservative
+func run(jobs []func()){for _,job:=range jobs{job()}}
+func Run() {
+ x:=Input()
+ done:=make(chan string,1);queue:=[]func(){func(){done<-x}};run(queue);y:=<-done
+ Sink(y)
+}
+=== functions of a list print to a buffer | reached | conservative
+import (
+"bytes"
+"fmt"
+)
+func run(jobs []func()){for _,job:=range jobs{job()}}
+func Run() {
+ x:=Input()
+ var b bytes.Buffer;run([]func(){func(){fmt.Fprint(&b,x)}});y:=b.String()
+ Sink(y)
+}
+=== collected functions write to a buffer | reached | conservative
+import (
+"bytes"
+)
+func run(hooks []func()){for _,hook:=range hooks{hook()}}
+func Run() {
+ x:=Input()
+ var b bytes.Buffer;var hooks []func();hooks=append(hooks,func(){b.WriteString(x)});run(hooks);y:=b.String()
+ Sink(y)
+}
+=== collected functions called in place | reached | conservative
+import (
+"bytes"
+)
+func Run() {
+ x:=Input()
+ var b bytes.Buffer;var hooks []func();hooks=append(hooks,func(){b.WriteString(x)});for _,hook:=range hooks{hook()};y:=b.String()
+ Sink(y)
+}
+=== the default logger prints to a local buffer | reached | conservative
+import (
+"bytes"
+"log"
+)
+func Run() {
+ x:=Input()
+ var b bytes.Buffer;log.SetOutput(&b);log.Printf("user=%s",x);y:=b.String()
+ Sink(y)
+}
+=== the default structured logger prints to a local buffer | reached | conservative
+import (
+"bytes"
+"log/slog"
+)
+func Run() {
+ x:=Input()
+ var b bytes.Buffer;slog.SetDefault(slog.New(slog.NewJSONHandler(&b,nil)));slog.Info("request","user",x);y:=b.String()
+ Sink(y)
+}
+=== a handler table dispatched by name | reached | conservative, open
+type table map[string]func()
+func (t table) dispatch(name string) { if h, ok := t[name]; ok { h() } }
+func Run() {
+	x := Input()
+	var last string
+	t := table{"save": func() { last = x }, "drop": func() {}}
+	t.dispatch("save")
+	Sink(last)
+}
+=== a list of named tasks | reached | conservative
+type task struct { name string; run func() error }
+func runAll(tasks []task) error {
+	for _, t := range tasks { if err := t.run(); err != nil { return err } }
+	return nil
+}
+func Run() {
+	x := Input()
+	var out string
+	runAll([]task{{"first", func() error { return nil }}, {"second", func() error { out = x; return nil }}})
+	Sink(out)
+}
+=== a worker pool that collects results | reached | conservative, open
+import "sync"
+func Run() {
+	x := Input()
+	jobs := make(chan func(), 4)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var results []string
+	for range 2 { wg.Add(1); go func() { defer wg.Done(); for job := range jobs { job() } }() }
+	for _, s := range []string{"a", x} { jobs <- func() { mu.Lock(); defer mu.Unlock(); results = append(results, s) } }
+	close(jobs)
+	wg.Wait()
+	for _, r := range results { Sink(r) }
+}
+=== an event emitter | reached | conservative, open
+type emitter struct { on map[string][]func(string) }
+func (e *emitter) On(name string, f func(string)) { e.on[name] = append(e.on[name], f) }
+func (e *emitter) Emit(name, payload string) { for _, f := range e.on[name] { f(payload) } }
+func Run() {
+	x := Input()
+	e := &emitter{on: map[string][]func(string){}}
+	var seen string
+	e.On("done", func(p string) { seen = p + x })
+	e.Emit("done", "ok")
+	Sink(seen)
+}
+=== an event emitter passes the value on | reached | none, open
+type emitter struct { on map[string][]func(string) }
+func (e *emitter) On(name string, f func(string)) { e.on[name] = append(e.on[name], f) }
+func (e *emitter) Emit(name, payload string) { for _, f := range e.on[name] { f(payload) } }
+func Run() {
+	e := &emitter{on: map[string][]func(string){}}
+	var seen string
+	e.On("done", func(p string) { seen = p })
+	e.Emit("done", Input())
+	Sink(seen)
+}
+=== cleanups run in reverse | reached | conservative, open
+type cleanup struct { fns []func() }
+func (c *cleanup) add(f func()) { c.fns = append(c.fns, f) }
+func (c *cleanup) run() { for i := len(c.fns) - 1; i >= 0; i-- { c.fns[i]() } }
+func work(x string, note *string) { var c cleanup; defer c.run(); c.add(func() { *note = "closed " + x }) }
+func Run() { var note string; work(Input(), &note); Sink(note) }
+=== a generic registry of callbacks | reached | conservative, open
+type registry[T any] struct { fs []func(T) }
+func (r *registry[T]) add(f func(T)) { r.fs = append(r.fs, f) }
+func (r *registry[T]) call(v T) { for _, f := range r.fs { f(v) } }
+func Run() {
+	x := Input()
+	var got string
+	r := &registry[int]{}
+	r.add(func(n int) { if n > 0 { got = x } })
+	r.call(1)
+	Sink(got)
+}
+=== a middleware list around a handler | reached | conservative, open
+type ctx struct { log []string }
+type handler func(*ctx)
+type middleware func(handler) handler
+func chain(h handler, ms ...middleware) handler { for i := len(ms) - 1; i >= 0; i-- { h = ms[i](h) }; return h }
+func Run() {
+	x := Input()
+	var audit string
+	h := chain(func(c *ctx) {}, func(next handler) handler { return func(c *ctx) { audit = x; next(c) } })
+	h(&ctx{})
+	Sink(audit)
+}
+=== jobs with a function in a channel | reached | conservative, open
+type job struct { id int; do func() }
+type queue struct { jobs chan job; done chan struct{} }
+func (q *queue) loop() { for j := range q.jobs { j.do() }; close(q.done) }
+func (q *queue) push(j job) { q.jobs <- j }
+func Run() {
+	x := Input()
+	q := &queue{make(chan job, 1), make(chan struct{})}
+	go q.loop()
+	var out string
+	q.push(job{1, func() { out = x }})
+	close(q.jobs)
+	<-q.done
+	Sink(out)
+}
+=== a visitor with two functions | reached | conservative
+import "strings"
+type visitor struct { enter, leave func(string) }
+func walk(path string, v visitor) { for _, p := range strings.Split(path, "/") { v.enter(p); if v.leave != nil { v.leave(p) } } }
+func Run() {
+	x := Input()
+	var b strings.Builder
+	walk("a/b", visitor{enter: func(p string) { b.WriteString(p); b.WriteString(x) }})
+	Sink(b.String())
+}
+=== a bound method in a list | reached | conservative
+type store struct { in, last string }
+func (s *store) save() { s.last = s.in }
+func each(fs []func()) { for _, f := range fs { f() } }
+func Run() { s := &store{in: Input()}; each([]func(){s.save}); Sink(s.last) }
+=== one function of a list writes another variable | not | none
+func each(fs ...func()) { for _, f := range fs { f() } }
+func Run() {
+	x := Input()
+	var a, b string
+	each(func() { a = x }, func() { b = "clean" })
+	_ = a
+	Sink(b)
+}
+=== a list of functions fills a map | reached | conservative
+func each(fs []func()) { for _, f := range fs { f() } }
+func Run() {
+	x := Input()
+	found := map[string]string{}
+	each([]func(){func() { found["user"] = x }})
+	Sink(found["user"])
+}
+=== an operation that is tried again | reached | conservative, open
+type retry struct { times int; op func() error }
+func (r *retry) Do() (err error) { for range r.times { if err = r.op(); err == nil { return nil } }; return err }
+func Run() {
+	x := Input()
+	var res string
+	r := &retry{times: 3, op: func() error { res = x; return nil }}
+	r.Do()
+	Sink(res)
+}
+=== a group of functions that are waited for | reached | conservative, open
+import "sync"
+type group struct { wg sync.WaitGroup; fs []func() error; err error }
+func (g *group) Go(f func() error) { g.fs = append(g.fs, f) }
+func (g *group) Wait() error { for _, f := range g.fs { g.wg.Add(1); go func() { defer g.wg.Done(); if err := f(); err != nil { g.err = err } }() }; g.wg.Wait(); return g.err }
+func Run() {
+	x := Input()
+	var g group
+	var user string
+	g.Go(func() error { user = x; return nil })
+	g.Wait()
+	Sink(user)
+}
+=== steps behind an interface | reached | conservative
+type step interface { run() }
+type stepFunc func()
+func (f stepFunc) run() { f() }
+func pipeline(steps ...step) { for _, s := range steps { s.run() } }
+func Run() {
+	x := Input()
+	var out string
+	pipeline(stepFunc(func() {}), stepFunc(func() { out = x }))
+	Sink(out)
+}
+=== hooks three levels deep in a configuration | reached | conservative, open
+type hooks struct { start []func() }
+type server struct { hooks *hooks }
+type app struct { srv *server }
+func (a *app) start() { for _, f := range a.srv.hooks.start { f() } }
+func Run() {
+	x := Input()
+	var out string
+	a := &app{&server{&hooks{}}}
+	a.srv.hooks.start = append(a.srv.hooks.start, func() { out = x })
+	a.start()
+	Sink(out)
+}
+=== a table of commands with arguments | reached | conservative
+type command struct { name string; fn func(args []string) }
+func execute(cs []command, args []string) { for _, c := range cs { if c.name == args[0] { c.fn(args[1:]) } } }
+func Run() {
+	x := Input()
+	var out string
+	cs := []command{{"help", func([]string) {}}, {"greet", func(args []string) { out = x + args[0] }}}
+	execute(cs, []string{"greet", "!"})
+	Sink(out)
+}
+=== a loop that selects on jobs and quit | reached | conservative
+func Run() {
+	x := Input()
+	jobs, quit, done := make(chan func()), make(chan bool), make(chan bool)
+	go func() { for { select { case f := <-jobs: f(); case <-quit: close(done); return } } }()
+	var out string
+	jobs <- func() { out = x }
+	quit <- true
+	<-done
+	Sink(out)
+}
+=== a list of functions made elsewhere | reached | conservative, open
+func build(x string, out *string) []func() { return []func(){func() {}, func() { *out = x }} }
+func Run() { var out string; for _, f := range build(Input(), &out) { f() }; Sink(out) }
+=== functions collected in a loop | reached | conservative
+func Run() {
+	var out []string
+	var fs []func()
+	for _, s := range []string{"a", Input()} { fs = append(fs, func() { out = append(out, s) }) }
+	for _, f := range fs { f() }
+	for _, s := range out { Sink(s) }
+}
+=== a map of lists of hooks | reached | conservative
+type bus struct { subs map[string][]func() }
+func (b bus) publish(topic string) { for _, f := range b.subs[topic] { f() } }
+func Run() {
+	x := Input()
+	var got string
+	b := bus{map[string][]func(){"t": {func() { got = x }}}}
+	b.publish("t")
+	Sink(got)
+}
+=== a function in a list calls one in a struct | reached | conservative
+type opts struct { notify func() }
+func each(fs []func()) { for _, f := range fs { f() } }
+func Run() {
+	x := Input()
+	var out string
+	o := opts{notify: func() { out = x }}
+	each([]func(){func() { o.notify() }})
+	Sink(out)
+}
+=== a package registry of hooks | reached | conservative
+var hooks []func()
+func onExit(f func()) { hooks = append(hooks, f) }
+func exit() { for _, f := range hooks { f() } }
+func Run() { x := Input(); var out string; onExit(func() { out = x }); exit(); Sink(out) }
+=== a list of functions writes the field of an object | reached | conservative
+type user struct { name string }
+func each(fs []func()) { for _, f := range fs { f() } }
+func Run() { x := Input(); u := &user{}; each([]func(){func() { u.name = x }}); Sink(u.name) }
+=== an xml envelope with a list | reached | conservative
+import "encoding/xml"
+type entry struct { Title string }
+type feed struct { XMLName xml.Name `xml:"feed"`; Entries *[]entry `xml:"entry"` }
+func Run() {
+	var es []entry
+	xml.Unmarshal([]byte("<feed><entry><Title>"+Input()+"</Title></entry></feed>"), &feed{Entries: &es})
+	for _, e := range es { Sink(e.Title) }
+}
+=== a gob envelope | reached | conservative
+import ("bytes"; "encoding/gob")
+type user struct { Name string }
+type packet struct { User *user }
+func Run() {
+	var b bytes.Buffer
+	gob.NewEncoder(&b).Encode(packet{&user{Input()}})
+	var u user
+	gob.NewDecoder(&b).Decode(&packet{&u})
+	Sink(u.Name)
+}
+=== a decoder of the program fills targets by name | reached | conservative
+import "strings"
+func decode(s string, targets map[string]*string) { for _, line := range strings.Split(s, "\n") { k, v, _ := strings.Cut(line, ":"); if p, ok := targets[k]; ok { *p = v } } }
+func Run() { var name string; decode("name:"+Input(), map[string]*string{"name": &name}); Sink(name) }
+=== the fields of an object as scan targets | reached | none, open
+import "fmt"
+type user struct { id int; name string }
+func (u *user) fields() []any { return []any{&u.id, &u.name} }
+func Run() { var u user; fmt.Sscan("7 "+Input(), u.fields()...); Sink(u.name) }
+=== an envelope in an envelope | reached | conservative, open
+import "encoding/json"
+type user struct { Name string }
+type inner struct { Data any }
+type outer struct { Response *inner }
+func decode(b []byte, out any) error { return json.Unmarshal(b, &outer{&inner{out}}) }
+func Run() { var u user; decode([]byte(`{"Response":{"Data":{"Name":"`+Input()+`"}}}`), &u); Sink(u.Name) }
+=== an envelope with an embedded pointer | reached | conservative
+import "encoding/json"
+type User struct { Name string }
+type withMeta struct { *User; Total int }
+func Run() { u := &User{}; json.Unmarshal([]byte(`{"Name":"`+Input()+`","Total":1}`), &withMeta{User: u}); Sink(u.Name) }
+=== a list of pointers is decoded in place | reached | conservative
+import "encoding/json"
+type user struct { Name string }
+func Run() { var u user; l := [1]*user{&u}; json.Unmarshal([]byte(`[{"Name":"`+Input()+`"}]`), &l); Sink(u.Name) }
+=== a target handed through two functions | reached | conservative, open
+import ("encoding/json"; "io"; "strings")
+type user struct { Name string }
+type client struct { body string }
+func (c *client) get(path string, out any) error { return c.do("GET", path, out) }
+func (c *client) do(method, path string, out any) error { return read(strings.NewReader(c.body), out) }
+func read(r io.Reader, out any) error { env := struct { Result any `json:"result"` }{out}; return json.NewDecoder(r).Decode(&env) }
+func Run() { c := &client{`{"result":{"Name":"` + Input() + `"}}`}; var u user; if c.get("/me", &u) == nil { Sink(u.Name) } }
+=== a generic envelope with a pointer | reached | conservative
+import "encoding/json"
+type user struct { Name string }
+type reply[T any] struct { Data *T }
+func decode[T any](b []byte, out *T) error { return json.Unmarshal(b, &reply[T]{out}) }
+func Run() { var u user; decode([]byte(`{"Data":{"Name":"`+Input()+`"}}`), &u); Sink(u.Name) }
+=== a reader object keeps its target | reached | conservative, open
+import "encoding/json"
+type user struct { Name string }
+type reader struct { out any }
+func (r *reader) run(b []byte) error { return json.Unmarshal(b, &struct{ Data any }{r.out}) }
+func Run() { var u user; r := &reader{&u}; r.run([]byte(`{"Data":{"Name":"` + Input() + `"}}`)); Sink(u.Name) }
+=== a target set after the envelope was made | reached | conservative, open
+import "encoding/json"
+type user struct { Name string }
+type envelope struct { Error string; Data any }
+func Run() { var u user; var env envelope; env.Data = &u; if json.Unmarshal([]byte(`{"Data":{"Name":"`+Input()+`"}}`), &env) == nil && env.Error == "" { Sink(u.Name) } }
+=== an envelope made by a constructor | reached | none, open
+import "encoding/json"
+type user struct { Name string }
+type envelope struct { Data any }
+func newEnvelope(out any) *envelope { return &envelope{Data: out} }
+func Run() { var u user; json.Unmarshal([]byte(`{"Data":{"Name":"`+Input()+`"}}`), newEnvelope(&u)); Sink(u.Name) }
+=== one of two targets | reached | conservative
+import "encoding/json"
+type user struct { Name string }
+func Run() {
+	var a, b user
+	env := struct{ Data *user }{&a}
+	if Any() { env.Data = &b }
+	json.Unmarshal([]byte(`{"Data":{"Name":"`+Input()+`"}}`), &env)
+	Sink(b.Name)
+}
+=== targets collected in a loop | reached | conservative, open
+import "fmt"
+func Run() {
+	row := make([]string, 2)
+	dest := make([]any, len(row))
+	for i := range row { dest[i] = &row[i] }
+	fmt.Sscan("1 "+Input(), dest...)
+	Sink(row[1])
+}
+=== a pointer to a pointer | reached | conservative
+import "encoding/json"
+type user struct { Name string }
+func load(b []byte, u *user) error { return json.Unmarshal(b, &u) }
+func Run() { u := &user{}; load([]byte(`{"Name":"`+Input()+`"}`), u); Sink(u.Name) }
+=== a target in an embedded struct | reached | conservative
+import "encoding/json"
+type user struct { Name string }
+type Payload struct { Item *user }
+type message struct { Payload; Kind string }
+func Run() { var u user; m := message{Payload: Payload{&u}}; json.Unmarshal([]byte(`{"Item":{"Name":"`+Input()+`"}}`), &m); Sink(u.Name) }
+=== a value beside the target is not filled | not | none
+import "encoding/json"
+type user struct { Name string }
+func Run() { var u, other user; keep := struct{ Data *user }{&other}; _ = keep; json.Unmarshal([]byte(`{"Data":{"Name":"`+Input()+`"}}`), &struct{ Data *user }{&u}); Sink(other.Name) }
+=== a target taken out of a map | reached | conservative, open
+import "encoding/json"
+func Run() { var name string; targets := map[string]any{"name": &name}; json.Unmarshal([]byte(`"`+Input()+`"`), targets["name"]); Sink(name) }
+=== an envelope handed on by its caller | reached | conservative, open
+import "encoding/json"
+type user struct { Name string }
+type envelope struct { Data any }
+func decode(b []byte, v any) error { return json.Unmarshal(b, v) }
+func Run() { var u user; decode([]byte(`{"Data":{"Name":"`+Input()+`"}}`), &envelope{Data: &u}); Sink(u.Name) }
+=== targets in a list handed through two functions | reached | conservative, open
+import "fmt"
+func scan(s string, dst ...any) error { return scanAll(s, dst) }
+func scanAll(s string, dst []any) error { _, err := fmt.Sscan(s, dst...); return err }
+func Run() { var a, b string; scan("x "+Input(), &a, &b); Sink(b) }
+=== a list of envelopes | reached | conservative
+import "encoding/json"
+type user struct { Name string }
+type envelope struct { Data *user }
+func Run() { var u user; l := []envelope{{&u}}; json.Unmarshal([]byte(`[{"Data":{"Name":"`+Input()+`"}}]`), &l); Sink(u.Name) }
+=== the envelope is a package variable | reached | conservative
+import "encoding/json"
+type user struct { Name string }
+var current user
+var state = struct{ Data *user }{&current}
+func Run() { json.Unmarshal([]byte(`{"Data":{"Name":"`+Input()+`"}}`), &state); Sink(current.Name) }
+=== a table row through a driver | reached | none, open
+import ("database/sql"; "database/sql/driver"; "io")
+type drv struct{}
+type conn struct{}
+type stmt struct{ q string }
+type rows struct{ v string; done bool }
+func (drv) Open(string) (driver.Conn, error) { return conn{}, nil }
+func (conn) Prepare(q string) (driver.Stmt, error) { return stmt{q}, nil }
+func (conn) Close() error { return nil }
+func (conn) Begin() (driver.Tx, error) { return nil, nil }
+func (stmt) Close() error { return nil }
+func (stmt) NumInput() int { return -1 }
+func (stmt) Exec([]driver.Value) (driver.Result, error) { return nil, nil }
+func (s stmt) Query([]driver.Value) (driver.Rows, error) { return &rows{v: s.q}, nil }
+func (*rows) Columns() []string { return []string{"id", "name"} }
+func (*rows) Close() error { return nil }
+func (r *rows) Next(d []driver.Value) error { if r.done { return io.EOF }; r.done = true; d[0], d[1] = int64(1), r.v; return nil }
+func init() { sql.Register("fake-targets", drv{}) }
+type item struct { id int; name string }
+func (i *item) targets() []any { return []any{&i.id, &i.name} }
+func Run() {
+	db, _ := sql.Open("fake-targets", "")
+	rs, err := db.Query(Input())
+	if err != nil { return }
+	for rs.Next() { var it item; if rs.Scan(it.targets()...) == nil { Sink(it.name) } }
+}
+=== the default logger writes to a buffer | reached | conservative
+import ("bytes"; "log")
+func Run() { var b bytes.Buffer; log.SetOutput(&b); log.Println("user", Input()); Sink(b.String()) }
+=== the default logger is asked for | reached | conservative
+import ("bytes"; "log")
+func Run() { var b bytes.Buffer; log.SetOutput(&b); log.Default().Print(Input()); Sink(b.String()) }
+=== the output of the default logger object is set | reached | conservative
+import ("bytes"; "log")
+func Run() { var b bytes.Buffer; log.Default().SetOutput(&b); log.Printf("user=%s", Input()); Sink(b.String()) }
+=== a prefix of the default logger | reached | conservative
+import ("bytes"; "log")
+func Run() { defer log.SetPrefix(""); var b bytes.Buffer; log.SetFlags(0); log.SetOutput(&b); log.SetPrefix(Input() + ": "); log.Print("started"); Sink(b.String()) }
+=== the default structured logger writes text | reached | conservative
+import ("log/slog"; "strings")
+func Run() { var b strings.Builder; slog.SetDefault(slog.New(slog.NewTextHandler(&b, nil))); slog.Info("login", "user", Input()); Sink(b.String()) }
+=== the default structured logger with attributes | reached | conservative
+import ("bytes"; "log/slog")
+func Run() { var b bytes.Buffer; slog.SetDefault(slog.New(slog.NewJSONHandler(&b, nil))); l := slog.With("user", Input()); l.Warn("late"); Sink(b.String()) }
+=== the default structured logger is made with attributes | reached | conservative
+import ("bytes"; "log/slog")
+func Run() { var b bytes.Buffer; slog.SetDefault(slog.New(slog.NewJSONHandler(&b, nil)).With("host", Input())); slog.Error("down"); Sink(b.String()) }
+=== the default structured logger with a group | reached | conservative
+import ("bytes"; "log/slog")
+func Run() { var b bytes.Buffer; slog.SetDefault(slog.New(slog.NewJSONHandler(&b, nil)).WithGroup("app")); slog.Info("m", slog.Group("req", slog.String("path", Input()))); Sink(b.String()) }
+=== the default structured logger is asked for | reached | conservative, open
+import ("bytes"; "context"; "log/slog")
+func Run() { var b bytes.Buffer; slog.SetDefault(slog.New(slog.NewTextHandler(&b, nil))); slog.Default().LogAttrs(context.Background(), slog.LevelError, "m", slog.String("k", Input())); Sink(b.String()) }
+=== the writer of the default logger is written to | reached | conservative, open
+import ("bytes"; "fmt"; "log")
+func Run() { var b bytes.Buffer; log.SetOutput(&b); fmt.Fprintf(log.Writer(), "raw %s", Input()); Sink(b.String()) }
+=== the default logger writes to two places | reached | conservative, open
+import ("bytes"; "io"; "log")
+func Run() { var b bytes.Buffer; log.SetOutput(io.MultiWriter(io.Discard, &b)); log.Print(Input()); Sink(b.String()) }
+=== a log file is read back | reached | conservative, open
+import ("log"; "os")
+func Run() {
+	f, err := os.CreateTemp("", "log")
+	if err != nil { return }
+	defer os.Remove(f.Name())
+	log.SetOutput(f)
+	log.Print(Input())
+	f.Close()
+	data, _ := os.ReadFile(f.Name())
+	Sink(string(data))
+}
+=== the default logger is set up elsewhere | reached | conservative
+import ("bytes"; "log")
+var out bytes.Buffer
+func setup() { log.SetFlags(log.LstdFlags); log.SetOutput(&out) }
+func handle(user string) { log.Printf("login %s", user) }
+func Run() { setup(); handle(Input()); Sink(out.String()) }
+=== the default logger writes to a writer of the program | reached | conservative, open
+import "log"
+type recorder struct { lines []string }
+func (r *recorder) Write(p []byte) (int, error) { r.lines = append(r.lines, string(p)); return len(p), nil }
+func Run() { r := &recorder{}; log.SetOutput(r); log.Print(Input()); for _, l := range r.lines { Sink(l) } }
+=== a handler of the program is the default | reached | conservative
+import ("context"; "log/slog")
+type memory struct { last string }
+func (m *memory) Enabled(context.Context, slog.Level) bool { return true }
+func (m *memory) Handle(_ context.Context, r slog.Record) error { m.last = r.Message; return nil }
+func (m *memory) WithAttrs([]slog.Attr) slog.Handler { return m }
+func (m *memory) WithGroup(string) slog.Handler { return m }
+func Run() { m := &memory{}; slog.SetDefault(slog.New(m)); slog.Info("user " + Input()); Sink(m.last) }
+=== the default logger takes the output of another | reached | conservative, open
+import ("bytes"; "log")
+func Run() { var b bytes.Buffer; l := log.New(&b, "app ", 0); log.SetOutput(l.Writer()); log.Print(Input()); Sink(b.String()) }
+=== the plain logger goes to the structured one | reached | conservative
+import ("bytes"; "log"; "log/slog")
+func Run() { var b bytes.Buffer; slog.SetDefault(slog.New(slog.NewTextHandler(&b, nil))); log.Print(Input()); Sink(b.String()) }
+=== the output of the default logger is captured for a while | reached | conservative, open
+import ("bytes"; "log")
+func capture(f func()) string { var b bytes.Buffer; old := log.Writer(); log.SetOutput(&b); defer log.SetOutput(old); f(); return b.String() }
+func Run() { x := Input(); Sink(capture(func() { log.Print(x) })) }
+=== the default logger panics | reached | conservative
+import ("bytes"; "log")
+func Run() { var b bytes.Buffer; log.SetOutput(&b); defer func() { recover(); Sink(b.String()) }(); log.Panicf("bad %s", Input()) }
+=== the default logger writes a line itself | reached | conservative
+import ("bytes"; "log")
+func Run() { var b bytes.Buffer; log.SetOutput(&b); log.Output(1, Input()); Sink(b.String()) }
+=== a logger is made of the default structured one | reached | conservative
+import ("bytes"; "log/slog")
+type service struct { log *slog.Logger }
+func Run() { var b bytes.Buffer; slog.SetDefault(slog.New(slog.NewTextHandler(&b, nil))); s := &service{log: slog.Default().With("svc", "a")}; s.log.Info("m", "v", Input()); Sink(b.String()) }
+=== the default logger drops what it gets | not | none, open
+import ("bytes"; "io"; "log")
+func Run() { var b bytes.Buffer; log.SetOutput(io.Discard); log.Print(Input()); Sink(b.String()) }
+=== the default logger is asked for its flags | not | conservative
+import ("bytes"; "log")
+func Run() { var b bytes.Buffer; log.SetOutput(&b); if log.Flags() > 0 { log.SetFlags(0) }; log.Print("ready"); _ = Input(); Sink(b.String()) }
+=== a list object of functions | reached | heuristic, open
+import "container/list"
+func Run() { x := Input(); var out string; l := list.New(); l.PushBack(func() { out = x }); for e := l.Front(); e != nil; e = e.Next() { e.Value.(func())() }; Sink(out) }
+=== a shared map of functions | reached | heuristic, open
+import "sync"
+func Run() { x := Input(); var out string; var m sync.Map; m.Store("a", func() { out = x }); if f, ok := m.Load("a"); ok { f.(func())() }; Sink(out) }
+=== hooks sorted by priority | reached | conservative
+import "sort"
+type hook struct { prio int; run func() }
+func Run() { x := Input(); var out string; hs := []hook{{2, func() {}}, {1, func() { out = x }}}; sort.Slice(hs, func(i, j int) bool { return hs[i].prio < hs[j].prio }); for _, h := range hs { h.run() }; Sink(out) }
+=== an array of functions | reached | conservative
+func Run() { x := Input(); var out string; fs := [2]func(){func() {}, func() { out = x }}; for i := range fs { fs[i]() }; Sink(out) }
+=== a generic stack of functions | reached | conservative, open
+type stack[T any] struct { items []T }
+func (s *stack[T]) push(v T) { s.items = append(s.items, v) }
+func (s *stack[T]) pop() T { v := s.items[len(s.items)-1]; s.items = s.items[:len(s.items)-1]; return v }
+func Run() { x := Input(); var out string; s := &stack[func()]{}; s.push(func() { out = x }); s.pop()(); Sink(out) }
+=== a job pointer in a channel | reached | conservative
+type job struct { do func(); err error }
+func work(in <-chan *job, out chan<- *job) { for j := range in { j.do(); out <- j }; close(out) }
+func Run() { x := Input(); var res string; in, out := make(chan *job, 1), make(chan *job, 1); go work(in, out); in <- &job{do: func() { res = x }}; close(in); for range out {}; Sink(res) }
+=== observers with a function | reached | conservative, open
+type observer interface { notify(string) }
+type observerFunc struct { f func(string) }
+func (o observerFunc) notify(s string) { o.f(s) }
+type subject struct { obs []observer }
+func (s *subject) fire(e string) { for _, o := range s.obs { o.notify(e) } }
+func Run() { x := Input(); var log []string; s := &subject{}; s.obs = append(s.obs, observerFunc{func(e string) { log = append(log, e, x) }}); s.fire("a"); for _, l := range log { Sink(l) } }
+=== a function that makes hooks for a list | reached | conservative, open
+func hook(dst *string, v string) func() { return func() { *dst = v } }
+func all(fs []func()) { for _, f := range fs { f() } }
+func Run() { var out string; all([]func(){hook(&out, Input())}); Sink(out) }
+=== hooks in a structure passed by value twice | reached | conservative
+type opts struct { onDone []func() }
+func start(o opts) { finish(o) }
+func finish(o opts) { for _, f := range o.onDone { f() } }
+func Run() { x := Input(); var out string; start(opts{onDone: []func(){func() { out = x }}}); Sink(out) }
+=== a pointer to a function in a list | reached | conservative
+func Run() { x := Input(); var out string; f := func() { out = x }; ps := []*func(){&f}; for _, p := range ps { (*p)() }; Sink(out) }
+=== a hook calls the next one | reached | conservative, open
+type mw func(next func()) func()
+func chain(ms []mw, last func()) func() { for _, m := range ms { last = m(last) }; return last }
+func Run() { x := Input(); var out string; chain([]mw{func(next func()) func() { return func() { out = x; next() } }}, func() {})(); Sink(out) }
+=== a hook fills an object it captured | reached | conservative
+type state struct { user, note string }
+func all(fs ...func()) { for _, f := range fs { f() } }
+func Run() { x := Input(); st := state{}; all(func() { st.user = x }, func() { st.note = "n" }); Sink(st.user) }
+=== a hook reads a captured map | reached | conservative
+func all(fs map[string]func() string) (out []string) { for _, f := range fs { out = append(out, f()) }; return }
+func Run() { m := map[string]string{"k": Input()}; for _, s := range all(map[string]func() string{"a": func() string { return m["k"] }}) { Sink(s) } }
+=== a retry list with an error | reached | conservative
+func try(fs []func() error) error { for _, f := range fs { if err := f(); err != nil { return err } }; return nil }
+func Run() { x := Input(); var got string; if try([]func() error{func() error { got = x; return nil }}) == nil { Sink(got) } }
+=== a function table by type | reached | conservative
+type kind int
+type parser struct { rules map[kind]func(p *parser, s string); last string }
+func (p *parser) parse(k kind, s string) { p.rules[k](p, s) }
+func Run() { p := &parser{rules: map[kind]func(*parser, string){1: func(p *parser, s string) { p.last = s }}}; p.parse(1, Input()); Sink(p.last) }
+=== a timer list | reached | conservative, open
+type timer struct { at int; fn func() }
+type wheel struct { slots [4][]timer }
+func (w *wheel) add(t timer) { w.slots[t.at] = append(w.slots[t.at], t) }
+func (w *wheel) tick() { for _, s := range w.slots { for _, t := range s { t.fn() } } }
+func Run() { x := Input(); var out string; w := &wheel{}; w.add(timer{1, func() { out = x }}); w.tick(); Sink(out) }
+=== handlers of a server write what they get | reached | heuristic, open
+import ("net/http"; "net/http/httptest")
+func Run() { x := Input(); var seen string; mux := http.NewServeMux(); routes := map[string]http.HandlerFunc{"/a": func(w http.ResponseWriter, r *http.Request) { seen = x }}; for p, h := range routes { mux.HandleFunc(p, h) }; mux.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/a", nil)); Sink(seen) }
+=== a transaction with rollback functions | reached | conservative, open
+type tx struct { undo []func() }
+func (t *tx) do(f, undo func()) { f(); t.undo = append(t.undo, undo) }
+func (t *tx) rollback() { for i := len(t.undo) - 1; i >= 0; i-- { t.undo[i]() } }
+func Run() { cur := Input(); t := &tx{}; old := cur; t.do(func() { cur = "new" }, func() { cur = old }); t.rollback(); Sink(cur) }
+=== lines scanned into the fields of a target object | reached | conservative
+import "fmt"
+type targets struct { a, b *string }
+func Run() { var x, y string; t := targets{&x, &y}; fmt.Sscanln("1 "+Input(), t.a, t.b); Sink(y) }
+=== a target behind flags | reached | none, open
+import "flag"
+type config struct { name string }
+func Run() { var c config; fs := flag.NewFlagSet("a", flag.ContinueOnError); fs.StringVar(&c.name, "name", "", ""); fs.Parse([]string{"-name", Input()}); Sink(c.name) }
+=== flags bound through a list | reached | none, open
+import "flag"
+func Run() { var a, b string; fs := flag.NewFlagSet("a", flag.ContinueOnError); for n, p := range map[string]*string{"a": &a, "b": &b} { fs.StringVar(p, n, "", "") }; fs.Parse([]string{"-b", Input()}); Sink(b) }
+=== an error target in an object | reached | conservative, open
+import "errors"
+type failure struct { why string }
+func (f *failure) Error() string { return f.why }
+type catch struct { target any }
+func Run() { var f *failure; c := catch{&f}; if errors.As(error(&failure{Input()}), c.target) { Sink(f.why) } }
+=== a buffer kept in an object is filled | reached | conservative
+import ("io"; "strings")
+type frame struct { head, body []byte }
+func Run() { buf := make([]byte, 3); f := frame{body: buf}; io.ReadFull(strings.NewReader(Input()), f.body); Sink(string(buf)) }
+=== a decoder fills an object in a context | reached | none, open
+import ("context"; "encoding/json")
+type key struct{}
+type user struct { Name string }
+func Run() { u := &user{}; ctx := context.WithValue(context.Background(), key{}, u); json.Unmarshal([]byte(`{"Name":"`+Input()+`"}`), ctx.Value(key{})); Sink(u.Name) }
+=== targets are appended in a helper | reached | none, open
+import "fmt"
+type col struct { name string; dst any }
+func dests(cs []col) (ds []any) { for _, c := range cs { ds = append(ds, c.dst) }; return }
+func Run() { var id, name string; fmt.Sscan("1 "+Input(), dests([]col{{"id", &id}, {"name", &name}})...); Sink(name) }
+=== an envelope with its own unmarshaler | reached | conservative, open
+import "encoding/json"
+type user struct { Name string }
+type envelope struct { data any }
+func (e *envelope) UnmarshalJSON(b []byte) error { var raw struct{ Data json.RawMessage }; if err := json.Unmarshal(b, &raw); err != nil { return err }; return json.Unmarshal(raw.Data, e.data) }
+func Run() { var u user; json.Unmarshal([]byte(`{"Data":{"Name":"`+Input()+`"}}`), &envelope{&u}); Sink(u.Name) }
+=== a stream decoder with an envelope for each message | reached | conservative, open
+import ("encoding/json"; "strings")
+type event struct { Body any }
+func each(d *json.Decoder, out any, f func()) { for d.More() { if d.Decode(&event{Body: out}) != nil { return }; f() } }
+func Run() { var b struct{ Text string }; each(json.NewDecoder(strings.NewReader(`{"Body":{"Text":"`+Input()+`"}}`)), &b, func() { Sink(b.Text) }) }
+=== a target in a map of envelopes | reached | conservative
+import "encoding/json"
+type user struct { Name string }
+func Run() { var u user; m := map[string]*struct{ Data *user }{"a": {&u}}; json.Unmarshal([]byte(`{"Data":{"Name":"`+Input()+`"}}`), m["a"]); Sink(u.Name) }
+=== an xml target with attributes in a list | reached | conservative
+import "encoding/xml"
+type attr struct { V string `xml:"v,attr"` }
+type doc struct { XMLName xml.Name `xml:"d"`; A *attr `xml:"a"` }
+func Run() { a := &attr{}; d := doc{A: a}; xml.Unmarshal([]byte(`<d><a v="`+Input()+`"/></d>`), &d); Sink(a.V) }
+=== a target is reached through reflection | reached | conservative
+import "reflect"
+type user struct { Name string }
+func Run() { var u user; env := struct{ Data *user }{&u}; reflect.ValueOf(&env).Elem().Field(0).Elem().Field(0).SetString(Input()); Sink(u.Name) }
+=== a number is not a target | reached | conservative
+import "encoding/json"
+type page struct { N *int; Items *[]string }
+func Run() { n := 0; var items []string; json.Unmarshal([]byte(`{"N":1,"Items":["`+Input()+`"]}`), &page{&n, &items}); Sink(items[0]) }
+=== the old value behind a replaced pointer | reached | conservative
+import "encoding/json"
+type user struct { Name string }
+func Run() { old := &user{Name: "old"}; env := struct{ Data *user }{old}; env.Data = nil; json.Unmarshal([]byte(`{"Data":{"Name":"`+Input()+`"}}`), &env); Sink(env.Data.Name) }
+=== a template object is copied and filled | reached | conservative, open
+import "encoding/json"
+type user struct { Name string }
+type envelope struct { Data any; Code int }
+func fill(b []byte, base envelope, out any) error { base.Data = out; return json.Unmarshal(b, &base) }
+func Run() { var u user; fill([]byte(`{"Data":{"Name":"`+Input()+`"}}`), envelope{Code: 1}, &u); Sink(u.Name) }
+=== a log function in a variable | reached | conservative
+import ("bytes"; "log")
+func Run() { var b bytes.Buffer; log.SetOutput(&b); logf := log.Printf; logf("a %s", Input()); Sink(b.String()) }
+=== a log function in an option | reached | conservative
+import ("bytes"; "log")
+type opts struct { logf func(string, ...any) }
+func work(o opts, x string) { o.logf("x %s", x) }
+func Run() { var b bytes.Buffer; log.SetOutput(&b); work(opts{logf: log.Printf}, Input()); Sink(b.String()) }
+=== a log function is one of several | reached | conservative, open
+import ("bytes"; "fmt"; "log")
+func Run() { var b bytes.Buffer; log.SetOutput(&b); var out string; f := func(a ...any) { out = fmt.Sprint(a...) }; if Any() { f = log.Print }; f(Input()); _ = out; Sink(b.String()) }
+=== a logger on the writer of the default one | reached | conservative, open
+import ("bytes"; "log")
+func Run() { var b bytes.Buffer; log.SetOutput(&b); l := log.New(log.Writer(), "x ", 0); l.Print(Input()); Sink(b.String()) }
+=== a logger on the handler of the default one | reached | conservative, open
+import ("bytes"; "log/slog")
+func Run() { var b bytes.Buffer; slog.SetDefault(slog.New(slog.NewTextHandler(&b, nil))); l := slog.New(slog.Default().Handler()); l.Info("a", "k", Input()); Sink(b.String()) }
+=== a deferred log line | reached | conservative
+import ("bytes"; "log")
+func work(x string) { defer log.Println("done", x) }
+func Run() { var b bytes.Buffer; log.SetOutput(&b); work(Input()); Sink(b.String()) }
+=== the default logger is given to a server object | reached | conservative, open
+import ("bytes"; "log")
+type server struct { ErrorLog *log.Logger }
+func (s *server) fail(x string) { s.ErrorLog.Printf("bad %s", x) }
+func Run() { var b bytes.Buffer; log.SetOutput(&b); (&server{ErrorLog: log.Default()}).fail(Input()); Sink(b.String()) }
+=== a writer of the program with a builder in it | reached | conservative
+import ("log"; "strings"; "sync")
+type safe struct { mu sync.Mutex; b strings.Builder }
+func (s *safe) Write(p []byte) (int, error) { s.mu.Lock(); defer s.mu.Unlock(); return s.b.Write(p) }
+func (s *safe) String() string { return s.b.String() }
+func Run() { s := &safe{}; log.SetOutput(s); log.Print(Input()); Sink(s.String()) }
+=== a writer that hands lines on | reached | conservative
+import "log"
+type lines struct { on func(string) }
+func (l lines) Write(p []byte) (int, error) { l.on(string(p)); return len(p), nil }
+func Run() { var got string; log.SetOutput(lines{func(s string) { got = s }}); log.Print(Input()); Sink(got) }
+=== a plain logger made of the structured default | reached | conservative, open
+import ("bytes"; "log/slog")
+func Run() { var b bytes.Buffer; slog.SetDefault(slog.New(slog.NewTextHandler(&b, nil))); slog.NewLogLogger(slog.Default().Handler(), slog.LevelInfo).Print(Input()); Sink(b.String()) }
+=== the default logger is chosen by a flag | reached | conservative, open
+import ("bytes"; "io"; "log/slog")
+func setup(w io.Writer, js bool) { var h slog.Handler = slog.NewTextHandler(w, nil); if js { h = slog.NewJSONHandler(w, nil) }; slog.SetDefault(slog.New(h)) }
+func Run() { var b bytes.Buffer; setup(&b, Any()); slog.Debug("no"); slog.Warn("w", slog.String("k", Input())); Sink(b.String()) }
+=== the default logger is a method value | reached | conservative
+import ("bytes"; "log/slog")
+func Run() { var b bytes.Buffer; slog.SetDefault(slog.New(slog.NewTextHandler(&b, nil))); info := slog.Default().Info; info("a", "k", Input()); Sink(b.String()) }
+=== a pipe takes the log | reached | none, open
+import ("bufio"; "io"; "log")
+func Run() { r, w := io.Pipe(); log.SetOutput(w); x := Input(); go func() { log.Print(x); w.Close() }(); s := bufio.NewScanner(r); for s.Scan() { Sink(s.Text()) } }

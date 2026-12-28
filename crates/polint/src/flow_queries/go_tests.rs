@@ -336,3 +336,36 @@ fn a_scan_of_two_languages_answers_for_each_as_a_scan_of_it_alone() {
         [go_alone.unknowns, ts_alone.unknowns].concat()
     );
 }
+
+/// A log line ends in the log, unless the program sets where the log goes to something of
+/// its own. One that does not gets no unknown for its log.
+#[test]
+fn a_log_is_followed_only_where_the_program_redirects_it() {
+    let answer = |setup: &str| {
+        let root = tempfile::tempdir().expect("a directory");
+        write(root.path(), "go.mod", "module example.com/app\n\ngo 1.23\n");
+        let text = format!(
+            "package app\n\nimport (\n\t\"bytes\"\n\t\"io\"\n\t\"log\"\n\t\"log/slog\"\n\t\"os\"\n)\n\n\
+             var _, _ = io.Discard, os.Stderr\n\n\
+             func run() {{\n\tvar b bytes.Buffer\n\t{setup}\n\tx := input()\n\
+             \tlog.Print(x)\n\tslog.Info(\"m\", \"k\", x)\n\tsink(b.String())\n}}\n\n\
+             func input() string {{ return \"a\" }}\n\nfunc sink(string) {{}}\n"
+        );
+        write(root.path(), "app.go", &text);
+        let db = analyze(root.path());
+        let loaded = crate::go::semantic::process::typed_frontend_loaded_for_tests(&db);
+        let spec = FlowSpec::new()
+            .source(FlowSource::call_result("input"))
+            .sink(FlowSink::call("sink"));
+        loaded.then(|| summary(&crate::flow_queries::flows(&db, &spec)))
+    };
+    let Some(alone) = answer("log.SetFlags(0)") else {
+        eprintln!("skipping: the typed Go frontend loaded no package here");
+        return;
+    };
+    assert_eq!(alone, "none");
+    assert_eq!(answer("log.SetOutput(os.Stderr)").as_deref(), Some("none"));
+    assert_eq!(answer("log.SetOutput(&b)").as_deref(), Some("conservative"));
+    let structured = "slog.SetDefault(slog.New(slog.NewTextHandler(&b, nil)))";
+    assert_eq!(answer(structured).as_deref(), Some("conservative"));
+}
