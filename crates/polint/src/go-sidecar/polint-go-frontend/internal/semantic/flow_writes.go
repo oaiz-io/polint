@@ -114,8 +114,8 @@ func (k *keepers) madeOf(fn *ssa.Function, params uint64) map[ssa.Value]bool {
 				case ssa.CallInstruction:
 					if k.fillsArguments(fn, instr, made) {
 						for _, arg := range instr.Common().Args {
-							if _, ok := arg.Type().Underlying().(*types.Pointer); ok {
-								mark(arg)
+							if _, ok := unboxed(arg).Type().Underlying().(*types.Pointer); ok {
+								mark(unboxed(arg))
 							}
 						}
 					}
@@ -137,6 +137,14 @@ func (k *keepers) madeOf(fn *ssa.Function, params uint64) map[ssa.Value]bool {
 		}
 	}
 	return made
+}
+
+// unboxed is what a value was before it was made into an interface (`json.Unmarshal(b, &x)`).
+func unboxed(value ssa.Value) ssa.Value {
+	if boxed, ok := beforeAny(value).(*ssa.MakeInterface); ok {
+		return boxed.X
+	}
+	return value
 }
 
 // carries says whether a value can hold more than a number or a yes and no, which are
@@ -178,7 +186,7 @@ func (k *keepers) read(call keptCall) *kept {
 		if !object[value] && !given[value] {
 			return
 		}
-		switch memoryOf(where, call, 0) {
+		switch memoryOf(where, call, make(map[ssa.Value]bool)) {
 		case memoryOfCall:
 		case memoryGiven:
 			found.fills = true
@@ -240,7 +248,10 @@ func (k *keepers) call(fn *ssa.Function, call ssa.CallInstruction, found *kept, 
 	inside := keptCall{}
 	for i, arg := range args {
 		if i > 63 {
-			break
+			// It has no bit, so what is done with it is not known.
+			found.stays = found.stays || given[arg]
+			found.leaves = found.leaves || object[arg]
+			continue
 		}
 		if object[arg] {
 			inside.object |= 1 << i
@@ -262,6 +273,7 @@ func (k *keepers) call(fn *ssa.Function, call ssa.CallInstruction, found *kept, 
 		return
 	}
 	for i, holder := range args {
+		holder = unboxed(holder)
 		switch typ := holder.Type().Underlying().(type) {
 		case *types.Pointer, *types.Map, *types.Chan:
 		case *types.Interface:
@@ -290,13 +302,13 @@ const (
 	memoryElsewhere
 )
 
-// maxPhiDepth bounds the search through the values a loop goes round with.
-const maxPhiDepth = 16
-
-func memoryOf(value ssa.Value, call keptCall, depth int) memoryOwner {
-	if depth > maxTypeDepth {
-		return memoryElsewhere
+// memoryOf says whose memory a value refers to. `seen` has the values on the way to it: one
+// that a loop comes back to adds nothing to what its other sources say.
+func memoryOf(value ssa.Value, call keptCall, seen map[ssa.Value]bool) memoryOwner {
+	if seen[value] {
+		return memoryOfCall
 	}
+	seen[value] = true
 	switch value := value.(type) {
 	case *ssa.Alloc, *ssa.MakeMap, *ssa.MakeSlice, *ssa.MakeChan, *ssa.Const:
 		return memoryOfCall
@@ -317,38 +329,35 @@ func memoryOf(value ssa.Value, call keptCall, depth int) memoryOwner {
 		}
 	case *ssa.UnOp:
 		// What is read from an own variable can be of any other object.
-		if owner := memoryOf(value.X, call, depth+1); owner != memoryOfCall {
+		if owner := memoryOf(value.X, call, seen); owner != memoryOfCall {
 			return owner
 		}
 	case *ssa.FieldAddr:
-		return memoryOf(value.X, call, depth+1)
+		return memoryOf(value.X, call, seen)
 	case *ssa.Field:
-		return memoryOf(value.X, call, depth+1)
+		return memoryOf(value.X, call, seen)
 	case *ssa.IndexAddr:
-		return memoryOf(value.X, call, depth+1)
+		return memoryOf(value.X, call, seen)
 	case *ssa.Slice:
-		return memoryOf(value.X, call, depth+1)
+		return memoryOf(value.X, call, seen)
 	case *ssa.ChangeType:
-		return memoryOf(value.X, call, depth+1)
+		return memoryOf(value.X, call, seen)
 	case *ssa.ChangeInterface:
-		return memoryOf(value.X, call, depth+1)
+		return memoryOf(value.X, call, seen)
 	case *ssa.MakeInterface:
-		return memoryOf(value.X, call, depth+1)
+		return memoryOf(value.X, call, seen)
 	case *ssa.Convert:
-		return memoryOf(value.X, call, depth+1)
+		return memoryOf(value.X, call, seen)
 	case *ssa.Phi:
-		if depth > maxPhiDepth {
-			return memoryOfCall // One of its own edges came back to it.
-		}
 		most := memoryOfCall
 		for _, edge := range value.Edges {
-			most = max(most, memoryOf(edge, call, depth+4))
+			most = max(most, memoryOf(edge, call, seen))
 		}
 		return most
 	case *ssa.Call:
 		// An append makes its list longer.
 		if builtin, ok := value.Call.Value.(*ssa.Builtin); ok && builtin.Name() == "append" {
-			return memoryOf(value.Call.Args[0], call, depth+1)
+			return memoryOf(value.Call.Args[0], call, seen)
 		}
 	}
 	return memoryElsewhere

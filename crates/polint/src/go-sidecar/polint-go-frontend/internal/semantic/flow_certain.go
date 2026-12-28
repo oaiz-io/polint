@@ -31,6 +31,8 @@ type certainMoves struct {
 	// shortened are the types of the elements of lists that can be shorter than their
 	// array: an append then writes over an element that another list can still see.
 	shortened typeutil.Map
+	// unread says that a type was too deep to look through, so any field can change.
+	unread bool
 }
 
 // maxTypeDepth stops at a generic type that holds ever larger instances of itself.
@@ -254,7 +256,7 @@ func (c *certainMoves) changeArguments(call ssa.CallInstruction) {
 
 // canChange says whether a field can get another value after its object is made.
 func (c *certainMoves) canChange(field *types.Var) bool {
-	return c.changed[field] || field.Pkg() == nil || !hasSource(c.prog, field.Pkg())
+	return c.unread || c.changed[field] || field.Pkg() == nil || !hasSource(c.prog, field.Pkg())
 }
 
 func (c *certainMoves) changePlace(address ssa.Value) {
@@ -276,7 +278,11 @@ func (c *certainMoves) changeBehind(typ types.Type, behind bool, depth int) {
 	if behind {
 		handed = &c.handed[1]
 	}
-	if depth > maxTypeDepth || handed.At(typ) != nil {
+	if depth > maxTypeDepth {
+		c.unread = true
+		return
+	}
+	if handed.At(typ) != nil {
 		return
 	}
 	handed.Set(typ, true)

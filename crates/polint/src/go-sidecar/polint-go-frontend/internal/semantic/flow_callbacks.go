@@ -287,44 +287,64 @@ func (l *libraryCallers) holdsObject(value ssa.Value) bool {
 	} else if given, ok := typ.Underlying().(*types.Interface); ok {
 		return given.NumMethods() == 0
 	}
-	return l.hidden(typ, true, 0)
+	return l.hidden(typ, true)
 }
 
-func (l *libraryCallers) hidden(typ types.Type, outer bool, depth int) bool {
-	if depth > maxTypeDepth {
-		return true
+// hidden says whether such an object can be found in a value of a type, at any depth.
+// `outer` is the type of the value itself, whose own methods the call shows.
+func (l *libraryCallers) hidden(typ types.Type, outer bool) bool {
+	type part struct {
+		typ   types.Type
+		outer bool
+		depth int
 	}
-	if known, ok := l.hides.At(typ).(bool); ok && !outer {
-		return known
-	}
-	if !outer {
-		// What a type holds of its own kind adds nothing.
-		l.hides.Set(typ, false)
-	}
+	var seen [2]typeutil.Map
 	hides := false
-	if named, ok := types.Unalias(typ).(*types.Named); ok {
-		if !l.isProgram(named) {
-			// What the program put into its fields is called where it is given.
-			return !outer && len(l.libraryFields(typ)) > 0
+	work := []part{{typ: typ, outer: outer}}
+	for len(work) > 0 && !hides {
+		next := work[len(work)-1]
+		work = work[:len(work)-1]
+		visited := &seen[0]
+		if next.outer {
+			visited = &seen[1]
 		}
-		if !outer {
-			hides = l.hasLibraryMethod(typ) || l.hasLibraryMethod(types.NewPointer(typ))
+		if visited.Set(next.typ, true) != nil {
+			continue
 		}
-	}
-	switch typ := typ.Underlying().(type) {
-	case *types.Interface:
-		hides = true
-	case *types.Pointer:
-		hides = hides || l.hidden(typ.Elem(), outer, depth+1)
-	case *types.Slice:
-		hides = hides || l.hidden(typ.Elem(), false, depth+1)
-	case *types.Array:
-		hides = hides || l.hidden(typ.Elem(), false, depth+1)
-	case *types.Map:
-		hides = hides || l.hidden(typ.Key(), false, depth+1) || l.hidden(typ.Elem(), false, depth+1)
-	case *types.Struct:
-		for i := 0; i < typ.NumFields() && !hides; i++ {
-			hides = l.hidden(typ.Field(i).Type(), false, depth+1)
+		if next.depth > maxTypeDepth {
+			hides = true
+			continue
+		}
+		if known, ok := l.hides.At(next.typ).(bool); ok && !next.outer {
+			hides = known
+			continue
+		}
+		if named, ok := types.Unalias(next.typ).(*types.Named); ok {
+			if !l.isProgram(named) {
+				// What the program put into its fields is called where it is given.
+				hides = !next.outer && len(l.libraryFields(next.typ)) > 0
+				continue
+			}
+			if !next.outer && (l.hasLibraryMethod(next.typ) || l.hasLibraryMethod(types.NewPointer(next.typ))) {
+				hides = true
+				continue
+			}
+		}
+		switch inside := next.typ.Underlying().(type) {
+		case *types.Interface:
+			hides = true
+		case *types.Pointer:
+			work = append(work, part{inside.Elem(), next.outer, next.depth + 1})
+		case *types.Slice:
+			work = append(work, part{inside.Elem(), false, next.depth + 1})
+		case *types.Array:
+			work = append(work, part{inside.Elem(), false, next.depth + 1})
+		case *types.Map:
+			work = append(work, part{inside.Key(), false, next.depth + 1}, part{inside.Elem(), false, next.depth + 1})
+		case *types.Struct:
+			for i := range inside.NumFields() {
+				work = append(work, part{inside.Field(i).Type(), false, next.depth + 1})
+			}
 		}
 	}
 	if !outer {
@@ -686,7 +706,7 @@ func (b *flowBuilder) libraryCalls(call ssa.CallInstruction, values []ssa.Value,
 				if kinds[kind] {
 					continue
 				}
-				if len(kinds) > maxHeldFunctions {
+				if len(kinds) >= maxHeldFunctions {
 					more = true
 					if isFunction(value.Type()) {
 						for _, name := range b.library.held.functions(value).names {

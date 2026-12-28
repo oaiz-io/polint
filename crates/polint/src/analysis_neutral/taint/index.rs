@@ -394,7 +394,9 @@ impl BodyIndex {
         let value = |path: &Path| matches!(path.steps(), [] | [Step::Settled]);
         // The returned objects first, and then what is stored below them.
         let mut below = Vec::new();
-        for kept in [Returned::Shared, Returned::NewOutside] {
+        // What is not known to be new at any depth can be reached another way.
+        let mut kept = Returned::Shared;
+        while !work.is_empty() {
             while let Some(slot) = work.pop() {
                 let at = slot as usize;
                 if function.unsure.text.contains(&slot) || !seen.insert(slot) {
@@ -437,6 +439,7 @@ impl BodyIndex {
                 below.extend(stores.iter().map(|edge| edge.src));
             }
             work = std::mem::take(&mut below);
+            kept = Returned::NewOutside;
         }
         Returned::New
     }

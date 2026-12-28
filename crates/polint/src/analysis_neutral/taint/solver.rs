@@ -2455,7 +2455,13 @@ impl<'p> Solver<'p> {
         (target, at): (FnId, u16),
         value: &[Step],
     ) {
-        if self.tracing || target == NO_BODY {
+        if self.tracing {
+            return;
+        }
+        let line = self.program.function(id).stmts[edge.stmt as usize].pos.line;
+        if target == NO_BODY {
+            // What it does with the variable is not known.
+            self.frames[frame].lose(SHARED_OBJECT, line);
             return;
         }
         let shared = &self.index.shared_objects;
@@ -2466,7 +2472,6 @@ impl<'p> Solver<'p> {
             || !body.returns[slot].is_empty()
             || !body.by_src[slot].is_empty();
         if elsewhere && params > 0 && shared.stores_below(target, params + at, value) {
-            let line = self.program.function(id).stmts[edge.stmt as usize].pos.line;
             self.frames[frame].lose(SHARED_OBJECT, line);
         }
     }

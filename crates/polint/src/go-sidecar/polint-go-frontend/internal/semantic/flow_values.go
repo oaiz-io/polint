@@ -231,9 +231,7 @@ func (s *heldSearch) visit(value ssa.Value) {
 	case *ssa.UnOp:
 		s.address(value.X, value.Type())
 	case *ssa.Field:
-		if field := fieldVariable(value.X.Type(), value.Field); field != nil {
-			s.field(field, value.Type())
-		}
+		s.field(fieldVariable(value.X.Type(), value.Field), value.Type())
 	case *ssa.Index, *ssa.Lookup:
 		s.stored(&s.h.elements, value.Type())
 	case *ssa.TypeAssert:
@@ -260,6 +258,10 @@ func (s *heldSearch) stored(where *typeutil.Map, typ types.Type) {
 // field follows what a field can have. The library can fill one of its own types, and
 // a field of a struct that is converted has another name too.
 func (s *heldSearch) field(field *types.Var, typ types.Type) {
+	if field == nil {
+		s.known = false
+		return
+	}
 	s.add(s.h.fields[field]...)
 	if s.h.handed[field] {
 		s.stored(&s.h.elements, typ)
@@ -347,9 +349,7 @@ func (s *heldSearch) address(address ssa.Value, typ types.Type) {
 		seen[address] = true
 		switch address := address.(type) {
 		case *ssa.FieldAddr:
-			if field := fieldVariable(address.X.Type(), address.Field); field != nil {
-				s.field(field, typ)
-			}
+			s.field(fieldVariable(address.X.Type(), address.Field), typ)
 		case *ssa.Global:
 			s.add(s.h.globals[address]...)
 			if s.h.handed[address] {
@@ -382,6 +382,15 @@ func (s *heldSearch) address(address ssa.Value, typ types.Type) {
 							}
 						}
 					case *ssa.UnOp, *ssa.DebugRef:
+					case ssa.CallInstruction:
+						s.stored(&s.h.elements, typ)
+						if callee := instr.Common().StaticCallee(); callee == nil || !hasBody(callee) {
+							s.known = false
+						}
+					case *ssa.MakeInterface:
+						// Reflection can store something there.
+						s.stored(&s.h.elements, typ)
+						s.known = false
 					default:
 						s.stored(&s.h.elements, typ)
 					}
