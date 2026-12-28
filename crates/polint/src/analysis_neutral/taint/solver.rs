@@ -2181,6 +2181,7 @@ impl<'p> Solver<'p> {
                 if added {
                     work.push_back(fact);
                 }
+                self.keep_captured_write(frame, fact, origin, added);
                 if let Some((line, stmt)) = written {
                     self.report_write(frame, function_id, fact, stmt, line);
                     if added {
@@ -2195,6 +2196,34 @@ impl<'p> Solver<'p> {
             }
         }
         self.report_covered(frame, covered);
+    }
+
+    /// Notes a write to a captured variable that the body loses sight of: where all of the
+    /// function is tracked already, and where the path to it is cut.
+    fn keep_captured_write(&mut self, frame: usize, fact: Fact, origin: Origin, added: bool) {
+        let k = self.query.k;
+        let (Origin::CallReturn { from, stmt } | Origin::Move { from, stmt }) = origin else {
+            return;
+        };
+        let write = match captured_write(&fact.path, k) {
+            Some(write) => Some(write).filter(|_| !added),
+            // Where the closure is made, the variable is the body's own.
+            None => {
+                let function = self.program.function(self.frames[frame].function);
+                let kind = &function.stmts[stmt as usize].kind;
+                let cut = matches!(origin, Origin::Move { .. })
+                    && !matches!(kind, StmtKind::Closure { .. });
+                captured_write(&from.path, k).filter(|_| cut)
+            }
+        };
+        let frame = &mut self.frames[frame];
+        if let Some(write) = write
+            && !frame.facts.contains(&fact)
+            && let btree_map::Entry::Vacant(new) = frame.captured_writes.entry(write)
+        {
+            new.insert(from);
+            frame.undelivered.push(write);
+        }
     }
 
     /// Whether a slot has a fact already, as it is or, since anything can be
@@ -3137,7 +3166,9 @@ impl<'p> Solver<'p> {
                 if keeps {
                     self.frames[traced].kept.insert(fact);
                 }
-                if keeps || !self.holds(traced, fact) {
+                // What a closure wrote was followed, also where a wider fact covers it.
+                let captured = matches!(origin, Origin::Captured { .. });
+                if keeps || captured || !self.holds(traced, fact) {
                     self.frames[traced].facts.insert(fact);
                     if let Some(origins) = self.frames[traced].origins.as_mut() {
                         origins.insert(fact, (origin, depth));
