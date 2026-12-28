@@ -381,9 +381,7 @@ A library function that is given a value of any type to fill (`json.Unmarshal(da
 `reply.Data` points to. That object is found where it is stored by any name of the reply
 that the function, its helpers and its closures use. Where the reply is put into another
 object, comes out of a library container, was made by another function, or is given to
-reflection that stores something, the answer says that a write was not followed. Nothing
-is reported for a type behind which the program never stores an object that it also
-reaches in another way.
+reflection that stores something, the answer says that a write was not followed.
 
 What a library function is given can be called by it: a function, or a method of an
 object (`fmt.Fprintf` calls the `Write` of its writer). The value is followed there
@@ -394,13 +392,13 @@ The same holds for a method or function a template calls by name. What such a fu
 returns goes where the table of the library function sends what it is given. Without a
 table it goes into the results of that call and the object it is a method of, and the
 answer has a `LeavesProgram`. A log line counts as
-arrived, unless the program can read back what the default logger writes: it is given a
-writer, handler or logger of the program's own (`log.SetOutput(&buf)`,
-`slog.SetDefault(l)`), or one that is not known. Then a call of `log.Print` or `slog.Info`
-goes the way of any other logger. The two write to one another until both are replaced.
-A default logger that writes to `os.Stdout`, `os.Stderr` or `io.Discard` stays as it is, as
-long as the program leaves these variables alone. A function the program exports and also
-calls counts as called only there.
+arrived as long as the program gives the default loggers nothing (`log.SetOutput(&buf)`,
+`slog.SetDefault(l)`) but what is known to go to the console: `os.Stdout`, `os.Stderr` and
+`io.Discard`, where the program leaves these variables alone, and the writers, loggers and
+handlers that the library makes of them, with options that have no function. With anything
+else, a call of `log.Print` or `slog.Info` goes the way of any other logger. The two write
+to one another until both are replaced. A function the program exports and also calls
+counts as called only there.
 
 A call of a function value enters every function the program is seen to store in its
 variable or field. Where something else can write there (through a pointer, a `select`, a
