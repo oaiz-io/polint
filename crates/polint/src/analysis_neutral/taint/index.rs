@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 
 use crate::analysis_neutral::taint::ir::{
-    Callee, FlowFunction, FlowProgram, FnId, NO_BODY, Operand, Slot, Step, StmtKind, Sym,
+    Algorithm, Callee, FlowFunction, FlowProgram, FnId, NO_BODY, Operand, Slot, Step, StmtKind, Sym,
 };
 use crate::analysis_neutral::taint::path::Path;
 
@@ -88,6 +88,9 @@ pub(crate) struct BodyIndex {
     pub(crate) by_dst: Vec<Vec<u32>>,
     /// Where a slot is a call argument: (call statement, argument position).
     pub(crate) arg_uses: Vec<Vec<(u32, u16)>>,
+    /// Where a slot is written as an argument that the compiler puts into a list:
+    /// (call statement, argument position).
+    pub(crate) packed_uses: Vec<Vec<(u32, u16)>>,
     /// Where a slot is the closure value a call calls.
     pub(crate) closure_uses: Vec<Vec<u32>>,
     /// Where a slot is returned: (statement, result position).
@@ -102,6 +105,8 @@ pub(crate) struct BodyIndex {
     pub(crate) param_of: Vec<Option<u16>>,
     pub(crate) free_of: Vec<Option<u16>>,
     pub(crate) global_of: Vec<Option<u32>>,
+    /// Whether the body makes the memory that a slot is the address of.
+    pub(crate) made: Vec<bool>,
     /// The closure statement that creates a closure value.
     pub(crate) closure_of: Vec<Option<u32>>,
     /// Field loads and field addresses, by field symbol: the slot holding the
@@ -117,6 +122,7 @@ impl BodyIndex {
             by_src: vec![Vec::new(); slots],
             by_dst: vec![Vec::new(); slots],
             arg_uses: vec![Vec::new(); slots],
+            packed_uses: vec![Vec::new(); slots],
             closure_uses: vec![Vec::new(); slots],
             returns: vec![Vec::new(); slots],
             results: vec![Vec::new(); slots],
@@ -124,6 +130,7 @@ impl BodyIndex {
             free_of: vec![None; slots],
             global_of: vec![None; slots],
             closure_of: vec![None; slots],
+            made: vec![false; slots],
             ..BodyIndex::default()
         };
         for (position, slot) in function.params.iter().enumerate() {
@@ -187,7 +194,7 @@ impl BodyIndex {
                         );
                     }
                 }
-                StmtKind::Alloc { .. } => {}
+                StmtKind::Alloc { dst } => index.made[*dst as usize] = true,
                 StmtKind::Closure {
                     dst,
                     function: closure,
@@ -232,6 +239,17 @@ impl BodyIndex {
                             index.returns[*slot as usize].push((stmt_id, position as u16));
                         }
                     }
+                }
+            }
+        }
+        for (stmt, written) in &function.packed {
+            let StmtKind::Call { args, .. } = &function.stmts[*stmt as usize].kind else {
+                continue;
+            };
+            for (at, argument) in written.iter().enumerate() {
+                if let Operand::Slot(slot) = argument {
+                    let position = args.len().saturating_sub(1) + at;
+                    index.packed_uses[*slot as usize].push((*stmt, position as u16));
                 }
             }
         }
@@ -301,6 +319,22 @@ impl BodyIndex {
         Some(fields)
     }
 
+    /// Whether a slot is the address of something that the body makes, or of a part of it.
+    pub(crate) fn is_local(&self, mut slot: Slot) -> bool {
+        for _ in 0..self.made.len() {
+            if self.made[slot as usize] {
+                return true;
+            }
+            let mut into = self.by_dst[slot as usize].iter();
+            let base = into.find(|edge| self.edges[**edge as usize].alias);
+            let Some(edge) = base else {
+                return false;
+            };
+            slot = self.edges[*edge as usize].src;
+        }
+        false
+    }
+
     /// The slots, and those whose value the body stores below them.
     pub(crate) fn stored_in(&self, mut slots: Vec<Slot>) -> Vec<Slot> {
         let mut seen = FxHashSet::default();
@@ -320,7 +354,7 @@ impl BodyIndex {
     }
 
     /// Which of the objects a body returns it makes itself and keeps nowhere
-    /// else.
+    /// else. An object that two results hold can be reached through the other one.
     fn returned_objects(&self, function: &FlowFunction) -> Returned {
         let mut made = FxHashSet::default();
         for stmt in &function.stmts {
@@ -328,28 +362,62 @@ impl BodyIndex {
                 made.insert(*dst);
             }
         }
+        let mut results: BTreeMap<u16, Vec<Slot>> = BTreeMap::new();
+        for (slot, _, position) in &self.returned {
+            results.entry(*position).or_default().push(*slot);
+        }
+        let mut worst = Returned::New;
+        let mut held = FxHashSet::default();
+        for slots in results.into_values() {
+            let mut seen = FxHashSet::default();
+            let found = self.returned_object(function, &made, slots, &mut seen);
+            if found == Returned::Shared || seen.iter().any(|slot| held.contains(slot)) {
+                return Returned::Shared;
+            }
+            if found == Returned::NewOutside {
+                worst = found;
+            }
+            held.extend(seen);
+        }
+        worst
+    }
+
+    /// The same for one result, which is one of some slots. `seen` gets all that it holds.
+    fn returned_object(
+        &self,
+        function: &FlowFunction,
+        made: &FxHashSet<Slot>,
+        mut work: Vec<Slot>,
+        seen: &mut FxHashSet<Slot>,
+    ) -> Returned {
         // The value itself, or what a promise of it settles to.
         let value = |path: &Path| matches!(path.steps(), [] | [Step::Settled]);
-        let mut seen = FxHashSet::default();
         // The returned objects first, and then what is stored below them.
-        let mut work: Vec<Slot> = self.returned.iter().map(|(slot, _, _)| *slot).collect();
         let mut below = Vec::new();
         for kept in [Returned::Shared, Returned::NewOutside] {
             while let Some(slot) = work.pop() {
                 let at = slot as usize;
-                let plain = function.unsure.text.contains(&slot) || self.closure_of[at].is_some();
-                if plain || !seen.insert(slot) {
+                if function.unsure.text.contains(&slot) || !seen.insert(slot) {
                     continue;
+                }
+                if let Some(stmt) = self.closure_of[at] {
+                    // Two closures can share a variable of the body.
+                    match &function.stmts[stmt as usize].kind {
+                        StmtKind::Closure { bindings, .. } if bindings.is_empty() => continue,
+                        _ => return kept,
+                    }
                 }
                 let edge = |id: &u32| &self.edges[*id as usize];
                 let (sources, stores): (Vec<&Edge>, Vec<&Edge>) = self.by_dst[at]
                     .iter()
                     .map(edge)
                     .partition(|edge| value(&edge.dst_path));
-                let (copies, kept_in): (Vec<&Edge>, Vec<&Edge>) = self.by_src[at]
+                let (parts, uses): (Vec<&Edge>, Vec<&Edge>) = self.by_src[at]
                     .iter()
                     .map(edge)
-                    .partition(|edge| value(&edge.dst_path));
+                    .partition(|edge| edge.alias);
+                let (copies, kept_in): (Vec<&Edge>, Vec<&Edge>) =
+                    uses.into_iter().partition(|edge| value(&edge.dst_path));
                 let passed = !self.arg_uses[at].is_empty()
                     || !self.closure_uses[at].is_empty()
                     || !self.results[at].is_empty()
@@ -359,6 +427,11 @@ impl BodyIndex {
                 if passed || !copied || !known {
                     return kept;
                 }
+                let parts = parts.iter().map(|edge| edge.dst).collect();
+                let Some(stored) = self.stored_through(parts, seen) else {
+                    return kept;
+                };
+                below.extend(stored);
                 work.extend(sources.iter().map(|edge| edge.src));
                 work.extend(copies.iter().map(|edge| edge.dst));
                 below.extend(stores.iter().map(|edge| edge.src));
@@ -368,11 +441,144 @@ impl BodyIndex {
         Returned::New
     }
 
-    /// Where the body stores an object below one of its parameters.
+    /// The results that are a tree of objects of their own: the body makes the result and all
+    /// that it stores below it, at any depth, and each of these objects has one place, there.
+    /// An object that is not known to be so can be reached in another way too: it goes into a
+    /// call or a closure, it came from elsewhere, or it is stored a second time.
+    fn own_results(&self, function: &FlowFunction) -> Vec<u16> {
+        let mut results: BTreeMap<u16, Vec<Slot>> = BTreeMap::new();
+        for (slot, _, position) in &self.returned {
+            results.entry(*position).or_default().push(*slot);
+        }
+        let own = |(position, slots): &(u16, Vec<Slot>)| self.is_own(function, *position, slots);
+        let own = results.into_iter().filter(own);
+        own.map(|(position, _)| position).collect()
+    }
+
+    fn is_own(&self, function: &FlowFunction, position: u16, result: &[Slot]) -> bool {
+        // Objects that have their place, under all the names that the body has for them.
+        let mut placed = FxHashSet::default();
+        for slot in result {
+            self.place(*slot, &mut placed);
+        }
+        let mut seen = FxHashSet::default();
+        // What an object holds comes after the object.
+        let mut work = result.to_vec();
+        let mut below = Vec::new();
+        while !work.is_empty() {
+            while let Some(slot) = work.pop() {
+                let at = slot as usize;
+                if function.unsure.text.contains(&slot) || !seen.insert(slot) {
+                    continue;
+                }
+                let edges = |ids: &[u32]| -> Vec<&Edge> {
+                    ids.iter().map(|id| &self.edges[*id as usize]).collect()
+                };
+                let (sources, stores): (Vec<_>, Vec<_>) = edges(&self.by_dst[at])
+                    .into_iter()
+                    .partition(|edge| edge.dst_path.is_empty());
+                let (parts, uses): (Vec<_>, Vec<_>) = edges(&self.by_src[at])
+                    .into_iter()
+                    .partition(|edge| edge.alias);
+                let (copies, places): (Vec<_>, Vec<_>) =
+                    uses.into_iter().partition(|edge| edge.dst_path.is_empty());
+                let elsewhere = !self.arg_uses[at].is_empty()
+                    || !self.packed_uses[at].is_empty()
+                    || !self.closure_uses[at].is_empty()
+                    || !self.results[at].is_empty()
+                    || self.closure_of[at].is_some()
+                    || self.returns[at].iter().any(|(_, other)| *other != position)
+                    || places.iter().any(|edge| !seen.contains(&edge.dst));
+                let again = places.len() > 1 || (!places.is_empty() && placed.contains(&slot));
+                let made = self.made[at] || !sources.is_empty();
+                if elsewhere || again || !made || !sources.iter().all(|edge| self.is_copy(edge)) {
+                    return false;
+                }
+                if !places.is_empty() {
+                    self.place(slot, &mut placed);
+                }
+                let parts = parts.iter().map(|edge| edge.dst).collect();
+                let Some(stored) = self.stored_through(parts, &mut seen) else {
+                    return false;
+                };
+                below.extend(stored);
+                work.extend(sources.iter().map(|edge| edge.src));
+                work.extend(copies.iter().map(|edge| edge.dst));
+                below.extend(stores.iter().map(|edge| edge.src));
+            }
+            work = std::mem::take(&mut below);
+        }
+        true
+    }
+
+    /// Whether a move gives a slot what another one is, or all that a variable of the body
+    /// holds: a struct is made in a variable and then copied to its place. What is read out of
+    /// a part of an object is no copy, because it is still there.
+    fn is_copy(&self, edge: &Edge) -> bool {
+        let whole = match edge.src_path.steps() {
+            [] => true,
+            [Step::Deref] => self.made[edge.src as usize],
+            _ => false,
+        };
+        !edge.alias && whole && edge.dst_path.is_empty()
+    }
+
+    /// Notes an object as one that has its place, under every name that copies give it.
+    fn place(&self, slot: Slot, placed: &mut FxHashSet<Slot>) {
+        let mut names = vec![slot];
+        while let Some(name) = names.pop() {
+            if !placed.insert(name) {
+                continue;
+            }
+            let edge = |id: &u32| &self.edges[*id as usize];
+            let copies = |edge: &&Edge| self.is_copy(edge);
+            let from = self.by_dst[name as usize].iter().map(edge).filter(copies);
+            names.extend(from.map(|edge| edge.src));
+            let to = self.by_src[name as usize].iter().map(edge).filter(copies);
+            names.extend(to.map(|edge| edge.dst));
+        }
+    }
+
+    /// What the body stores and reads through the addresses of parts of an object, or
+    /// none when an address goes elsewhere.
+    fn stored_through(
+        &self,
+        mut addresses: Vec<Slot>,
+        seen: &mut FxHashSet<Slot>,
+    ) -> Option<Vec<Slot>> {
+        let mut stored = Vec::new();
+        while let Some(address) = addresses.pop() {
+            let at = address as usize;
+            if !seen.insert(address) {
+                continue;
+            }
+            if !self.arg_uses[at].is_empty()
+                || !self.closure_uses[at].is_empty()
+                || !self.returns[at].is_empty()
+            {
+                return None;
+            }
+            for edge in &self.by_src[at] {
+                let edge = &self.edges[*edge as usize];
+                match edge.src_path.steps() {
+                    _ if edge.alias => addresses.push(edge.dst),
+                    [] => return None,
+                    _ => stored.push(edge.dst),
+                }
+            }
+            let into = self.by_dst[at].iter().map(|id| &self.edges[*id as usize]);
+            stored.extend(into.filter(|edge| !edge.alias).map(|edge| edge.src));
+        }
+        Some(stored)
+    }
+
+    /// Where the body stores an object below one of its parameters, or of the variables it
+    /// captured, which are counted after them.
     fn storing(&self, program: &FlowProgram, id: FnId) -> Vec<Storing> {
         let function = &program.functions[id as usize];
         let mut found = Vec::new();
-        for (parameter, slot) in function.params.iter().enumerate() {
+        let places = function.params.iter().chain(&function.free);
+        for (parameter, slot) in places.enumerate() {
             let parameter = parameter as u16;
             let mut seen = FxHashSet::default();
             let mut work = vec![(*slot, None)];
@@ -382,6 +588,23 @@ impl BodyIndex {
                 }
                 for edge in &self.by_src[slot as usize] {
                     let edge = &self.edges[*edge as usize];
+                    if edge.alias {
+                        // The address of a part of the object, or a list of it.
+                        let steps = edge.src_path.steps().iter();
+                        let step = steps.copied().find(|step| *step != Step::Deref);
+                        let at = at.or(step.map(StoredAt::of));
+                        let into = self.by_dst[edge.dst as usize].iter();
+                        let mut stores = into.map(|id| &self.edges[*id as usize]);
+                        if let Some(at) = at
+                            && stores.any(|store| {
+                                !store.alias && !function.unsure.text.contains(&store.src)
+                            })
+                        {
+                            found.push(Storing::Here(parameter, at));
+                        }
+                        work.push((edge.dst, at));
+                        continue;
+                    }
                     if !edge.dst_path.is_empty() {
                         continue;
                     }
@@ -394,11 +617,11 @@ impl BodyIndex {
                     let edge = &self.edges[*edge as usize];
                     let steps = edge.dst_path.steps().iter();
                     let step = steps.copied().find(|step| *step != Step::Deref);
-                    if !function.unsure.text.contains(&edge.src)
-                        && let Some(step) = step
-                    {
-                        found.push(Storing::Here(parameter, at.unwrap_or(StoredAt::of(step))));
+                    if function.unsure.text.contains(&edge.src) || edge.dst_path.is_empty() {
+                        continue;
                     }
+                    let here = at.or(step.map(StoredAt::of)).unwrap_or(StoredAt::Whole);
+                    found.push(Storing::Here(parameter, here));
                 }
                 for (stmt, position) in &self.arg_uses[slot as usize] {
                     let StmtKind::Call { callees, .. } = &function.stmts[*stmt as usize].kind
@@ -459,18 +682,29 @@ pub(crate) struct ProgramIndex {
     pub(crate) unit_of: Vec<u32>,
     /// For each body, the bodies that create a closure of it.
     pub(crate) creators: Vec<Vec<FnId>>,
-    /// Which objects of a strict program more than one place can hold. Another
-    /// program has none of this, and nothing that needs it runs there.
-    pub(crate) shared_objects: Option<SharedObjects>,
+    /// Where each body is made a closure of: (creator, statement).
+    pub(crate) creations: Vec<Vec<(FnId, u32)>>,
+    /// The bodies that say what a library function's calls can come to, each with
+    /// one of the functions it names.
+    pub(crate) guesses: Vec<(FnId, FnId)>,
+    /// Which objects more than one place can hold.
+    pub(crate) shared_objects: SharedObjects,
 }
 
-/// The objects of a strict program that more than one place can hold.
-#[derive(Debug)]
+/// The objects that more than one place can hold.
+#[derive(Debug, Default)]
 pub(crate) struct SharedObjects {
     /// Where bodies store an object below a parameter.
     stored: StoredPlaces,
     /// What each body returns.
     returned: Vec<Returned>,
+    /// The results of each body that are a tree of objects of their own.
+    own: FxHashSet<(FnId, u16)>,
+    /// The parameters whose object, or a part of it, a body keeps elsewhere or gives back.
+    kept: FxHashSet<(FnId, u16)>,
+    /// The parameters whose object, or a part of it, a body gives to a library function,
+    /// which can share it with another object.
+    lent: FxHashSet<(FnId, u16)>,
 }
 
 /// The first step to where a value is stored below an object.
@@ -479,6 +713,8 @@ pub(crate) enum StoredAt {
     Field(Sym),
     /// An element, or a property whose name is not known.
     Element,
+    /// What a pointer refers to, all of it.
+    Whole,
 }
 
 impl StoredAt {
@@ -542,27 +778,145 @@ fn stored_places(program: &FlowProgram, bodies: &[BodyIndex]) -> StoredPlaces {
     stored
 }
 
+/// Finds the parameters, and captured variables after them, of which a body keeps the
+/// object or a part of it in another place or gives it back, and those of which it gives
+/// one to a library function.
+fn kept_parameters(program: &FlowProgram, bodies: &[BodyIndex]) -> [FxHashSet<(FnId, u16)>; 2] {
+    let mut waiting: FxHashMap<(FnId, u16), Vec<(FnId, u16)>> = FxHashMap::default();
+    let (mut work, mut lent) = (Vec::new(), Vec::new());
+    for (id, body) in bodies.iter().enumerate() {
+        let id = id as FnId;
+        let function = &program.functions[id as usize];
+        let places = function.params.iter().chain(&function.free);
+        for (place, slot) in places.enumerate() {
+            let place = (id, place as u16);
+            let mut seen = FxHashSet::default();
+            let mut slots = vec![*slot];
+            while let Some(slot) = slots.pop() {
+                if function.unsure.text.contains(&slot) || !seen.insert(slot) {
+                    continue;
+                }
+                let at = slot as usize;
+                let from = body.by_src[at].iter();
+                for edge in from.map(|edge| &body.edges[*edge as usize]) {
+                    if edge.alias || edge.dst_path.is_empty() {
+                        slots.push(edge.dst);
+                    } else {
+                        work.push(place);
+                    }
+                }
+                if !body.returns[at].is_empty() {
+                    work.push(place);
+                }
+                for (stmt, position) in &body.arg_uses[at] {
+                    let StmtKind::Call { callees, .. } = &function.stmts[*stmt as usize].kind
+                    else {
+                        continue;
+                    };
+                    for callee in callees {
+                        let Callee::Body(callee) = callee else {
+                            lent.push(place);
+                            continue;
+                        };
+                        let target = &program.functions[*callee as usize];
+                        for at in function.parameters_of(*stmt, *position, target) {
+                            waiting.entry((*callee, at)).or_default().push(place);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    [work, lent].map(|mut work| {
+        let mut found = FxHashSet::default();
+        while let Some(place) = work.pop() {
+            if found.insert(place) {
+                work.extend(waiting.get(&place).into_iter().flatten());
+            }
+        }
+        found
+    })
+}
+
 impl SharedObjects {
     fn new(program: &FlowProgram, bodies: &[BodyIndex]) -> SharedObjects {
         let functions = program.functions.iter().zip(bodies);
+        let [kept, lent] = kept_parameters(program, bodies);
+        let results = functions.clone().enumerate();
+        let own = results.flat_map(|(id, (function, body))| {
+            let own = body.own_results(function).into_iter();
+            own.map(move |position| (id as FnId, position))
+        });
         SharedObjects {
+            own: own.collect(),
             stored: stored_places(program, bodies),
+            kept,
+            lent,
             returned: functions
                 .map(|(function, body)| body.returned_objects(function))
                 .collect(),
         }
     }
 
-    /// Whether the object a body returns can also be reached another way.
+    /// Whether a value is or lies in a result of a body that is a tree of objects of its own.
+    pub(crate) fn is_own_result(&self, body: FnId, value: &[Step]) -> bool {
+        let position = match value.first() {
+            Some(Step::Result(position)) => *position,
+            _ => 0,
+        };
+        self.own.contains(&(body, position))
+    }
+
+    /// Whether the object a body returns can also be reached another way. This is asked of a
+    /// write that the program makes by name (`reply.page.name = x`): what it writes is
+    /// followed where it lands, and the search only goes to what lies directly below the
+    /// result. What a library function writes behind a value has no name in the program, so
+    /// that asks [`SharedObjects::is_own_result`].
     pub(crate) fn returned(&self, body: FnId) -> Returned {
         self.returned[body as usize]
+    }
+
+    /// Whether a body may itself store the closure that a path goes through below a
+    /// parameter, or below a captured variable, counted after the parameters.
+    pub(crate) fn stores_closure(&self, body: FnId, place: u16, path: &Path) -> bool {
+        let steps = path.steps().iter();
+        let mut outside = steps.take_while(|step| !matches!(step, Step::Capture(..)));
+        let step = outside.find(|step| **step != Step::Deref);
+        let at = step.map_or(StoredAt::Whole, |step| StoredAt::of(*step));
+        self.stored.get(&(body, place)).is_some_and(|places| {
+            places.contains(&at) || (step.is_some() && places.contains(&StoredAt::Element))
+        })
+    }
+
+    /// Whether a body may store an object at a value below a parameter, or behind it, or
+    /// makes it known to a place where another can. Captured variables are counted after
+    /// the parameters.
+    pub(crate) fn stores_below(&self, body: FnId, parameter: u16, value: &[Step]) -> bool {
+        if self.kept.contains(&(body, parameter)) {
+            return true;
+        }
+        let first = value.iter().find(|step| **step != Step::Deref);
+        self.stored.get(&(body, parameter)).is_some_and(|places| {
+            let any = [StoredAt::Element, StoredAt::Whole];
+            first.is_none_or(|step| {
+                places.contains(&StoredAt::of(*step)) || any.iter().any(|at| places.contains(at))
+            })
+        })
+    }
+
+    /// Whether a body gives an object of a parameter, or a part of it, to the library.
+    pub(crate) fn lends(&self, body: FnId, parameter: u16) -> bool {
+        self.lent.contains(&(body, parameter))
     }
 
     /// Whether a body may store an object at a place below a parameter. A name
     /// that is not known can be any other.
     pub(crate) fn stores_at(&self, body: FnId, parameter: u16, at: StoredAt) -> bool {
         self.stored.get(&(body, parameter)).is_some_and(|places| {
-            at == StoredAt::Element || places.contains(&at) || places.contains(&StoredAt::Element)
+            let known = places.iter().any(|place| *place != StoredAt::Whole);
+            (at == StoredAt::Element && known)
+                || places.contains(&at)
+                || places.contains(&StoredAt::Element)
         })
     }
 }
@@ -597,6 +951,8 @@ impl ProgramIndex {
                 .collect(),
             callers: vec![Vec::new(); program.functions.len()],
             creators: vec![Vec::new(); program.functions.len()],
+            creations: vec![Vec::new(); program.functions.len()],
+            guesses: Vec::new(),
             global_users: vec![Vec::new(); globals.len()],
             globals,
             unit_of: program
@@ -605,17 +961,21 @@ impl ProgramIndex {
                 .map(|function| unit_ids[&function.unit])
                 .collect(),
             units,
-            shared_objects: None,
+            shared_objects: SharedObjects::default(),
         };
-        index.shared_objects = program
-            .strict
-            .then(|| SharedObjects::new(program, &index.bodies));
+        index.shared_objects = SharedObjects::new(program, &index.bodies);
         for (caller, function) in program.functions.iter().enumerate() {
             for (stmt_index, stmt) in function.stmts.iter().enumerate() {
                 match &stmt.kind {
-                    StmtKind::Call { callees, .. } => {
+                    StmtKind::Call {
+                        callees, algorithm, ..
+                    } => {
                         for callee in callees {
                             if let Callee::Body(callee) = callee {
+                                if *algorithm == Algorithm::Guess {
+                                    index.guesses.push((caller as FnId, *callee));
+                                    continue;
+                                }
                                 index.callers[*callee as usize]
                                     .push((caller as FnId, stmt_index as u32));
                             }
@@ -624,7 +984,11 @@ impl ProgramIndex {
                     StmtKind::Closure {
                         function: Some(Callee::Body(closure)),
                         ..
-                    } => index.creators[*closure as usize].push(caller as FnId),
+                    } => {
+                        index.creators[*closure as usize].push(caller as FnId);
+                        let made = (caller as FnId, stmt_index as u32);
+                        index.creations[*closure as usize].push(made);
+                    }
                     _ => {}
                 }
             }

@@ -3,9 +3,9 @@ use crate::analysis_neutral::taint::ir::{
     Algorithm, CallMode, Callee, FlowFunction, FlowProgram, Operand, Pos, Slot, Step, Stmt,
     StmtKind,
 };
-use crate::analysis_neutral::taint::models::Target;
+use crate::analysis_neutral::taint::models::{DeclaredName, Target};
 use crate::analysis_neutral::taint::solver::{
-    Arguments, Exit, ExternalModels, Matcher, Query, SinkSpec, Solver, SourceSpec,
+    Arguments, ExternalModels, Matcher, Query, SinkSpec, Solver, SourceSpec, Unknown,
 };
 
 /// Builds one body: named parameters first, then statements.
@@ -526,73 +526,6 @@ fn a_summary_read_before_its_cycle_finished_is_recomputed() {
     assert_eq!(output.summaries_recomputed, 1);
 }
 
-/// The eager pass summarizes every parameter of every body; a carrying helper's
-/// parameter reaches its result, a cleaning one's does not.
-#[test]
-fn precompute_summarizes_every_parameter() {
-    let mut carry = Body::new("app.carry", &["value"]);
-    carry.ret(&[s(0)]);
-    let mut clean = Body::new("app.clean", &["value"]);
-    clean.ret(&[Operand::Const(0)]);
-    clean.function.consts.push("safe".to_string());
-    let mut entry = Body::new("app.entry", &["token", "other"]);
-    let carried = entry.call("app.carry", &[s(0)]);
-    entry.ret(&[s(carried)]);
-    let program = program(vec![carry, clean, entry]);
-    let index = ProgramIndex::new(&program);
-    let models = ExternalModels::default();
-    let query = Query::default();
-    let order = [0, 1, 2];
-    let output = Solver::new(&program, &index, &models, &query).precompute(&order);
-    assert_eq!(output.summaries, 4);
-    let exits = |function: u32, param: u16| {
-        output.exits[&(
-            function,
-            crate::analysis_neutral::taint::solver::Entry::Param(
-                param,
-                crate::analysis_neutral::taint::path::Path::EMPTY,
-            ),
-        )]
-            .clone()
-    };
-    assert_eq!(exits(0, 0).len(), 1);
-    assert!(exits(1, 0).is_empty());
-    assert_eq!(exits(2, 0).len(), 1);
-    assert!(exits(2, 1).is_empty());
-}
-
-/// set(value) { current = value }; outer(value) { set(value) }: outside a strict
-/// program a callee's write of a global is an exit of its callers too.
-#[test]
-fn a_global_a_callee_writes_leaves_its_callers() {
-    let mut set = Body::new("app.set", &["value"]);
-    let current = set.slot();
-    set.function
-        .globals
-        .insert(current, "app.current".to_string());
-    set.push(StmtKind::Store {
-        target: s(current),
-        path: vec![Step::Deref],
-        value: s(0),
-    });
-    set.ret(&[]);
-    let mut outer = Body::new("app.outer", &["value"]);
-    outer.call("app.set", &[s(0)]);
-    outer.ret(&[]);
-    let program = program(vec![set, outer]);
-    let index = ProgramIndex::new(&program);
-    let models = ExternalModels::default();
-    let query = Query::default();
-    let output = Solver::new(&program, &index, &models, &query).precompute(&[0, 1]);
-    for ((function, _), exits) in &output.exits {
-        let written = exits
-            .iter()
-            .filter(|exit| matches!(exit, Exit::Global(..)))
-            .count();
-        assert_eq!(written, 1, "body {function}");
-    }
-}
-
 /// on(callback) with a closure literal: parameter 1 of the closure is its second.
 #[test]
 fn a_callback_parameter_is_the_closures_own_position() {
@@ -620,17 +553,17 @@ fn a_callback_parameter_is_the_closures_own_position() {
     assert_eq!((asked(0), asked(1)), (0, 1));
 }
 
-/// A name's brackets are type arguments outside a strict program, whatever a
-/// model writes.
+/// A bracket in a name is a part of it: of a file's path, or of a property. The frontend
+/// takes type arguments off.
 #[test]
-fn a_model_that_names_a_generic_instance_matches_no_call() {
+fn a_model_matches_a_name_with_its_brackets() {
     let target = |name: &str| Target {
         function: Some(name.to_string()),
         ..Target::default()
     };
-    assert!(target("app.Identity").matches("app.Identity[string]", false));
-    assert!(!target("app.Identity[string]").matches("app.Identity[string]", false));
-    assert!(target("app/[id]/route.ts#GET").matches("app/[id]/route.ts#GET", true));
+    let named = |table: &str, name: &str| target(table).matches(&DeclaredName::new(name));
+    assert!(named("app/[id]/route.ts#GET", "app/[id]/route.ts#GET"));
+    assert!(!named("process.argv", "process.argv[x"));
 }
 
 /// `p := Get(); Put(p); return *p`, where `Put` writes the mark through its
@@ -677,5 +610,11 @@ fn a_write_through_a_parameter_reaches_what_another_call_returned() {
         .map(|flow| program.function(flow.sink_function).name.as_str())
         .collect();
     assert_eq!(sinks, ["app.Run"]);
-    assert!(output.unknowns.is_empty());
+    // Nothing in the program calls `Run`, so what it returns leaves.
+    let leaves = |unknown: &Unknown| {
+        matches!(unknown, Unknown::LeavesProgram { function, callee: None, .. }
+            if function == "app.Run")
+    };
+    assert_eq!(output.unknowns.len(), 1);
+    assert!(output.unknowns.iter().all(leaves));
 }

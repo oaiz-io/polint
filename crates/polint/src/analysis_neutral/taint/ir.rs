@@ -6,6 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
+use crate::analysis_neutral::taint::path::Path;
+
 /// A function body's index in its [`FlowProgram`].
 pub(crate) type FnId = u32;
 /// A value slot of one function body.
@@ -24,6 +26,9 @@ pub(crate) enum Step {
     Field(Sym),
     /// An element of a slice, array, map, string or channel.
     Elem,
+    /// A property whose name is not known: any property of the object, and any
+    /// element.
+    Property,
     /// What a pointer points to.
     Deref,
     /// The value a promise settles to.
@@ -32,10 +37,24 @@ pub(crate) enum Step {
     Names,
     /// The Nth value of a tuple (a call with several results).
     Result(u16),
+    /// All that is reached from the value, but not the value: a library function that is
+    /// given it wrote there. Only the last step of a path.
+    Behind,
     /// The Nth free-variable binding of a closure of the body with this id
     /// ([`NO_BODY`] when the program has no body for it).
     Capture(FnId, u16),
 }
+
+/// What stands for a library function's arguments when it calls something itself:
+/// one value, that holds any of them.
+pub(crate) const GIVEN: &str = "given";
+
+/// Stands for the methods that write a part of an object to another part of it: gives
+/// all of the object for any part.
+pub(crate) const WHOLE: &str = "whole";
+
+/// Gives a library function what a function that it calls gave back to it.
+pub(crate) const RETURNED: &str = "returned";
 
 /// The function id a capture step names when the closure's body is unknown.
 pub(crate) const NO_BODY: FnId = FnId::MAX;
@@ -44,7 +63,10 @@ impl Step {
     /// A step into memory another value may share: through a pointer, or into
     /// the elements a slice, map or channel refers to.
     pub(crate) fn is_memory(self) -> bool {
-        matches!(self, Step::Deref | Step::Elem)
+        matches!(
+            self,
+            Step::Deref | Step::Elem | Step::Property | Step::Behind
+        )
     }
 }
 
@@ -73,6 +95,13 @@ pub(crate) enum Algorithm {
     Vta,
     /// Class-hierarchy analysis.
     Cha,
+    /// A function without a body is given it, and is assumed to call it. Without
+    /// a candidate, `interface` says what it can be: the name of a body that calls
+    /// them all, or a description.
+    Assumed,
+    /// No call: a body with this statement says which functions an `Assumed` call
+    /// can come to.
+    Guess,
     /// No candidate is known.
     Unknown,
 }
@@ -139,7 +168,8 @@ pub(crate) enum StmtKind {
     },
     /// A call: `dst` is its result (a tuple when the callee has several), `args`
     /// its arguments (a method's receiver first), `closure` the called closure
-    /// value whose bindings are the callee's free variables.
+    /// value whose bindings are the callee's free variables. The `builtin` named
+    /// [`GIVEN`] gives all that a library function gets and can pass on.
     Call {
         dst: Option<Slot>,
         callees: Vec<Callee>,
@@ -175,28 +205,42 @@ pub(crate) struct FlowFunction {
     /// The file the body is written in, as the frontend names it.
     pub(crate) file: String,
     pub(crate) params: Vec<Slot>,
+    /// Parameter 0 is the receiver, which the positions a question names do not
+    /// count.
+    pub(crate) receiver: bool,
     pub(crate) param_types: Vec<String>,
     pub(crate) free: Vec<Slot>,
     pub(crate) results: u16,
     pub(crate) slots: u32,
     /// Names of named slots: parameters, free variables, address-taken locals.
     pub(crate) names: BTreeMap<Slot, String>,
+    /// The named slots that hold the address of the variable they are named after.
+    pub(crate) addresses: BTreeSet<Slot>,
     /// The global each global-address slot stands for.
     pub(crate) globals: BTreeMap<Slot, String>,
     pub(crate) consts: Vec<String>,
-    /// The kind of value each slot's type holds (`c` a context, `b` a boolean,
-    /// `n` a number, `.` anything else); empty when every slot is `.`.
+    /// The kind of value each slot holds (`c` a context, `b` a boolean, `n` a
+    /// number, `s` text, `p` a list of pointers, `l` another list, `o` one that can only refer to an
+    /// object, never to a variable, `a` a value of any type, `*` a pointer, `.` anything
+    /// else); empty when every slot is `.`.
     pub(crate) classes: Vec<u8>,
     pub(crate) stmts: Vec<Stmt>,
-    /// What the frontend could not settle; empty for Go.
+    /// The calls whose last argument is a list the compiler makes, each with the
+    /// arguments written there.
+    pub(crate) packed: BTreeMap<u32, Vec<Operand>>,
+    /// The fields of the object a slot holds or refers to, where the frontend knows
+    /// them and the value it comes from can be another object.
+    pub(crate) has: BTreeMap<Slot, BTreeSet<Sym>>,
+    /// What the frontend could not settle.
     pub(crate) unsure: Unsure,
 }
 
-/// What a frontend without a full type checker leaves unsure about a body.
+/// What a frontend leaves unsure about a body.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Unsure {
-    /// Statements that may not move the value they name: a property write
-    /// another write replaces, or a call matched by its method's name.
+    /// Statements that may not move the value they name: a write another write can
+    /// replace, a read that can see another value, or a call matched by its
+    /// method's name.
     pub(crate) may: BTreeSet<u32>,
     /// Calls that may also reach a function that is not among their callees.
     pub(crate) open: BTreeSet<u32>,
@@ -206,7 +250,8 @@ pub(crate) struct Unsure {
     pub(crate) guessed: BTreeMap<Slot, String>,
     /// Slots whose value comes from code the program does not show.
     pub(crate) outside: BTreeSet<Slot>,
-    /// Slots that hold text or a number, which no callee can change.
+    /// Slots that hold text, a number or another value that refers to nothing, which no
+    /// callee can change.
     pub(crate) text: BTreeSet<Slot>,
     /// Code the program does not show may call the body.
     pub(crate) exposed: bool,
@@ -221,6 +266,9 @@ pub(crate) struct Unsure {
 /// What a frontend knows about how a call is written.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CallShape {
+    /// Argument 0 is the receiver, which the positions a question names do not
+    /// count.
+    pub(crate) receiver: bool,
     /// The first argument a spread can move: the ones from here on take any
     /// position from here on.
     pub(crate) spread: Option<u16>,
@@ -235,10 +283,27 @@ pub(crate) struct CallShape {
     /// Other statements already move what the call moves. It only names the
     /// function.
     pub(crate) translated: bool,
+    /// It is not written: another call does this too. That one is the sink or source.
+    pub(crate) implied: bool,
+    /// By means of the result, an object can be stored below an argument unseen.
+    pub(crate) installs: bool,
     /// Other statements move what the call moves, but for a model's propagators.
     pub(crate) settled: bool,
     /// The result can be, or hold, a part of an argument.
     pub(crate) shares: bool,
+    /// The error the call gives. Its text can quote whatever went in.
+    pub(crate) error: Option<ErrorResult>,
+    /// For [`GIVEN`] and [`RETURNED`]: the call of the library function.
+    pub(crate) given_to: Option<u32>,
+}
+
+/// Which result of a call is an error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ErrorResult {
+    /// The only one.
+    Only,
+    /// One of several.
+    At(u16),
 }
 
 /// Kinds of values a query can declare unable to carry what it tracks: a value
@@ -272,9 +337,44 @@ impl ValueKinds {
 }
 
 impl FlowFunction {
-    /// Whether the body is a method: its first parameter is the receiver.
-    pub(crate) fn is_method(&self) -> bool {
-        self.name.starts_with('(')
+    /// Whether all that a slot can refer to is an object, whose only parts are
+    /// its properties.
+    pub(crate) fn refers_to_object(&self, slot: Slot) -> bool {
+        self.classes.get(slot as usize) == Some(&b'o')
+    }
+
+    /// Whether an object in a slot can have a place at a path: it has only its own fields,
+    /// and a pointer has no elements.
+    pub(crate) fn can_have(&self, slot: Slot, path: &Path) -> bool {
+        if path.steps().first() == Some(&Step::Elem) && self.is_pointer(slot) {
+            return false;
+        }
+        let first = path.steps().iter().find(|step| **step != Step::Deref);
+        let Some(Step::Field(field)) = first.filter(|_| !self.has.is_empty()) else {
+            return true;
+        };
+        *field == UNUSED_NAME || self.has.get(&slot).is_none_or(|own| own.contains(field))
+    }
+
+    /// Whether a slot is a pointer, which has no elements itself.
+    pub(crate) fn is_pointer(&self, slot: Slot) -> bool {
+        self.classes.get(slot as usize) == Some(&b'*')
+    }
+
+    /// Whether a slot is a list, a map or a channel, whose elements can be replaced.
+    pub(crate) fn is_list(&self, slot: Slot) -> bool {
+        matches!(self.classes.get(slot as usize), Some(b'p' | b'l'))
+    }
+
+    /// Whether a slot is a list whose elements point to something.
+    pub(crate) fn lists_pointers(&self, slot: Slot) -> bool {
+        self.classes.get(slot as usize) == Some(&b'p')
+    }
+
+    /// Whether a function that writes to what a slot refers to can reach all that is stored
+    /// there: it gets a value of any type, and finds out what it is.
+    pub(crate) fn is_filled_deeply(&self, slot: Slot) -> bool {
+        matches!(self.classes.get(slot as usize), Some(b'a' | b'p'))
     }
 
     /// The names that are the body's own, for a question and for a model.
@@ -329,11 +429,11 @@ pub(crate) struct FlowProgram {
     pub(crate) functions: Vec<FlowFunction>,
     pub(crate) by_name: BTreeMap<String, FnId>,
     pub(crate) symbols: Vec<String>,
+    /// The name each instance of a generic function or type is declared with.
+    pub(crate) declared: BTreeMap<String, String>,
+    /// The interfaces of the library that the program makes objects into.
+    pub(crate) made: BTreeSet<String>,
     symbol_ids: BTreeMap<String, Sym>,
-    /// Every call has its receiver as argument 0, a value that leaves the
-    /// program is reported, an element may be any property, and an exact flow
-    /// is one whole value reaching a known sink.
-    pub(crate) strict: bool,
 }
 
 impl FlowProgram {
@@ -350,6 +450,11 @@ impl FlowProgram {
     /// The symbol of a name some path uses.
     pub(crate) fn known_symbol(&self, name: &str) -> Option<Sym> {
         self.symbol_ids.get(name).copied()
+    }
+
+    /// The name a function is declared with, which a model knows it by.
+    pub(crate) fn declared_name<'a>(&'a self, name: &'a str) -> &'a str {
+        self.declared.get(name).map_or(name, String::as_str)
     }
 
     pub(crate) fn symbol_name(&self, sym: Sym) -> &str {

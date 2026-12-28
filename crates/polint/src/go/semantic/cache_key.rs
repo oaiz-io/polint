@@ -1,6 +1,6 @@
 use crate::go::lifecycle::GoAnalysisConfig;
 
-pub const GO_SEMANTIC_SCHEMA_LABEL: &str = "go-semantic-facts-2";
+pub const GO_SEMANTIC_SCHEMA_LABEL: &str = "go-semantic-facts-3";
 pub const GO_SEMANTIC_PROVIDER_ID: &str = "polint.go.semantic";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -158,9 +158,9 @@ mod tests {
         // RTA-signal fact families are folded into the parameter digest. If this fails,
         // the row vocabulary changed without a schema-label bump — that is a regression,
         // not a snapshot to bless. Reconstruct the exact locked parts list.
-        assert_eq!(GO_SEMANTIC_SCHEMA_LABEL, "go-semantic-facts-2");
+        assert_eq!(GO_SEMANTIC_SCHEMA_LABEL, "go-semantic-facts-3");
         let expected = crate::go::hash::stable_hash(&[
-            "go-semantic-facts-2",
+            "go-semantic-facts-3",
             GO_SEMANTIC_PROVIDER_ID,
             "sidecar_digest",
             "go_version",

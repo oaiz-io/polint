@@ -220,18 +220,20 @@ impl FlowSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum FlowPrecision {
-    /// Every call on the path has one known callee, and every library function
-    /// it passes is modelled.
+    /// The value itself reaches the sink: through variables, and calls that each
+    /// have one known callee. A path through the control flow carries it, though
+    /// the conditions on that path need not hold together.
     Exact,
-    /// A call on the path was resolved by variable-type analysis.
+    /// As `Exact`, but variable-type analysis found the one callee of a call.
+    /// Occurs for Go only.
     SetupAware,
-    /// The path passes a class-hierarchy call candidate, a call with no known
-    /// callee, a package variable, or a library function without a model
-    /// (assumed to pass its arguments to its result). In TypeScript also a
-    /// written property, a captured variable or a callback.
+    /// The value can reach the sink. The path passes a library function, a call
+    /// with several or no known callees, or a place that another write can
+    /// have changed: most fields, an element, any list or bytes, a package or
+    /// captured variable.
     Conservative,
-    /// The path enters a function literal assumed to be called by the library
-    /// function it was passed to, or starts at a TypeScript parameter that is a
+    /// The path enters a function that a library function is assumed to call,
+    /// because it was given it, or starts at a TypeScript parameter that is a
     /// request only by its name.
     Heuristic,
 }
@@ -247,10 +249,10 @@ pub enum FlowUnknown {
     },
     /// The question's deadline passed; flows may be missing anywhere.
     Deadline,
-    /// Calls nested deeper than the limit, or a recursive cycle that did not
-    /// settle, were not followed into this function.
+    /// A recursive cycle through this function did not settle within its limit, so
+    /// flows through it may be missing.
     CallDepth {
-        /// The function not entered.
+        /// The function that was not computed again.
         function: String,
     },
     /// A dynamic call with no known callee: taint passed to it reaches only its
@@ -269,7 +271,7 @@ pub enum FlowUnknown {
     /// that code outside the program can call. An answer has the first place for
     /// each `function` and `callee`, a flow every place in the functions its path
     /// is in, which leaves out a helper that only gave a value back or wrote it to
-    /// a variable. TypeScript and JavaScript only.
+    /// a variable.
     LeavesProgram {
         /// The function the value leaves.
         function: String,
@@ -280,7 +282,8 @@ pub enum FlowUnknown {
         callee: Option<String>,
     },
     /// A sink gets a value, and the analysed code does not show where it comes
-    /// from. TypeScript and JavaScript only.
+    /// from. TypeScript and JavaScript only: a Go source is matched by types and
+    /// names the compiler checked.
     UnknownOrigin {
         /// The function the sink is in.
         function: String,
@@ -289,8 +292,7 @@ pub enum FlowUnknown {
     },
     /// A function that holds a tracked value uses a construct the analysis does
     /// not follow or writes the value to an object that another place can hold,
-    /// or a file has code the analysis did not read. TypeScript and JavaScript
-    /// only.
+    /// or a file has code the analysis did not read.
     UntrackedValue {
         /// The function, or the file for code that was not read.
         function: String,
@@ -337,7 +339,8 @@ pub struct Flow {
     /// written (a method's receiver is 0 and its first argument 1), or none
     /// when the sink is a return.
     pub sink_argument: Option<usize>,
-    /// The places the value passes, source first and sink last.
+    /// The places the value passes, source first and sink last. A function the
+    /// compiler synthesized is left out: it has no line to show.
     pub steps: Vec<FlowStep>,
     /// The least certain step.
     pub precision: FlowPrecision,
@@ -387,10 +390,15 @@ pub struct FlowAnswer {
 
 impl FlowAnswer {
     /// Whether every scanned source language had a program, no budget, deadline
-    /// or call depth limit cut the search short, and, for TypeScript and
-    /// JavaScript, every tracked value was followed to its end and every sink
-    /// gets only values whose origin the program shows. Only then does an empty
-    /// answer say that there is no flow.
+    /// or call depth limit cut the search short, no tracked value was seen to go
+    /// where it is not followed, and, for TypeScript and JavaScript, every sink gets
+    /// only values whose origin the program shows. Most answers about a real server
+    /// are not complete: its values go into databases, clients and other libraries.
+    ///
+    /// A complete answer without a flow is evidence, not a proof. In Go it can miss a
+    /// value that is written below something of which all is tracked already, as in
+    /// `ctx.Value(key).(*info).user = name` with a tracked key. A table of library
+    /// functions can be wrong, too.
     pub fn is_complete(&self) -> bool {
         !self.unknowns.iter().any(|unknown| {
             matches!(

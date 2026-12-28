@@ -2,55 +2,71 @@
 //! propagators, read from TOML tables (the built-in defaults and a repository's
 //! own).
 
+use std::collections::BTreeSet;
+
 use serde::Deserialize;
 
 use crate::analysis_neutral::taint::solver::{
-    Arguments, ExternalModels, Given, Matcher, Propagator, SinkSpec, SourceSpec, Taken,
+    Arguments, Ending, ExternalModels, Given, Matcher, Propagator, SinkSpec, SourceSpec, Taken,
 };
 
-/// Names functions: by qualified name (`os/exec.Command`), or as methods of
-/// named types (`receivers` with `methods`; a pointer receiver, an interface
-/// method and a generic instance all match).
+/// Names functions: by qualified name (`os/exec.Command`), as methods of named
+/// types (`receivers` with `methods`; a pointer receiver, an interface method and
+/// a generic instance all match), or all those of `packages`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 pub(crate) struct Target {
     #[serde(default)]
     pub(crate) function: Option<String>,
     #[serde(default)]
-    pub(crate) functions: Vec<String>,
+    pub(crate) functions: BTreeSet<String>,
     #[serde(default)]
-    pub(crate) receivers: Vec<String>,
+    pub(crate) receivers: BTreeSet<String>,
     #[serde(default)]
-    pub(crate) methods: Vec<String>,
+    pub(crate) methods: BTreeSet<String>,
+    #[serde(default)]
+    pub(crate) packages: BTreeSet<String>,
 }
 
 impl Target {
-    /// Whether it names a function. With `verbatim` a bracket in a name is part
-    /// of it (`app/[id]/route.ts#GET`), and otherwise the start of its type
-    /// arguments.
-    pub(crate) fn matches(&self, qualified: &str, verbatim: bool) -> bool {
-        let name = |name: &str| {
-            if verbatim {
-                name.to_string()
-            } else {
-                strip_type_args(name)
-            }
-        };
-        if let Some((receiver, method)) = split_method(qualified) {
-            let receiver = name(receiver);
-            return self.methods.iter().any(|wanted| wanted == method)
-                && self.receivers.iter().any(|wanted| wanted == &receiver);
+    /// Whether it names a function.
+    pub(crate) fn matches(&self, name: &DeclaredName) -> bool {
+        if self.names_packages() {
+            return self.packages.contains(name.package);
         }
-        let name = name(qualified);
-        self.function.as_deref() == Some(name.as_str())
-            || self.functions.iter().any(|wanted| wanted == &name)
+        if let Some((receiver, method)) = name.method {
+            return self.methods.contains(method) && self.receivers.contains(receiver);
+        }
+        self.function.as_deref() == Some(name.whole) || self.functions.contains(name.whole)
     }
 
-    pub(crate) fn is_empty(&self) -> bool {
-        self.function.is_none() && self.functions.is_empty() && self.methods.is_empty()
+    /// Whether it names whole packages. What another table says of one function
+    /// there goes first.
+    pub(crate) fn names_packages(&self) -> bool {
+        !self.packages.is_empty()
     }
 }
 
-/// `(*pkg/path.Type[T]).Method` → (`pkg/path.Type[T]`, `Method`).
+/// The name a function is declared with, taken apart once for all tables.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DeclaredName<'a> {
+    whole: &'a str,
+    /// The receiver's type and the method, for a method.
+    method: Option<(&'a str, &'a str)>,
+    package: &'a str,
+}
+
+impl<'a> DeclaredName<'a> {
+    pub(crate) fn new(whole: &'a str) -> DeclaredName<'a> {
+        let method = split_method(whole);
+        DeclaredName {
+            whole,
+            method,
+            package: package_of(method.map_or(whole, |(receiver, _)| receiver)),
+        }
+    }
+}
+
+/// `(*pkg/path.Type).Method` → (`pkg/path.Type`, `Method`).
 fn split_method(qualified: &str) -> Option<(&str, &str)> {
     let rest = qualified.strip_prefix('(')?;
     let close = rest.find(").")?;
@@ -59,11 +75,16 @@ fn split_method(qualified: &str) -> Option<(&str, &str)> {
     Some((receiver, method))
 }
 
-/// A name without its generic type arguments (`pkg.F[int]` → `pkg.F`).
-fn strip_type_args(name: &str) -> String {
-    match name.find('[') {
-        Some(open) => name[..open].to_string(),
-        None => name.to_string(),
+/// The package or module of a function or a type: what comes before the `#`, or
+/// before the first dot after the last slash.
+fn package_of(name: &str) -> &str {
+    if let Some((module, _)) = name.split_once('#') {
+        return module;
+    }
+    let last = name.rfind('/').map_or(0, |slash| slash + 1);
+    match name[last..].find('.') {
+        Some(dot) => &name[..last + dot],
+        None => name,
     }
 }
 
@@ -83,6 +104,9 @@ pub(crate) struct SourceModel {
     /// The properties of such a parameter that are sources; none means all of it.
     #[serde(default)]
     pub(crate) fields: Vec<String>,
+    /// The result of the call holds nothing of its arguments.
+    #[serde(default)]
+    pub(crate) own_result: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -96,42 +120,65 @@ pub(crate) struct SinkModel {
     /// Every argument from this position on is a sink.
     #[serde(default)]
     pub(crate) arguments_from: Option<u16>,
+    /// The result of the call holds nothing of its arguments.
+    #[serde(default)]
+    pub(crate) own_result: Option<bool>,
 }
 
-/// Where a propagator takes taint from: an argument position, the receiver, or
-/// any of them.
+/// A place of a call that a propagator names: an argument by its position, or by a
+/// word `receiver`, `any`, `arguments` or `result`. A field of the object there
+/// follows a dot (`receiver.Stdout`, `0.Body`).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(untagged)]
-pub(crate) enum PropagatorFrom {
+pub(crate) enum Place {
     Argument(u16),
-    /// `"receiver"` or `"any"`.
     Named(String),
 }
 
-impl PropagatorFrom {
-    pub(crate) fn taken(&self) -> Taken {
-        match self {
-            PropagatorFrom::Argument(position) => Taken::Argument(*position),
-            PropagatorFrom::Named(name) if name == "any" => Taken::Any,
-            PropagatorFrom::Named(_) => Taken::Receiver,
-        }
+impl Place {
+    /// The place without its field, and the field.
+    fn parts(&self) -> (Result<u16, &str>, Option<&str>) {
+        let name = match self {
+            Place::Argument(position) => return (Ok(*position), None),
+            Place::Named(name) => name.as_str(),
+        };
+        let (place, field) = match name.split_once('.') {
+            Some((place, field)) => (place, Some(field)),
+            None => (name, None),
+        };
+        (place.parse().map_err(|_| place), field)
     }
-}
 
-/// Where a propagator gives taint to: what an argument points to, or the result.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(untagged)]
-pub(crate) enum PropagatorTo {
-    Argument(u16),
-    Named(Given),
-}
+    pub(crate) fn taken(&self) -> Result<(Taken, Option<&str>), String> {
+        let (place, field) = self.parts();
+        let taken = match place {
+            Ok(position) => Taken::Argument(position),
+            Err("any") => Taken::Any,
+            Err("receiver") => Taken::Receiver,
+            Err(other) => {
+                return Err(format!(
+                    "unknown `from` `{other}` (expected a position, `receiver` or `any`)"
+                ));
+            }
+        };
+        Ok((taken, field))
+    }
 
-impl PropagatorTo {
-    pub(crate) fn given(&self) -> Given {
-        match self {
-            PropagatorTo::Argument(position) => Given::Argument(*position),
-            PropagatorTo::Named(given) => *given,
-        }
+    pub(crate) fn given(&self) -> Result<(Given, Option<&str>), String> {
+        let (place, field) = self.parts();
+        let given = match place {
+            Ok(position) => Given::Argument(position),
+            Err("arguments") => Given::Arguments,
+            Err("receiver") => Given::Receiver,
+            Err("result") => Given::Result,
+            Err(other) => {
+                return Err(format!(
+                    "unknown `to` `{other}` (expected a position, `arguments`, `receiver` or \
+                     `result`)"
+                ));
+            }
+        };
+        Ok((given, field))
     }
 }
 
@@ -139,9 +186,39 @@ impl PropagatorTo {
 pub(crate) struct PropagatorModel {
     #[serde(flatten)]
     pub(crate) target: Target,
-    pub(crate) from: PropagatorFrom,
-    /// The argument whose pointee gets the taint, or `"result"`.
-    pub(crate) to: PropagatorTo,
+    pub(crate) from: Place,
+    /// The argument whose pointee gets the taint, `"arguments"`, `"receiver"` or
+    /// `"result"`.
+    pub(crate) to: Place,
+    /// Which of several results it is.
+    #[serde(default)]
+    pub(crate) result: Option<u16>,
+    /// What goes over is a copy. Without it, what is written later below `to`
+    /// reaches the object at `from` too.
+    #[serde(default)]
+    pub(crate) fresh: Option<bool>,
+    /// The function does nothing with what no table of it names. Without it, a value
+    /// passed there is one that leaves the program.
+    #[serde(default)]
+    pub(crate) only: Option<bool>,
+}
+
+/// Functions through which nothing flows, but into an error.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+pub(crate) struct OpaqueModel {
+    #[serde(flatten)]
+    pub(crate) target: Target,
+    /// What is written to an object of this type that comes from code outside the
+    /// program ends there. The table names no function then.
+    #[serde(default)]
+    pub(crate) parameter_type: Option<String>,
+    /// The field of the object that is so, or all of it.
+    #[serde(default)]
+    pub(crate) field: Option<String>,
+    /// The interface whose objects can come back to the program when it makes one: the
+    /// type itself, unless it is given.
+    #[serde(default)]
+    pub(crate) unless_made: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -153,7 +230,7 @@ pub(crate) struct Models {
     #[serde(default, rename = "sanitizer")]
     pub(crate) sanitizers: Vec<Target>,
     #[serde(default, rename = "opaque")]
-    pub(crate) opaque: Vec<Target>,
+    pub(crate) opaque: Vec<OpaqueModel>,
     #[serde(default, rename = "propagator")]
     pub(crate) propagators: Vec<PropagatorModel>,
 }
@@ -226,14 +303,43 @@ impl Models {
         let target = |target: &Target| Matcher::Target(target.clone());
         ExternalModels {
             sanitizers: self.sanitizers.iter().map(target).collect(),
-            opaque: self.opaque.iter().map(target).collect(),
+            opaque: self
+                .opaque
+                .iter()
+                .filter(|it| it.parameter_type.is_none())
+                .map(|it| target(&it.target))
+                .collect(),
+            ending: self
+                .opaque
+                .iter()
+                .filter_map(|model| {
+                    let type_name = model.parameter_type.clone()?;
+                    Some(Ending {
+                        unless_made: model.unless_made.clone().unwrap_or(type_name.clone()),
+                        type_name,
+                        field: model.field.clone(),
+                    })
+                })
+                .collect(),
             propagators: self
                 .propagators
                 .iter()
-                .map(|model| Propagator {
-                    callee: target(&model.target),
-                    from: model.from.taken(),
-                    to: model.to.given(),
+                .filter_map(|model| {
+                    // A table that names another place was refused when it was read.
+                    let (from, from_field) = model.from.taken().ok()?;
+                    let (to, to_field) = model.to.given().ok()?;
+                    Some(Propagator {
+                        callee: target(&model.target),
+                        from,
+                        from_field: from_field.map(str::to_string),
+                        to: match (to, model.result) {
+                            (Given::Result, Some(position)) => Given::OneResult(position),
+                            (given, _) => given,
+                        },
+                        to_field: to_field.map(str::to_string),
+                        fresh: model.fresh == Some(true),
+                        only: model.only == Some(true),
+                    })
                 })
                 .collect(),
             known: self
@@ -243,6 +349,15 @@ impl Models {
                 .chain(self.sinks.iter().map(|model| &model.target))
                 .map(target)
                 .collect(),
+            own_results: {
+                let sources = self.sources.iter().map(|it| (&it.target, it.own_result));
+                let sinks = self.sinks.iter().map(|it| (&it.target, it.own_result));
+                sources
+                    .chain(sinks)
+                    .filter(|(_, own)| *own == Some(true))
+                    .map(|(it, _)| target(it))
+                    .collect()
+            },
         }
     }
 }

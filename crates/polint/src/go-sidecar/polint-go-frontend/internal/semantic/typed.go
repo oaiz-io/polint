@@ -1,11 +1,14 @@
 package semantic
 
 import (
+	"cmp"
 	"go/ast"
 	"go/token"
 	"go/types"
+	"slices"
 	"sort"
 	"strconv"
+	"strings"
 
 	"golang.org/x/tools/go/callgraph"
 	"golang.org/x/tools/go/callgraph/vta"
@@ -176,6 +179,7 @@ func (e *emitter) emitCallEdges(prog *ssa.Program, sites []dynamicSite) {
 // rows and the flow bodies, with the class-hierarchy answer built on demand.
 type callGraphAnalysis struct {
 	funcs     map[*ssa.Function]bool
+	ordered   []*ssa.Function
 	graph     *callgraph.Graph
 	byCaller  map[*ssa.Function]map[ssa.CallInstruction][]*ssa.Function
 	hierarchy func(ssa.CallInstruction) []*ssa.Function
@@ -205,9 +209,34 @@ func (cg *callGraphAnalysis) callees(caller *ssa.Function, call ssa.CallInstruct
 				}
 			}
 		}
+		for _, callees := range bySite {
+			slices.SortFunc(callees, func(a, b *ssa.Function) int { return strings.Compare(functionName(a), functionName(b)) })
+		}
 		cg.byCaller[caller] = bySite
 	}
 	return bySite[call]
+}
+
+// inOrder are the functions by name, and by file and place where two have the same name.
+// What is collected from them has the same order in every run. A position alone does not
+// say which of two files comes first, because files are read side by side.
+func (cg *callGraphAnalysis) inOrder() []*ssa.Function {
+	if cg.ordered == nil {
+		cg.ordered = make([]*ssa.Function, 0, len(cg.funcs))
+		names := make(map[*ssa.Function]string, len(cg.funcs))
+		for fn := range cg.funcs {
+			cg.ordered = append(cg.ordered, fn)
+			names[fn] = functionName(fn)
+		}
+		slices.SortFunc(cg.ordered, func(a, b *ssa.Function) int {
+			if order := strings.Compare(names[a], names[b]); order != 0 {
+				return order
+			}
+			first, second := a.Prog.Fset.Position(a.Pos()), b.Prog.Fset.Position(b.Pos())
+			return cmp.Or(strings.Compare(first.Filename, second.Filename), first.Offset-second.Offset, strings.Compare(a.String(), b.String()))
+		})
+	}
+	return cg.ordered
 }
 
 // hierarchyCallees are the class-hierarchy candidates of a dynamic call.

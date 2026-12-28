@@ -6,20 +6,22 @@
 use std::path::Path;
 
 use crate::analysis_neutral::taint::models::{
-    Models, PropagatorFrom, PropagatorModel, SinkModel, SourceModel, Target,
+    Models, OpaqueModel, PropagatorModel, SinkModel, SourceModel, Target,
 };
+use crate::analysis_neutral::taint::solver::Given;
 use crate::diagnostics::{Diagnostic, TextRange};
 use crate::go::model_files::{ModelFile, model_files};
 
 /// The keys a table of each kind may have.
-const TARGET_KEYS: &[&str] = &["function", "functions", "receivers", "methods"];
-const SOURCE_KEYS: &[&str] = &["kind", "output", "argument", "parameter_type"];
+const TARGET_KEYS: &[&str] = &["function", "functions", "receivers", "methods", "packages"];
+const SOURCE_KEYS: &[&str] = &["kind", "output", "argument", "parameter_type", "own_result"];
 /// A key only a TypeScript source has.
 const FIELDS_KEY: &str = "fields";
 /// What the names of Go's tables start with.
 pub(crate) const GO_PREFIX: &str = "go_flow_";
-const SINK_KEYS: &[&str] = &["kind", "arguments", "arguments_from"];
-const PROPAGATOR_KEYS: &[&str] = &["from", "to"];
+const SINK_KEYS: &[&str] = &["kind", "arguments", "arguments_from", "own_result"];
+const OPAQUE_KEYS: &[&str] = &["parameter_type", "field", "unless_made"];
+const PROPAGATOR_KEYS: &[&str] = &["from", "to", "result", "fresh", "only"];
 
 /// The built-in models and a repository's own.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -47,6 +49,7 @@ pub(crate) fn problem_diagnostic(problem: &str) -> Diagnostic {
 /// starts with `prefix` (`go_flow_`).
 pub(crate) fn load(root: &Path, built_in: &str, prefix: &str) -> FlowModels {
     let mut models = Models::parse(built_in).expect("the built-in flow models parse");
+    settle(&mut models, prefix);
     let mut problems = Vec::new();
     let mut digest_parts = vec![built_in.to_string()];
     for ModelFile { name, text } in model_files(root) {
@@ -79,6 +82,7 @@ pub(crate) fn load(root: &Path, built_in: &str, prefix: &str) -> FlowModels {
                 }
             }
         }
+        settle(&mut read, prefix);
         if read != Models::default() {
             digest_parts.push(name);
             digest_parts.push(text);
@@ -90,6 +94,23 @@ pub(crate) fn load(root: &Path, built_in: &str, prefix: &str) -> FlowModels {
         models,
         problems,
         digest: crate::internal_core::stable_hash(&parts),
+    }
+}
+
+/// What the tables that do not say so mean. What a TypeScript source or sink returns
+/// is its own, a propagator there gives a copy, and what no table names goes nowhere:
+/// the program shows the rest at the call. For Go none of it is known.
+fn settle(models: &mut Models, prefix: &str) {
+    let settled = Some(prefix != GO_PREFIX);
+    for source in &mut models.sources {
+        source.own_result = source.own_result.or(settled);
+    }
+    for sink in &mut models.sinks {
+        sink.own_result = sink.own_result.or(settled);
+    }
+    for propagator in &mut models.propagators {
+        propagator.fresh = propagator.fresh.or(settled);
+        propagator.only = propagator.only.or(settled);
     }
 }
 
@@ -110,7 +131,8 @@ fn read_table(
             keys.chain(fields).collect()
         }
         "sink" => TARGET_KEYS.iter().chain(SINK_KEYS).copied().collect(),
-        "sanitizer" | "opaque" => TARGET_KEYS.to_vec(),
+        "sanitizer" => TARGET_KEYS.to_vec(),
+        "opaque" => TARGET_KEYS.iter().chain(OPAQUE_KEYS).copied().collect(),
         "propagator" => TARGET_KEYS.iter().chain(PROPAGATOR_KEYS).copied().collect(),
         _ => return Err(format!("unknown table `{prefix}{kind}`")),
     };
@@ -152,25 +174,26 @@ fn read_table(
             check_target(&model.target)?;
             models.sinks.push(model);
         }
-        "sanitizer" | "opaque" => {
+        "sanitizer" => {
             let target: Target = entry.clone().try_into().map_err(parse_error)?;
             check_target(&target)?;
-            if kind == "sanitizer" {
-                models.sanitizers.push(target);
-            } else {
-                models.opaque.push(target);
+            models.sanitizers.push(target);
+        }
+        "opaque" => {
+            let model: OpaqueModel = entry.clone().try_into().map_err(parse_error)?;
+            if model.parameter_type.is_none() {
+                check_target(&model.target)?;
+            } else if model.target != Target::default() {
+                return Err("`parameter_type` goes with no function".to_string());
             }
+            models.opaque.push(model);
         }
         _ => {
-            let mut model: PropagatorModel = entry.clone().try_into().map_err(parse_error)?;
-            if prefix == GO_PREFIX {
-                // Go moves taint into an argument, and from one or the receiver.
-                if let Some(to) = table.get("to") {
-                    to.clone().try_into::<u16>().map_err(parse_error)?;
-                }
-                if let PropagatorFrom::Named(from) = &mut model.from {
-                    *from = "receiver".to_string();
-                }
+            let model: PropagatorModel = entry.clone().try_into().map_err(parse_error)?;
+            model.from.taken()?;
+            let (to, _) = model.to.given()?;
+            if model.result.is_some() && to != Given::Result {
+                return Err("`result` needs `to = \"result\"`".to_string());
             }
             check_target(&model.target)?;
             models.propagators.push(model);
@@ -179,8 +202,8 @@ fn read_table(
     Ok(())
 }
 
-/// A model names functions by `function`/`functions`, or by both `receivers`
-/// and `methods`, not by both forms.
+/// A model names functions by `function`/`functions`, by both `receivers` and
+/// `methods`, or by `packages`, in one of these forms.
 fn check_target(target: &Target) -> Result<(), String> {
     let names_functions = target
         .function
@@ -188,6 +211,14 @@ fn check_target(target: &Target) -> Result<(), String> {
         .is_some_and(|function| !function.trim().is_empty())
         || !target.functions.is_empty();
     let names_methods = !target.receivers.is_empty() && !target.methods.is_empty();
+    let has_other = names_functions || !target.receivers.is_empty() || !target.methods.is_empty();
+    if target.names_packages() {
+        return if has_other {
+            Err("`packages` names every function there, and goes with no other name".to_string())
+        } else {
+            Ok(())
+        };
+    }
     match (names_functions, names_methods) {
         (true, true) => Err(
             "name either a `function` (or `functions`) or `receivers` and `methods`, not both"

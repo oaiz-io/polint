@@ -137,6 +137,8 @@ fn every_program_gets_its_answer_and_no_flow_is_lost_in_silence() {
                     FlowSource::model("http_request")
                 } else if program.name.starts_with("process: ") {
                     FlowSource::model("process_input")
+                } else if program.name.starts_with("fill: ") {
+                    FlowSource::call_argument_pointee("fill", 0)
                 } else {
                     FlowSource::call_result("input")
                 };
@@ -250,7 +252,7 @@ fn every_built_in_function_keeps_or_drops_the_value_as_its_model_says() {
             ));
             keeps.push(kept);
         }
-        if target.receivers == ["?"] {
+        if target.receivers.contains("?") {
             for method in &target.methods {
                 let at = lines.len();
                 lines.push(format!(
@@ -263,7 +265,8 @@ fn every_built_in_function_keeps_or_drops_the_value_as_its_model_says() {
     for propagator in &models.propagators {
         add(&propagator.target, true);
     }
-    for target in models.sanitizers.iter().chain(&models.opaque) {
+    let opaque = models.opaque.iter().map(|model| &model.target);
+    for target in models.sanitizers.iter().chain(opaque) {
         add(target, false);
     }
     let kept: Vec<usize> = (0..lines.len()).filter(|at| keeps[*at]).collect();
@@ -752,36 +755,33 @@ fn a_method_of_a_guessed_request_is_a_guess() {
 }
 
 #[test]
-fn only_a_strict_programs_added_bodies_are_left_out_of_a_path() {
-    for (strict, steps) in [(false, 3), (true, 2)] {
-        let mut program = FlowProgram::default();
-        program.strict = strict;
-        for file in ["app.go", ""] {
-            program.add(FlowFunction {
-                name: format!("body of {file}"),
-                file: file.to_string(),
-                ..FlowFunction::default()
-            });
-        }
-        let at = |line| Pos {
-            line,
-            ..Pos::default()
-        };
-        let flow = solver::Flow {
-            source: SourceSpec::UnknownOrigin,
-            source_function: 0,
-            source_pos: at(1),
-            sink: SinkSpec::Return,
-            sink_function: 0,
-            sink_pos: at(3),
-            sink_argument: None,
-            steps: vec![(0, at(1)), (1, at(2)), (0, at(3))],
-            precision: solver::Precision::Exact,
-            unknowns: std::collections::BTreeSet::new(),
-        };
-        let flow = sdk_flow(&program, &std::collections::BTreeMap::new(), &flow);
-        assert_eq!(flow.steps.len(), steps, "strict: {strict}");
+fn bodies_without_a_file_are_left_out_of_a_path() {
+    let mut program = FlowProgram::default();
+    for file in ["app.go", ""] {
+        program.add(FlowFunction {
+            name: format!("body of {file}"),
+            file: file.to_string(),
+            ..FlowFunction::default()
+        });
     }
+    let at = |line| Pos {
+        line,
+        ..Pos::default()
+    };
+    let flow = solver::Flow {
+        source: SourceSpec::UnknownOrigin,
+        source_function: 0,
+        source_pos: at(1),
+        sink: SinkSpec::Return,
+        sink_function: 0,
+        sink_pos: at(3),
+        sink_argument: None,
+        steps: vec![(0, at(1)), (1, at(2)), (0, at(3))],
+        precision: solver::Precision::Exact,
+        unknowns: std::collections::BTreeSet::new(),
+    };
+    let flow = sdk_flow(&program, &std::collections::BTreeMap::new(), &flow);
+    assert_eq!(flow.steps.len(), 2);
 }
 
 #[test]

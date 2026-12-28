@@ -120,7 +120,7 @@ impl<'p> Exposure<'p> {
                             let writes = writes.by_field.entry(*field).or_default();
                             writes.push((id, *value));
                         }
-                        Some(Step::Elem) => writes.elements.push((id, *value)),
+                        Some(Step::Property) => writes.elements.push((id, *value)),
                         _ => {}
                     },
                     StmtKind::Call { dst: Some(dst), .. } => {
@@ -189,7 +189,7 @@ impl<'p> Exposure<'p> {
                         target: Operand::Slot(target),
                         path,
                         ..
-                    } if path.last() == Some(&Step::Elem)
+                    } if path.last() == Some(&Step::Property)
                         && !self.created.contains(&(id, *target)) =>
                     {
                         self.expose(id, *target);

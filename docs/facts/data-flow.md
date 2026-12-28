@@ -192,7 +192,8 @@ pub(crate) fn request_to_sql(ctx: &mut RuleCtx<'_>, flow: DataFlow<'_>) -> RuleR
         .untracked(FlowValueKind::Number);
     let answer = flow.flows(&spec);
     for found in &answer.flows {
-        if found.precision <= FlowPrecision::SetupAware {
+        // Leaves out `Heuristic`. Most real flows are `Conservative`.
+        if found.precision <= FlowPrecision::Conservative {
             ctx.report(found.diagnostic(ctx.rule_id(), "request data builds SQL text"));
         }
     }
@@ -228,35 +229,130 @@ pub(crate) fn request_to_sql(ctx: &mut RuleCtx<'_>, flow: DataFlow<'_>) -> RuleR
 
 A `Flow` has its `source` and `sink` (`FlowStep`: file, path, line, column,
 function), the `sink_argument` it reaches (the written position from 0; a
-method's receiver is 0 and moves the others up by one), its `steps` source to
+method's receiver is 0 and moves the others up by one; in a variadic call each
+argument keeps its own position, but not where a variadic method is called through a
+variable that holds it, `add := list.add; add(a, b)`), its `steps` source to
 sink, its `precision` and its `unknowns`. `flow.diagnostic(rule_id, message)` reports at
 the sink with the path as structured evidence, one located step per edge, which
 SARIF output renders as a code flow.
 
-`precision` is the least certain step:
+`precision` is the least certain step. It means the same for every language:
 
-- `Exact`: every call passed has one known callee, and every library function
-  passed is modelled.
-- `SetupAware`: a call was resolved by variable-type analysis.
-- `Conservative`: the path passes a class-hierarchy candidate, a call with no
-  known callee, a package variable, or a library function without a model,
-  which is assumed to pass its arguments to its result.
-- `Heuristic`: the path enters a function literal assumed to be called by the
-  library function it was passed to.
+- `Exact`: the value itself reaches the sink, through variables and calls that each
+  have one known callee.
+- `SetupAware`: the same, but variable-type analysis found the one callee of a call.
+- `Conservative`: the value can reach the sink. The path passes a library function,
+  a call with several or no known callees, or a place another write can have changed:
+  a field, an element, a package or captured variable, the bytes of a text, any list,
+  or a part cut out of one. A built-in function that picks one of its arguments, such
+  as `min`, gives no more either. So does a path on which more was tracked than the
+  value: long access paths are cut, and what is read below the cut need not be it.
+  In Go a field is no such place while nothing else can write to it, see
+  [below](#how-go-is-analysed).
+- `Heuristic`: the path enters a function that a library function is assumed to call
+  because it was given it.
 
-`FlowAnswer::unknowns` and `Flow::unknowns` name what limited the search: a
-package's step budget (`UnitBudget`), the question's deadline (`Deadline`),
-calls nested too deep or a recursive cycle that did not settle (`CallDepth`),
-dynamic calls with no known callee (`UnresolvedCall`), and a missing flow
-program for a scanned language (`NoProgram`). TypeScript and JavaScript add
-four more (see [Unknown values](#unknown-values)). If a budget, deadline or
-depth limit cuts the search short, a program is missing, or one of those four
-is present, `is_complete()` is false. An empty answer then leaves the question
-open.
+A rule about what a program *can* do, such as request data in SQL text, should keep
+`Conservative` flows: `fmt.Sprintf` and `strings.Builder` are library functions.
 
 `Exact` says that a path through the control flow carries the value to the sink.
 It does not say that the conditions on that path can hold together:
 `let x = input(); if (b) x = "ls"; run(x)` is an exact flow, in Go as well.
+
+`FlowAnswer::unknowns` and `Flow::unknowns` name what limited the search: a
+package's step budget (`UnitBudget`), the question's deadline (`Deadline`), a
+recursive cycle that did not settle (`CallDepth`), dynamic calls with no known callee
+(`UnresolvedCall`), a missing flow program for a scanned language (`NoProgram`),
+and the [unknown values](#unknown-values). With any of them but `UnresolvedCall`,
+`is_complete()` is false. An empty answer then leaves the question open.
+
+#### Unknown values
+
+An answer without flows can mean that there is none, or that the value was lost. The
+answer names the places where the analysis saw that it lost one. There are
+[cases it does not see](#what-a-complete-answer-means).
+
+- `LeavesProgram`: a tracked value entered a function without a body or a model, or
+  left a function that code outside the program can call. An answer names the first
+  such place of each function and called function, because a model of the called one
+  settles all of them. The unknowns of a flow name every place in the functions its
+  path is in; a helper that only gave a value back or wrote it to a variable is not
+  one of them. In Go also the value of a `panic`, and in TypeScript one that is
+  thrown or yielded.
+- `UntrackedValue`: once for each function, a tracked value that is written below an
+  object another place can hold and that is not followed there: what a function of
+  the program returned (`current().name = x`), what a constructor stored
+  (`wrap.inner.name = x`), what a variable or property shares, or what the library
+  passes to a function it calls. That includes an object a source fills:
+
+  ```ts
+  const shared: any = {}; function get() { return shared; }
+  fill(get());        // the source `call_argument_pointee("fill", 0)`
+  run(shared.name);   // no flow, and the answer is not complete
+  ```
+
+  For TypeScript it also reports `eval`, `with`, JSX, a prototype that is set, and code that was not read.
+- `UnknownOrigin` and `NoModel`: TypeScript and JavaScript only, see
+  [below](#unknown-origins). Go sources are matched by types and names the compiler
+  checked, so a Go question whose sources match nothing is complete.
+
+Most answers about a real server are not complete, because databases, clients and
+templates are libraries. Report the flows, and read the unknowns as the places the
+question is still open. A model of a library function settles its places.
+
+#### What a complete answer means
+
+`is_complete()` without a flow says that no value was seen to go where the analysis
+does not follow it, and none was seen to reach the sink. It is not a proof. In Go, flows
+are known that are missing from a complete answer. In the first three, a value is written
+below something of which all is tracked already, so that the write says nothing new there,
+and the other places that hold the object are not looked at:
+
+- an object that comes out of a context by a tracked key: `ctx.Value(key).(*info).user = name`
+- an object behind one that came out of a library container and is tracked as a whole:
+  `pointer.Load().next.name = name`
+- an object that a method changes which only a template calls, where the template's data is
+  tracked as a whole
+- an object that a function of the program stores in two places two or more levels below what
+  it returns, where the program writes to it by name: after `reply, session := open()`,
+  `reply.page.user.name = name` is not seen in `session.page.user.name`. A decoder that fills
+  `reply` is reported
+- the target of a decoder that is set in a reply taken out of a context, before the reply is
+  filled by another name: `ctx.Value(key).(*reply).ID = &id`, and then
+  `json.Unmarshal(data, reply)`
+- what a default logger writes, where the program changes unseen where that goes: it assigns
+  another handler, logger or file through a pointer (`*handler = *other`), converts the options
+  from a type of its own (`slog.HandlerOptions(own)`), sets a hook by reflection, or replaces
+  the descriptor of a standard stream
+- an object that is sent to a channel by reflection (`reflect.Value.Send`)
+
+An answer also rests on what the tables say of library functions, and a table can say
+too much. The built-in ones follow the documentation and the source of the Go standard
+library, and a repository can write its own. Nothing is said of a value that goes to a
+sink of the question that keeps it, such as a database, and comes back from there, or
+that `unsafe`, assembly or `cgo` moves.
+
+There can be other cases. Do not let a security policy rest on a complete answer alone.
+
+#### What changed for a Go rule
+
+Go used to follow looser rules. Now:
+
+- **More flows.** Values are followed through buffers and builders, package variables,
+  any number of returning functions, what the library calls back, functions kept in
+  lists, maps, structs and channels, and targets inside the object a decoder fills.
+- **Lower tiers.** A flow through a library function, an element, bytes or a package
+  variable was often `Exact` and is `Conservative`, and so is one through most fields.
+  A rule that keeps only `Exact` and `SetupAware` flows reports less, so check that
+  filter.
+- **`is_complete()` says more.** It was true even when a value was lost. Now it is
+  false when a value goes where the analysis does not follow it, which is so for most
+  questions about a server. See [what it cannot promise](#what-a-complete-answer-means).
+- **A variadic argument has its position.** `call_argument("record", 0)` no longer gets
+  what is passed as the second argument of `record(items ...string)`. A variadic
+  method that is called through a variable (`add := list.add`) is the exception: a
+  value in one of its arguments counts for every position.
+- A path no longer lists functions the compiler made, which have no line.
 
 ### How Go is analysed
 
@@ -276,17 +372,54 @@ The solver then:
   functions are recomputed until none changes, and one recomputed to the same
   answer wakes no caller;
 - returns taint that reaches a source function's results or what its pointer
-  parameters point to to every caller of it, and taint written to a package
-  variable to every function using it;
+  parameters point to to every caller of it, through any number of them, and taint
+  written to a package variable to every function using it;
 - reports one flow per sink site, through the summary nearest the source.
 
 Memory is not flow-sensitive: a field, element or map entry that once held a
 tracked value keeps it after it is overwritten, and a map's keys and values
-share one place. Values flow into a function literal through its captured
-variables; one passed to a library function is assumed called by it
-(`Heuristic`). Questions are answered at rule time, a few seconds each on a
-program of hundreds of packages; each package has a step budget of two million
-facts per question and each question a two-minute deadline.
+share one place. Such a flow is `Conservative`. A field stays certain only where
+nothing can change it: in a local variable whose address goes nowhere, or when no
+statement assigns the field once its object is made, no library function gets the
+object, and no pointer to it is converted to another type. A flow through bytes or
+another list is never more than `Conservative`.
+
+What `append` adds counts as written into the array of its first list too, and what a
+library function gives back shares memory with what it got, unless a table says that it
+is a copy.
+
+A library function that is given a value of any type to fill (`json.Unmarshal(data, &reply)`,
+`rows.Scan(targets...)`) can write to the objects stored behind it: also to the one that
+`reply.Data` points to. That object is found where it is stored by any name of the reply
+that the function, its helpers and its closures use. Where the reply is put into another
+object, comes out of a library container, was made by another function, or is given to
+reflection that stores something, the answer says that a write was not followed.
+
+What a library function is given can be called by it: a function, or a method of an
+object (`fmt.Fprintf` calls the `Write` of its writer). The value is followed there
+as a `Heuristic` flow when the call shows which function or type it is. When it shows
+only an interface (an `io.Writer` parameter, an `any`), the answer has a
+`LeavesProgram` if such a method can keep the value or reach a sink of the question.
+The same holds for a method or function a template calls by name. What such a function
+returns goes where the table of the library function sends what it is given. Without a
+table it goes into the results of that call and the object it is a method of, and the
+answer has a `LeavesProgram`. A log line counts as
+arrived as long as the program gives the default loggers nothing (`log.SetOutput(&buf)`,
+`slog.SetDefault(l)`) but what is known to go to the console: `os.Stdout`, `os.Stderr` and
+`io.Discard`, where the program leaves these variables alone, and the writers, loggers and
+handlers that the library makes of them, with options that have no function. With anything
+else, a call of `log.Print` or `slog.Info` goes the way of any other logger. The two write
+to one another until both are replaced. A function the program exports and also calls
+counts as called only there.
+
+A call of a function value enters every function the program is seen to store in its
+variable or field. Where something else can write there (through a pointer, a `select`, a
+converted struct), or nothing was seen to, a tracked value that goes into the call or
+that the function captured is a `LeavesProgram`.
+
+Questions are answered at rule time, a few seconds each on a program of hundreds of
+packages; each package has a step budget of two million facts per question and each
+question a two-minute deadline.
 
 ### How TypeScript and JavaScript are analysed
 
@@ -322,7 +455,7 @@ several, a flow names the second one with its place, `src/db.ts#raw@120`, and th
 full name finds only this one. `parameter_of_type` takes a written
 type as `express#Request`, or `Request` for a global one.
 
-What each precision means:
+What each precision means here:
 
 - `Exact`: every step is a local copy, text built with `+` or a template, a read
   out of a tracked value, or an awaited promise; every call has one exact callee;
@@ -343,41 +476,21 @@ What each precision means:
   only `Exact` flows does not see plain JavaScript handlers.**
 - `SetupAware` does not occur.
 
-#### Unknown values
+#### Unknown origins
 
-An answer without flows can mean that there is none, or that the value was lost.
-TypeScript and JavaScript answers say which:
+Beside the [unknown values](#unknown-values), a TypeScript or JavaScript answer says
+where a source can be missing:
 
-- `LeavesProgram`: a tracked value entered a function without a body or a model,
-  was thrown or yielded, or left a function that code outside the program can
-  call. An answer names the first such place of each function and called
-  function, because a model of the called one settles all of them. The unknowns
-  of a flow name every place in the functions its path is in; a helper that only
-  gave a value back or wrote it to a variable is not one of them.
-  An argument of a method that is known by its name only (`client.test(x)`) is
-  reported too, unless the object is written as text, a regular expression or an
-  array: another object can have a method of that name.
 - `UnknownOrigin`: a sink of the question gets a value, and the program does not
   show where it comes from: a parameter of a function nothing in the program
   calls or that was handed to a library, the result of a function without a
   model, or a name that nothing defines. The sinks of a found flow are left out.
-- `UntrackedValue`: a function that holds a tracked value uses `eval`, `with` or
-  JSX or sets a prototype, or a file has a syntax error or code the analysis did
-  not read. It also reports, once for each function, a tracked value that is
-  written below an object another place can hold and that is not followed there:
-  what a function of the program returned (`current().name = x`), what a
-  constructor stored (`wrap.inner.name = x`), or what a variable or property
-  shares.
 - `NoModel`: the question names a kind of source or sink that TypeScript has no
   model for, such as `sql` until a `[[ts_flow_sink]]` table adds one.
 
-`is_complete()` is true only without any of them: every tracked value was
-followed to its end, and every sink gets only values whose origin the program
-shows. It then also holds when no source of the question is in the program. Most
-answers on a real server are not complete, because responses, databases and
-templates are libraries. Report the flows, and read the unknowns as the places
-the question is still open. Go answers report no such unknowns: a Go question
-whose sources match nothing is complete.
+An argument of a method that is known by its name only (`client.test(x)`) is a
+`LeavesProgram`, unless the object is written as text, a regular expression or an
+array: another object can have a method of that name.
 
 A misspelled sink matches nothing and gives an empty answer, which is complete if
 no tracked value leaves the program. Test a rule on a flow you know.
@@ -388,8 +501,6 @@ no tracked value leaves the program. Test a rule on a flow you know.
   `LeavesProgram`, and its result is assumed to hold what went in.
 - A sink is a function its model names. `fs-extra` is not `fs`: a path given to
   it is no `file` sink until a `[[ts_flow_sink]]` table names its functions.
-- Taint is followed up through any number of callers, where Go stops after
-  eight.
 - Elements of an array are one place. So are all properties written with an
   unknown key.
 - `throw`, `yield`, `new Promise`, `.call`, `.apply` and `.bind` are reported, not
@@ -435,7 +546,8 @@ every module root, files excluded by build tags, `_test.go` files without
 The built-in Go models (request data a gin or net/http handler reads, Watermill
 message payloads, GORM and `database/sql` query text, commands run, standard
 and structured logging, Watermill publishing, `strconv` and `uuid` parsers as
-sanitizers, comparisons as opaque, JSON and XML decoding as propagators) and the
+sanitizers, comparisons as opaque, and what each function of the standard library
+does with a value) and the
 built-in TypeScript models apply alongside a repository's own tables in `.polint/models/*.toml` (a file larger
 than 1 MiB, or one that resolves outside the repository, is reported and not
 read):
@@ -491,15 +603,42 @@ the sinks `exec` (`child_process`), `code` (`eval`, `Function`, `vm`), `file`
 Number and boolean conversions are sanitizers. `encodeURIComponent` is not one:
 it leaves quotes and parentheses.
 
-A table names functions by `function` (or `functions`), or by `receivers` and
+A table names functions by `function` (or `functions`), by `receivers` and
 `methods` (a method of a named type, through a pointer or not, or an interface
-method). Sources take `output = "result"` (the default) or
+method), or by `packages` (every function and method there; what another table says
+of one of them goes first). Sources take `output = "result"` (the default) or
 `output = "argument"` with an `argument`, or a `parameter_type`; sinks take
-`arguments` or `arguments_from`; propagators move taint from argument `from`
-(or `"receiver"`, or `"any"` of them) into what argument `to` points to, or into
-the `"result"`. `"any"` and `"result"` are for TypeScript only, and so are the `fields`
-of a source with a `parameter_type`: the properties of the parameter that are
-sources. Without them all of it is. `receivers = ["?"]` names
+`arguments` or `arguments_from`.
+
+Propagators move a value:
+
+| Key | Values |
+|---|---|
+| `from` | an argument's position, `"receiver"`, or `"any"` of them |
+| `to` | an argument's position, `"arguments"` or `"receiver"` (what they point to), or `"result"` |
+| `from`, `to` | with a field after a dot, only that part of the object: `"receiver.Stdout"`, `"0.Body"` |
+| `result` | with `to = "result"`: only this one of several results, from 0 |
+| `fresh` | `true` when a copy goes over. Otherwise the two share memory: what is written later to the result reaches the arguments (`json.NewEncoder(&buf)`), and what is written to a stored object reaches it where it is stored |
+| `only` | `true` when nothing happens with what no table of the function names. Otherwise a value passed there is a `LeavesProgram` |
+
+In `[[ts_flow_*]]` tables `fresh` and `only` are `true` unless written, in
+`[[go_flow_*]]` tables `false`. A function that keeps a value in a place no table can
+name needs none: its values are then reported.
+
+In Go an `error` that a library function gives can quote everything that went in. That
+holds for an opaque function and for one with a sanitizer table too; only a
+`sanitizer(function)` of the question itself stops it. An opaque table can also name a
+`parameter_type` instead of functions: what is written to an object of that type that
+code outside the program passes in ends there, or with `field` what is written to that
+field. The built-in one says so of the server's own `http.ResponseWriter`. It does not
+apply once the program makes an object of that interface itself (`unless_made` names
+another one).
+
+`own_result`
+on a source or a sink says whether its result holds nothing of its arguments. In
+`[[ts_flow_*]]` tables it is `true` unless written, in `[[go_flow_*]]` tables
+`false`. `fields`, for TypeScript only, are the properties of a source with a
+`parameter_type` that are sources. Without them all of it is. `receivers = ["?"]` names
 methods on an object whose type the TypeScript program does not show. An invalid table is a
 `polint/flow-model` warning and is left out; the other models still apply. The
 models take part in the run's analysis digests.

@@ -1673,3 +1673,15 @@ function sanitize(x: any): any { return String(x).replace("MARK-7f3a", ""); }
 function identity(x: any): any { return x; }
 const raw = process.argv.length > 0;
 const given = { clean: identity }; exec(identity(input()));
+=== fill: an object two places hold | flow | none, open
+function fill(x: any) { x.a = process.argv[2]; }
+const shared: any = {}; function get() { return shared; }
+fill(get()); exec(shared.a);
+=== fill: an object of the place itself | flow | conservative
+function fill(x: any) { x.a = process.argv[2]; }
+const own: any = {}; fill(own); exec(own.a);
+=== process: another property with a bracket in its name | no flow | none, open
+exec(process["argv[x"]);
+=== fresh: a text two levels below what a function made | no flow | none
+function fresh() { return { page: { user: { name: "" } } }; }
+const reply = fresh(); reply.page.user.name = input(); exec("ls");
