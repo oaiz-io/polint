@@ -253,9 +253,6 @@ pub(crate) struct Unsure {
     /// Slots that hold text, a number or another value that refers to nothing, which no
     /// callee can change.
     pub(crate) text: BTreeSet<Slot>,
-    /// Slots with nothing behind their value that the program reaches in another way: what
-    /// a library function writes there is only seen through the value.
-    pub(crate) bare: BTreeSet<Slot>,
     /// Code the program does not show may call the body.
     pub(crate) exposed: bool,
     /// Constructs that can use any value of the body unseen, with their lines.

@@ -55,7 +55,7 @@ type libraryCallers struct {
 	cg      *callGraphAnalysis
 	held    *heldValues
 	keepers *keepers
-	stored  *storedObjects
+	stores  *programStores
 	// methods caches a type's methods with a body, by name.
 	methods map[types.Type]map[string]*ssa.Function
 	// objects are the types of the program with such methods, found on first use.
@@ -601,6 +601,16 @@ func (b *flowBuilder) libraryCalls(call ssa.CallInstruction, values []ssa.Value,
 			&flowStmt{Op: "call", Builtin: "whole", Dst: slotRef(all), Args: []int{result}},
 			&flowStmt{Op: "call", Builtin: "returned", Args: []int{all}})
 	}
+	unknown := func(at int, args []int, gives bool) {
+		// What it captured goes with it.
+		args = append([]int{at}, args...)
+		called := &flowStmt{Op: "call", Algorithm: "assumed", Iface: "a function given to the library", Args: args, FV: slotRef(at)}
+		if gives {
+			back(called)
+		} else {
+			stmts = append(stmts, called)
+		}
+	}
 	// A function that is called with what was given: `at` is its slot.
 	function := func(value ssa.Value, at int) {
 		signature := value.Type().Underlying().(*types.Signature)
@@ -622,14 +632,7 @@ func (b *flowBuilder) libraryCalls(call ssa.CallInstruction, values []ssa.Value,
 			}
 		}
 		if !held.known || len(held.names) > maxHeldFunctions {
-			// What it captured goes with it.
-			args := append([]int{at}, args...)
-			unknown := &flowStmt{Op: "call", Algorithm: "assumed", Iface: "a function given to the library", Args: args, FV: slotRef(at)}
-			if givesBack(signature) {
-				back(unknown)
-			} else {
-				stmts = append(stmts, unknown)
-			}
+			unknown(at, args, givesBack(signature))
 		}
 	}
 	unseen := func(can unseenMethods, at int) {
@@ -669,6 +672,9 @@ func (b *flowBuilder) libraryCalls(call ssa.CallInstruction, values []ssa.Value,
 			}
 			held := b.newSlot('.')
 			b.add(&flowStmt{Op: "load", Dst: slotRef(held), A: from, Step: fieldStep(typ, field.index)}, call.Pos())
+			if field.handed {
+				unknown(held, handed(1), true)
+			}
 			kinds := make(map[string]bool)
 			for _, value := range field.values {
 				kind := canonicalTypeString(value.Type())

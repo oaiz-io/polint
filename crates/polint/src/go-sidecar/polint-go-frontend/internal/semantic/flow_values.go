@@ -2,6 +2,7 @@ package semantic
 
 import (
 	"go/types"
+	"slices"
 	"sort"
 
 	"golang.org/x/tools/go/ssa"
@@ -421,44 +422,58 @@ func hasSource(prog *ssa.Program, pkg *types.Package) bool {
 type libraryField struct {
 	index  int
 	values []ssa.Value
+	// handed says that its address goes elsewhere, and that more can be put there.
+	handed bool
 }
 
 // libraryFields finds those fields, by the type that has them.
 func (l *libraryCallers) libraryFields(typ types.Type) []libraryField {
 	if !l.filled {
 		l.filled = true
-		found := make(map[*types.Named]map[int][]ssa.Value)
+		l.fills = make(map[*types.Named][]libraryField)
+		filled := func(address *ssa.FieldAddr) *libraryField {
+			named, ok := types.Unalias(pointee(address.X.Type())).(*types.Named)
+			if !ok || l.isProgram(named) {
+				return nil
+			}
+			fields := l.fills[named.Origin()]
+			at := slices.IndexFunc(fields, func(field libraryField) bool { return field.index == address.Field })
+			if at < 0 {
+				at = len(fields)
+				fields = append(fields, libraryField{index: address.Field})
+				l.fills[named.Origin()] = fields
+			}
+			return &fields[at]
+		}
 		for fn := range l.cg.funcs {
 			for _, block := range fn.Blocks {
 				for _, instr := range block.Instrs {
-					store, ok := instr.(*ssa.Store)
-					if !ok {
-						continue
+					switch instr := instr.(type) {
+					case *ssa.FieldAddr:
+						held := pointee(instr.Type())
+						if !isFunction(held) && !types.IsInterface(held) || !isHanded(instr) {
+							continue
+						}
+						if field := filled(instr); field != nil {
+							field.handed = true
+						}
+					case *ssa.Store:
+						address, ok := instr.Addr.(*ssa.FieldAddr)
+						if !ok || !l.canHide(instr.Val) {
+							continue
+						}
+						if field := filled(address); field != nil {
+							field.values = append(field.values, instr.Val)
+						}
 					}
-					field, ok := store.Addr.(*ssa.FieldAddr)
-					if !ok {
-						continue
-					}
-					named, ok := types.Unalias(pointee(field.X.Type())).(*types.Named)
-					if !ok || l.isProgram(named) || !l.canHide(store.Val) {
-						continue
-					}
-					origin := named.Origin()
-					if found[origin] == nil {
-						found[origin] = make(map[int][]ssa.Value)
-					}
-					found[origin][field.Field] = append(found[origin][field.Field], store.Val)
 				}
 			}
 		}
-		l.fills = make(map[*types.Named][]libraryField)
-		for named, fields := range found {
-			for index, values := range fields {
-				sort.Slice(values, func(i, j int) bool { return values[i].Pos() < values[j].Pos() })
-				l.fills[named] = append(l.fills[named], libraryField{index: index, values: values})
-			}
-			fields := l.fills[named]
+		for _, fields := range l.fills {
 			sort.Slice(fields, func(i, j int) bool { return fields[i].index < fields[j].index })
+			for _, field := range fields {
+				sort.Slice(field.values, func(i, j int) bool { return field.values[i].Pos() < field.values[j].Pos() })
+			}
 		}
 	}
 	named, ok := types.Unalias(pointee(typ)).(*types.Named)
@@ -466,6 +481,23 @@ func (l *libraryCallers) libraryFields(typ types.Type) []libraryField {
 		return nil
 	}
 	return l.fills[named.Origin()]
+}
+
+// isHanded says whether the address of a field is used for more than to read the field or
+// to store something there.
+func isHanded(field *ssa.FieldAddr) bool {
+	for _, use := range *field.Referrers() {
+		switch use := use.(type) {
+		case *ssa.DebugRef, *ssa.UnOp, *ssa.FieldAddr:
+		case *ssa.Store:
+			if use.Addr != field {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 // canHide says whether a value that goes into a library type can be a function of the

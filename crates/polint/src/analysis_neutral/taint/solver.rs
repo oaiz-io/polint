@@ -1994,9 +1994,6 @@ impl<'p> Solver<'p> {
             return false;
         }
         if let Some(value) = fact.path.behind() {
-            if self.program.function(id).unsure.bare.contains(&fact.slot) {
-                return false;
-            }
             // No fact of a value says what is behind it, but one of a value around it does.
             let facts = &self.frames[frame].facts;
             let around = |len| Path::join(&value[..len], &[Step::Behind], self.query.k);
@@ -4082,7 +4079,7 @@ fn pointed_to(function: &FlowFunction, slot: Slot, k: usize) -> impl Iterator<It
 
 /// What a library function writes to when it fills an argument.
 fn filled_in(function: &FlowFunction, slot: Slot, k: usize) -> impl Iterator<Item = Fact> {
-    let behind = function.is_filled_deeply(slot) && !function.unsure.bare.contains(&slot);
+    let behind = function.is_filled_deeply(slot);
     let behind = behind.then(|| Fact::new(slot, Path::limited([Step::Behind], k)));
     pointed_to(function, slot, k).chain(behind)
 }

@@ -204,8 +204,6 @@ struct GoFlowBodyFrame {
     #[serde(default, deserialize_with = "null_as_empty")]
     plain: Vec<u32>,
     #[serde(default, deserialize_with = "null_as_empty")]
-    bare: Vec<u32>,
-    #[serde(default, deserialize_with = "null_as_empty")]
     made: Vec<String>,
     #[serde(default, deserialize_with = "null_as_empty")]
     has: Vec<GoFlowFieldsFrame>,
@@ -352,7 +350,6 @@ fn lower_flow_body(program: &mut FlowProgram, row: &GoFlowRowFrame) {
         unsure: Unsure {
             may: uncertain_moves(&body.stmts),
             text: plain_values(&body.classes, &body.plain),
-            bare: body.bare.iter().copied().collect(),
             calls: call_shapes(&body.stmts, &stmts),
             ..Unsure::default()
         },

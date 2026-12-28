@@ -68,9 +68,6 @@ import (
 // `plain` has the slots whose value refers to nothing that can be written to, beside
 // those the classes say so of: a struct of texts, or an interface that holds a number.
 //
-// `bare` has the slots with nothing behind their value that the program reaches in another
-// way.
-//
 // `made` names the interfaces of the library that the body makes objects into, and `has`
 // the fields of an object where it is taken out of an interface: the receiver of a
 // method, and the value of a type assertion. No other field of the interface's objects
@@ -91,7 +88,6 @@ type flowBody struct {
 	Consts  []string    `json:"consts,omitempty"`
 	Classes string      `json:"classes,omitempty"`
 	Plain   []int       `json:"plain,omitempty"`
-	Bare    []int       `json:"bare,omitempty"`
 	Made    []string    `json:"made,omitempty"`
 	Has     []flowHas   `json:"has,omitempty"`
 	Stmts   []*flowStmt `json:"stmts"`
@@ -189,7 +185,7 @@ func (e *emitter) emitFlowBodies(prog *ssa.Program) {
 	})
 	certain := findCertainMoves(prog, cg)
 	library := newLibraryCallers(prog, cg)
-	library.stored = newStoredObjects(library)
+	library.stores = newProgramStores(library)
 	library.defaults = newDefaults(library)
 	library.defaults.scan()
 	for first := 0; first < len(functions); {
@@ -359,9 +355,6 @@ func (b *flowBuilder) slot(value ssa.Value) int {
 	}
 	if class := b.classes[slot]; (class == '.' || class == 'l' || class == 'a' || class == '*') && !called && !b.library.refers(inside, 0) {
 		b.body.Plain = append(b.body.Plain, slot)
-	}
-	if class := b.classes[slot]; class != 's' && class != 'n' && class != 'b' && b.library.refers(inside, 0) && !b.library.stored.holdsBehind(value, inside) {
-		b.body.Bare = append(b.body.Bare, slot)
 	}
 	if global, ok := value.(*ssa.Global); ok {
 		name := global.Name()
@@ -704,7 +697,7 @@ func (b *flowBuilder) call(call ssa.CallInstruction) {
 		}
 		pos = syntax.Pos()
 	}
-	stmt.Installs = b.library.stored.installs(call)
+	stmt.Installs = b.library.stores.installs(stmt)
 	implied := b.defaultCalls(call, stmt)
 	b.add(stmt, pos)
 	for _, stmt := range implied {

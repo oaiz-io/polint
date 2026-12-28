@@ -183,7 +183,7 @@ func (d *defaults) givesObject(fn *types.Func, call ssa.CallInstruction) bool {
 		return refers
 	}
 	for _, arg := range call.Common().Args[len(call.Common().Args)-params.Len():] {
-		if d.library.stored.canRead(arg) {
+		if !d.library.stores.goesAway(arg) {
 			return true
 		}
 	}

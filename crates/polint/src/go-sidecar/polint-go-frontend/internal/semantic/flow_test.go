@@ -572,37 +572,3 @@ func ask() *log.Logger { return log.Default() }
 		}
 	}
 }
-
-// Nothing is behind a value whose type has no place where the program stores something it
-// reaches in another way.
-func TestFlowBodiesSayWhatHasNothingBehindIt(t *testing.T) {
-	bodies := flowOf(t, `
-import "encoding/json"
-
-type plain struct { Name string; Count int }
-type fresh struct { Item *plain; Tags []string }
-type given struct { Item *plain }
-type open struct { Data any }
-
-func decode(b []byte, v any) { json.Unmarshal(b, v) }
-func one(b []byte) { var v plain; v.Name = "a"; decode(b, &v) }
-func two(b []byte) { v := &fresh{Item: &plain{}}; v.Tags = make([]string, 1); decode(b, v) }
-func three(b []byte) { var p plain; v := &given{Item: &p}; decode(b, v); _ = p.Name }
-func four(b []byte) { var p plain; v := &open{Data: &p}; decode(b, v); _ = p.Name }
-func five(b []byte, l []*plain) { decode(b, &l) }
-`)
-	for name, want := range map[string]bool{"one": true, "two": true, "three": false, "four": false, "five": false} {
-		body := bodies[name]
-		bare := make(map[int]bool)
-		for _, slot := range body.Bare {
-			bare[slot] = true
-		}
-		for _, stmt := range body.Stmts {
-			if stmt.Op == "call" && len(stmt.Callees) == 1 && strings.HasSuffix(stmt.Callees[0], ".decode") {
-				if got := bare[stmt.Args[1]]; got != want {
-					t.Errorf("%s: nothing is behind the value: %v, want %v", name, got, want)
-				}
-			}
-		}
-	}
-}
