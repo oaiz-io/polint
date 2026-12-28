@@ -245,11 +245,20 @@ fn every_go_program_does_what_the_table_says() {
         .map(|at| format!("\trun({at}, p{at}.Run, &p{at}.Choices, &p{at}.Reached)\n"))
         .collect();
     let main = format!(
-        "package main\n\nimport \"fmt\"\n{imports}\n\
+        "package main\n\nimport (\n\t\"fmt\"\n\t\"log\"\n\t\"log/slog\"\n\t\"os\"\n)\n{imports}\n\
+         // A program can change what belongs to the process.\n\
+         var out, err, structured = os.Stdout, os.Stderr, slog.Default()\n\n\
+         func reset() {{\n\
+         \tos.Stdout, os.Stderr = out, err\n\
+         \tslog.SetDefault(structured)\n\
+         \tlog.SetOutput(err)\n\
+         \tlog.SetPrefix(\"\")\n\
+         \tlog.SetFlags(log.LstdFlags)\n\
+         }}\n\n\
          func run(at int, run func(), choices *int, reached *bool) {{\n\
          \tfor way := range 16 {{\n\
          \t\t*choices = way\n\
-         \t\tfunc() {{ defer func() {{ recover() }}(); run() }}()\n\
+         \t\tfunc() {{ defer reset(); defer func() {{ recover() }}(); run() }}()\n\
          \t}}\n\
          \tif *reached {{ fmt.Printf(\"\\nREACHED %d\\n\", at) }}\n\
          }}\n\n\
