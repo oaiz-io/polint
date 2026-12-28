@@ -26,7 +26,7 @@ use crate::analysis_neutral::taint::held::{
     FunctionFrom, HeldClosures, Holders, captures, function_from,
 };
 use crate::analysis_neutral::taint::index::{
-    BodyIndex, FxHashMap, FxHashSet, ProgramIndex, Returned, SharedObjects, StoredAt,
+    BodyIndex, Edge, FxHashMap, FxHashSet, ProgramIndex, Returned, SharedObjects, StoredAt,
 };
 use crate::analysis_neutral::taint::ir::{
     Algorithm, Callee, ErrorResult, FlowFunction, FlowProgram, FnId, GIVEN, NO_BODY, Operand, Pos,
@@ -1477,9 +1477,15 @@ impl<'p> Solver<'p> {
     /// callee at `exit`.
     fn exit_into_caller(&self, caller: FnId, stmt: u32, callee: FnId, exit: Exit) -> Vec<Fact> {
         let function = self.program.function(caller);
+        let kind = &function.stmts[stmt as usize].kind;
+        if let (StmtKind::Closure { bindings, .. }, Exit::Free(position, path)) = (kind, exit) {
+            let binding = bindings.get(usize::from(position));
+            let slot = binding.and_then(|binding| binding.slot());
+            return slot.map(|slot| Fact::new(slot, path)).into_iter().collect();
+        }
         let StmtKind::Call {
             dst, args, closure, ..
-        } = &function.stmts[stmt as usize].kind
+        } = kind
         else {
             return Vec::new();
         };
@@ -1973,7 +1979,24 @@ impl<'p> Solver<'p> {
         if !self.program.function(id).can_have(fact.slot, &fact.path) || self.in_given(id, fact) {
             return false;
         }
+        if let Some(Step::Capture(captured, _)) = fact.path.steps().first()
+            && let Some(stmt) = self.index.bodies[id as usize].closure_of[fact.slot as usize]
+            && let StmtKind::Closure {
+                function: Some(Callee::Body(made)),
+                ..
+            } = &self.program.function(id).stmts[stmt as usize].kind
+            && made != captured
+            && self.index.bodies[id as usize].by_dst[fact.slot as usize]
+                .iter()
+                .all(|edge| self.index.bodies[id as usize].edges[*edge as usize].stmt == stmt)
+        {
+            // The value is this closure, and has the variables of no other.
+            return false;
+        }
         if let Some(value) = fact.path.behind() {
+            if self.program.function(id).unsure.bare.contains(&fact.slot) {
+                return false;
+            }
             // No fact of a value says what is behind it, but one of a value around it does.
             let facts = &self.frames[frame].facts;
             let around = |len| Path::join(&value[..len], &[Step::Behind], self.query.k);
@@ -2124,8 +2147,18 @@ impl<'p> Solver<'p> {
             }
             let keeps = self.frames[frame].kept.contains(&fact);
             // Leaving the body.
-            for (stmt, position) in body.returns[slot].iter().filter(|_| behind.is_none()) {
+            // What is behind an object that a body only got is still there when it gives
+            // the object back.
+            let entry = self.frames[frame].entry;
+            let given = entry.is_some_and(|entry| match entry {
+                Entry::Param(_, path) | Entry::Free(_, path) => path.behind().is_some(),
+            });
+            let returns = body.returns[slot].iter();
+            for (stmt, position) in returns.filter(|_| behind.is_none() || given) {
                 self.frames[frame].leave(Exit::Return(*position, fact.path));
+                if behind.is_some() {
+                    continue;
+                }
                 if let Some(sink) = return_sink {
                     self.frames[frame].hits.push(Hit {
                         sink,
@@ -2187,6 +2220,9 @@ impl<'p> Solver<'p> {
                 self.call(frame, function_id, *stmt, None, fact, &mut derived);
             }
             for (fact, origin) in derived.drain(..) {
+                if !function.can_have(fact.slot, &fact.path) {
+                    continue; // There is no such place, so nothing was written.
+                }
                 // Before the fact is added, and the lookup only for a write.
                 let written = (!self.tracing)
                     .then(|| self.written(function_id, fact, origin))
@@ -2201,7 +2237,10 @@ impl<'p> Solver<'p> {
                 self.keep_captured_write(frame, fact, origin, added);
                 if let Some((line, stmt)) = written {
                     self.report_write(frame, function_id, fact, stmt, line);
-                    if added {
+                    // A write behind an object goes to all of its names by itself.
+                    let behind =
+                        matches!(origin, Origin::Move { from, .. } if from.path.behind().is_some());
+                    if added || behind {
                         continue;
                     }
                     if covered.len() < MAX_COVERED {
@@ -2254,14 +2293,34 @@ impl<'p> Solver<'p> {
                 derived.extend(filled.map(|fact| (fact, origin)));
             }
         }
-        self.report_behind(frame, id, fact.slot, value);
-        // An object is also stored there through another name of the place.
+        // An object is also stored there through another name of the place, or another
+        // read of it.
         for edge in edges(&body.by_src[fact.slot as usize]) {
             let (to, from) = (edge.dst_path.steps(), edge.src_path.steps());
-            let kind = &function.stmts[edge.stmt as usize].kind;
-            let name = edge.alias || matches!(kind, StmtKind::Copy { .. });
-            if !name || text.contains(&edge.dst) || !same_steps(value, from) {
+            if text.contains(&edge.dst) || !same_steps(value, from) {
                 continue;
+            }
+            let kind = &function.stmts[edge.stmt as usize].kind;
+            if matches!(kind, StmtKind::Store { .. }) && !body.is_local(edge.dst) {
+                // Another place has the object from then on, and all that uses that one.
+                if !self.tracing {
+                    let line = function.stmts[edge.stmt as usize].pos.line;
+                    self.frames[frame].lose(SHARED_OBJECT, line);
+                }
+                continue;
+            }
+            if let (StmtKind::Closure { .. }, [Step::Capture(target, at)]) = (kind, to) {
+                self.enter_behind(
+                    frame,
+                    id,
+                    edge.stmt,
+                    fact,
+                    fact,
+                    (*target, *at),
+                    true,
+                    derived,
+                );
+                self.report_installer(frame, id, edge, (*target, *at), value);
             }
             let origin = Origin::Move {
                 from: fact,
@@ -2270,47 +2329,173 @@ impl<'p> Solver<'p> {
             let rest = value.get(from.len()..).unwrap_or_default();
             derived.push((at(edge.dst, to, rest, Step::Behind), origin));
         }
-    }
-
-    /// Reports what is written behind a value where a callee may have stored an object: one
-    /// that made the value, or one that got it.
-    fn report_behind(&mut self, frame: usize, id: FnId, slot: Slot, value: &[Step]) {
-        if self.tracing {
-            return;
-        }
-        let shared = &self.index.shared_objects;
-        let body = &self.index.bodies[id as usize];
-        let function = self.program.function(id);
-        let callees = |stmt: u32| {
-            let callees = match &function.stmts[stmt as usize].kind {
-                StmtKind::Call { callees, .. } => callees.as_slice(),
-                _ => &[],
+        // And by a function that gets the object.
+        for (stmt, position) in &body.arg_uses[fact.slot as usize] {
+            if function.call_shape(*stmt).installs && !self.tracing {
+                let line = function.stmts[*stmt as usize].pos.line;
+                self.frames[frame].lose(SHARED_OBJECT, line);
+            }
+            let StmtKind::Call { callees, .. } = &function.stmts[*stmt as usize].kind else {
+                continue;
             };
-            let bodies = callees.iter().filter_map(|callee| match callee {
-                Callee::Body(target) => Some(*target),
-                Callee::External(_) => None,
+            for callee in callees {
+                if let Callee::Body(target) = callee {
+                    let callee = self.program.function(*target);
+                    for at in function.parameters_of(*stmt, *position, callee) {
+                        let target = (*target, at);
+                        self.enter_behind(frame, id, *stmt, fact, fact, target, false, derived);
+                    }
+                }
+            }
+        }
+        if let [Step::Capture(target, at), rest @ ..] = value {
+            for stmt in &body.closure_uses[fact.slot as usize] {
+                let steps = rest.iter().chain(&[Step::Behind]).copied();
+                let inside = Fact::new(fact.slot, Path::limited(steps, k));
+                self.enter_behind(
+                    frame,
+                    id,
+                    *stmt,
+                    fact,
+                    inside,
+                    (*target, *at),
+                    true,
+                    derived,
+                );
+            }
+        }
+        if !self.tracing
+            && let Some(line) = self.shared_by_library(id, fact.slot, value)
+        {
+            self.frames[frame].lose(RETURNED_OBJECT, line);
+        }
+        // One that made it can still have what it stored there.
+        for stmt in &body.results[fact.slot as usize] {
+            let StmtKind::Call { callees, .. } = &function.stmts[*stmt as usize].kind else {
+                continue;
+            };
+            let kept = callees.iter().any(|callee| match callee {
+                Callee::Body(target) => index.shared_objects.returned(*target) != Returned::New,
+                Callee::External(_) => false,
             });
-            (bodies, function.stmts[stmt as usize].pos.line)
-        };
-        for stmt in &body.results[slot as usize] {
-            let (mut bodies, line) = callees(*stmt);
-            if bodies.any(|target| shared.returned(target) != Returned::New) {
+            if kept && !self.tracing {
+                let line = function.stmts[*stmt as usize].pos.line;
                 self.frames[frame].lose(RETURNED_OBJECT, line);
             }
         }
-        let step = value.iter().find(|step| **step != Step::Deref);
-        let at = step.map_or(StoredAt::Element, |step| StoredAt::of(*step));
-        for (stmt, position) in &body.arg_uses[slot as usize] {
-            let (mut bodies, line) = callees(*stmt);
-            let stored = bodies.any(|target| {
-                let callee = self.program.function(target);
-                let mut parameters = function.parameters_of(*stmt, *position, callee);
-                parameters.any(|position| shared.stores_at(target, position, at))
+    }
+
+    /// The line where a library function gave back a value that shares memory with an object
+    /// it was given (`pointer.Load()`), or put another object into it (`pointer.Store(e)`).
+    /// What is written behind the value is then also behind that object.
+    fn shared_by_library(&self, id: FnId, slot: Slot, value: &[Step]) -> Option<u32> {
+        let function = self.program.function(id);
+        let body = &self.index.bodies[id as usize];
+        let shares = |stmt: u32, given: &dyn Fn(Given) -> bool| {
+            let StmtKind::Call { args, .. } = &function.stmts[stmt as usize].kind else {
+                return false;
+            };
+            let matched = self.matches.get(&(id, stmt));
+            let mut moves = matched.into_iter().flat_map(|matched| &matched.propagators);
+            moves.any(|it| {
+                let taken = || self.taken_objects(function, stmt, args, it.from, it.from_field);
+                !it.fresh && given(it.to) && taken().iter().any(|taken| taken.slot != slot)
+            })
+        };
+        let result = |to: Given| match to {
+            Given::Result => true,
+            Given::OneResult(at) => value.first().is_none_or(|it| *it == Step::Result(at)),
+            _ => false,
+        };
+        let results = body.results[slot as usize].iter().copied();
+        let mut results = results.filter(|stmt| shares(*stmt, &result));
+        let mut uses = body.arg_uses[slot as usize].iter().copied();
+        let found = results.next().or_else(|| {
+            let used = uses.find(|(stmt, position)| {
+                let receiver = u16::from(function.call_shape(*stmt).receiver);
+                shares(*stmt, &|to| match to {
+                    Given::Argument(at) => at + receiver == *position,
+                    Given::Arguments => *position >= receiver,
+                    Given::Receiver => receiver > 0 && *position == 0,
+                    Given::Result | Given::OneResult(_) => false,
+                })
             });
-            if stored {
-                self.frames[frame].lose(SHARED_OBJECT, line);
-            }
+            used.map(|(stmt, _)| stmt)
+        });
+        found.map(|stmt| function.stmts[stmt as usize].pos.line)
+    }
+
+    /// Reports a write behind a variable where a closure stores what it is given there, and
+    /// the closure goes to where its calls are not seen.
+    fn report_installer(
+        &mut self,
+        frame: usize,
+        id: FnId,
+        edge: &Edge,
+        (target, at): (FnId, u16),
+        value: &[Step],
+    ) {
+        if self.tracing || target == NO_BODY {
+            return;
         }
+        let shared = &self.index.shared_objects;
+        let params = self.program.function(target).params.len() as u16;
+        let body = &self.index.bodies[id as usize];
+        let slot = edge.dst as usize;
+        let elsewhere = !body.arg_uses[slot].is_empty()
+            || !body.returns[slot].is_empty()
+            || !body.by_src[slot].is_empty();
+        if elsewhere && params > 0 && shared.stores_below(target, params + at, value) {
+            let line = self.program.function(id).stmts[edge.stmt as usize].pos.line;
+            self.frames[frame].lose(SHARED_OBJECT, line);
+        }
+    }
+
+    /// Follows a write behind a value into a body that may store an object there: below a
+    /// parameter, or below a variable it captured where the closure is made.
+    #[allow(clippy::too_many_arguments)]
+    fn enter_behind(
+        &mut self,
+        frame: usize,
+        id: FnId,
+        stmt: u32,
+        fact: Fact,
+        inside: Fact,
+        (target, at): (FnId, u16),
+        captured: bool,
+        derived: &mut Vec<(Fact, Origin)>,
+    ) {
+        let value = inside.path.behind().unwrap_or_default();
+        if target == NO_BODY {
+            return;
+        }
+        let place = if captured {
+            at + self.program.function(target).params.len() as u16
+        } else {
+            at
+        };
+        if !self.index.shared_objects.stores_below(target, place, value) {
+            return;
+        }
+        let path = Path::join(entry_path(value).steps(), &[Step::Behind], self.query.k);
+        let entry = if captured {
+            Entry::Free(at, path)
+        } else {
+            Entry::Param(at, path)
+        };
+        self.enter(frame, id, stmt, fact, (target, entry), derived);
+    }
+
+    /// Whether all of a value is tracked in a summary that was entered with a part of an
+    /// object, or with what a closure captured: what is known of it outside may only be that
+    /// something was written to it.
+    fn is_cut(&self, frame: usize, fact: Fact) -> bool {
+        let entry = self.frames[frame].entry;
+        let within = entry.is_some_and(|entry| match entry {
+            Entry::Param(_, path) => !path.is_empty(),
+            Entry::Free(..) => true,
+        });
+        within && fact.path.is_empty()
     }
 
     /// Notes a write to a captured variable that the body loses sight of: where all of the
@@ -2321,7 +2506,10 @@ impl<'p> Solver<'p> {
             return;
         };
         let write = match captured_write(&fact.path, k) {
-            Some(write) => Some(write).filter(|_| !added),
+            Some(write) => {
+                let known = self.frames[frame].facts.contains(&fact);
+                Some(write).filter(|_| !added && !known)
+            }
             // Where the closure is made, the variable is the body's own.
             None => {
                 let function = self.program.function(self.frames[frame].function);
@@ -2333,7 +2521,6 @@ impl<'p> Solver<'p> {
         };
         let frame = &mut self.frames[frame];
         if let Some(write) = write
-            && !frame.facts.contains(&fact)
             && let btree_map::Entry::Vacant(new) = frame.captured_writes.entry(write)
         {
             new.insert(from);
@@ -2507,6 +2694,8 @@ impl<'p> Solver<'p> {
         let mut first: Option<u32> = None;
         for (fact, line) in covered {
             move_back(body, fact, self.query.k, &mut derived);
+            // What a library function gave back shares memory with what it was given.
+            self.share_with_arguments(id, fact, &mut derived);
             let unseen = derived
                 .drain(..)
                 .any(|(fact, _)| !text.contains(&fact.slot) && !self.holds(frame, fact));
@@ -2787,7 +2976,20 @@ impl<'p> Solver<'p> {
         }
         self.visits += exits.len() as u64;
         let kept = self.summaries[&key].kept.clone();
+        let kind = &self.program.function(caller).stmts[stmt as usize].kind;
+        let unseen = matches!(kind, StmtKind::Call { closure: None, .. });
         for exit in exits {
+            if let Exit::Free(position, path) = exit
+                && unseen
+            {
+                // The call does not show the closure. It writes to where it was made.
+                let frame = &mut self.frames[frame];
+                let write = (target, position, path);
+                if let btree_map::Entry::Vacant(new) = frame.captured_writes.entry(write) {
+                    new.insert(fact);
+                    frame.undelivered.push(write);
+                }
+            }
             for out in self.exit_into_caller(caller, stmt, target, exit) {
                 if !self.can_hold(caller, out) {
                     continue;
@@ -3015,7 +3217,7 @@ impl<'p> Solver<'p> {
             // What is written below the object that holds another reaches that one.
             if given_to
                 && !it.fresh
-                && fact.path.has_memory_step()
+                && (fact.path.has_memory_step() || self.is_cut(frame, fact))
                 && in_field(&fact.path, it.to_field)
             {
                 let origin = Origin::External { from: fact, stmt };
@@ -3866,7 +4068,7 @@ enum Parent {
 /// What an argument points to: behind a pointer, behind each pointer of a list
 /// (`Scan(&a, &b)`), or in a list. An object has no other parts than its properties.
 fn pointed_to(function: &FlowFunction, slot: Slot, k: usize) -> impl Iterator<Item = Fact> {
-    let places: &[&[Step]] = if function.refers_to_object(slot) {
+    let places: &[&[Step]] = if function.refers_to_object(slot) || function.is_pointer(slot) {
         &[&[Step::Deref]]
     } else if !function.lists_pointers(slot) {
         &[&[Step::Deref], &[Step::Elem]]
@@ -3880,7 +4082,7 @@ fn pointed_to(function: &FlowFunction, slot: Slot, k: usize) -> impl Iterator<It
 
 /// What a library function writes to when it fills an argument.
 fn filled_in(function: &FlowFunction, slot: Slot, k: usize) -> impl Iterator<Item = Fact> {
-    let behind = function.is_filled_deeply(slot);
+    let behind = function.is_filled_deeply(slot) && !function.unsure.bare.contains(&slot);
     let behind = behind.then(|| Fact::new(slot, Path::limited([Step::Behind], k)));
     pointed_to(function, slot, k).chain(behind)
 }

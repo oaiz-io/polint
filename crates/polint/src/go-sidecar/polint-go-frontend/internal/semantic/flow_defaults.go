@@ -1,7 +1,6 @@
 package semantic
 
 import (
-	"go/token"
 	"go/types"
 	"strings"
 
@@ -20,6 +19,8 @@ type defaultObject struct {
 	// name is the package variable that holds it. No name of the program is like it.
 	name string
 	typ  *types.Pointer
+	// hidden says that the object can be changed in a way that is not followed.
+	hidden bool
 }
 
 // defaults finds the packages whose object the program gives something.
@@ -29,6 +30,8 @@ type defaults struct {
 	changed map[*types.Package]bool
 	// named are the functions of such packages that a call can reach by a value.
 	named map[string]*types.Func
+	// plain and structured are the default objects of the two loggers of the library.
+	plain, structured *defaultObject
 }
 
 func newDefaults(library *libraryCallers) *defaults {
@@ -89,6 +92,12 @@ func (d *defaults) scan() {
 		for _, block := range fn.Blocks {
 			for _, instr := range block.Instrs {
 				call, _ := instr.(ssa.CallInstruction)
+				if store, ok := instr.(*ssa.Store); ok {
+					// `*log.Default() = *other`.
+					if object := d.of(libraryPackage(store.Addr.Type())); object != nil && types.Identical(store.Addr.Type(), object.typ) {
+						object.hidden, set[libraryPackage(store.Addr.Type())] = true, true
+					}
+				}
 				for _, operand := range instr.Operands(nil) {
 					used, ok := (*operand).(*ssa.Function)
 					if !ok {
@@ -111,14 +120,15 @@ func (d *defaults) scan() {
 						set[pkg] = true
 					} else {
 						d.changed[pkg] = true
-						if pkg.Path() == "log/slog" {
-							// The other logger then writes to this one.
-							for _, other := range d.library.prog.AllPackages() {
-								if other.Pkg.Path() == "log" && d.of(other.Pkg) != nil {
-									d.changed[other.Pkg] = true
-								}
-							}
-						}
+					}
+					if _, ok := instr.(*ssa.MakeInterface); ok {
+						d.of(pkg).hidden = true // Reflection can call it.
+					}
+				}
+				// Behind an interface, it is not seen what the object is given.
+				if boxed, ok := instr.(*ssa.MakeInterface); ok {
+					if pkg := libraryPackage(boxed.X.Type()); d.of(pkg) != nil && types.Identical(boxed.X.Type(), d.of(pkg).typ) {
+						set[pkg] = true
 					}
 				}
 			}
@@ -129,10 +139,40 @@ func (d *defaults) scan() {
 			d.changed[pkg] = true
 		}
 	}
+	// The two loggers of the library write to one another until both are replaced: a
+	// structured one to the plain one, and the plain one to one that is set as the default.
+	for _, pkg := range d.library.prog.AllPackages() {
+		if object := d.of(pkg.Pkg); object != nil && pkg.Pkg.Path() == "log" {
+			d.plain = object
+		} else if object != nil && pkg.Pkg.Path() == "log/slog" {
+			d.structured = object
+		}
+	}
+	if d.plain != nil && d.structured != nil {
+		either := false
+		for pkg := range d.changed {
+			either = either || d.objects[pkg] == d.plain || d.objects[pkg] == d.structured
+		}
+		for pkg, object := range d.objects {
+			if either && object != nil && (object == d.plain || object == d.structured) {
+				d.changed[pkg] = true
+			}
+		}
+	} else {
+		d.plain, d.structured = nil, nil
+	}
 }
 
-// givesObject says whether a call gives a function an object that the program can have:
-// not one that is a variable of the library (`os.Stderr`).
+// libraryPackage is the package that declares the type a pointer points to.
+func libraryPackage(typ types.Type) *types.Package {
+	if named, ok := types.Unalias(pointee(typ)).(*types.Named); ok {
+		return named.Obj().Pkg()
+	}
+	return nil
+}
+
+// givesObject says whether a call gives a function an object whose content the program can
+// read: not one that writes to a variable of the library (`os.Stderr`).
 func (d *defaults) givesObject(fn *types.Func, call ssa.CallInstruction) bool {
 	params := fn.Type().(*types.Signature).Params()
 	refers := false
@@ -143,16 +183,9 @@ func (d *defaults) givesObject(fn *types.Func, call ssa.CallInstruction) bool {
 		return refers
 	}
 	for _, arg := range call.Common().Args[len(call.Common().Args)-params.Len():] {
-		value := beforeAny(arg)
-		if boxed, ok := value.(*ssa.MakeInterface); ok {
-			value = boxed.X
+		if d.library.stored.canRead(arg) {
+			return true
 		}
-		if loaded, ok := value.(*ssa.UnOp); ok && loaded.Op == token.MUL {
-			if global, ok := loaded.X.(*ssa.Global); ok && !hasSource(d.library.prog, global.Pkg.Pkg) {
-				continue
-			}
-		}
-		return true
 	}
 	return false
 }
@@ -168,6 +201,13 @@ func (b *flowBuilder) defaultCalls(call ssa.CallInstruction, row *flowStmt) []*f
 			continue
 		}
 		object := defaults.of(fn.Pkg())
+		if object == defaults.structured && !b.linked {
+			b.linked = true
+			value := b.newSlot('.')
+			stmts = append(stmts,
+				&flowStmt{Op: "load", Dst: slotRef(value), A: b.packageVariable(defaults.plain), Step: "*"},
+				&flowStmt{Op: "store", A: b.packageVariable(object), B: value, Step: "*"})
+		}
 		held := func(object *defaultObject) (variable, value int) {
 			variable, value = b.packageVariable(object), b.newSlot('.')
 			stmts = append(stmts, &flowStmt{Op: "load", Dst: slotRef(value), A: variable, Step: "*"})
@@ -183,6 +223,9 @@ func (b *flowBuilder) defaultCalls(call ssa.CallInstruction, row *flowStmt) []*f
 			_, value := held(object)
 			twin := on(value, declaredName(method), row.Args)
 			twin.Dst, twin.Error, twin.Variadic = row.Dst, row.Error, row.Variadic
+			if object.hidden || object == defaults.structured && defaults.plain.hidden {
+				stmts = append(stmts, &flowStmt{Op: "call", Algorithm: "assumed", Iface: "a default logger that is changed", Args: row.Args})
+			}
 			if row.Spread > 0 {
 				twin.Spread = row.Spread + 1
 			}
@@ -192,12 +235,6 @@ func (b *flowBuilder) defaultCalls(call ssa.CallInstruction, row *flowStmt) []*f
 			stmts = append(stmts, &flowStmt{Op: "copy", Dst: row.Dst, A: value})
 		} else if object.replaces(fn) {
 			stmts = append(stmts, &flowStmt{Op: "store", A: b.packageVariable(object), B: row.Args[0], Step: "*"})
-			for pkg := range defaults.changed {
-				if other := defaults.of(pkg); fn.Pkg().Path() == "log/slog" && pkg.Path() == "log" {
-					_, value := held(other)
-					stmts = append(stmts, on(value, "(*log.Logger).SetOutput", row.Args))
-				}
-			}
 		} else {
 			continue
 		}

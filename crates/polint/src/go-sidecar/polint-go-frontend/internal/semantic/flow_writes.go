@@ -49,7 +49,15 @@ func (k *kept) add(other *kept) {
 
 // method says what a method that the library calls leaves behind.
 func (k *keepers) method(fn *ssa.Function) *kept {
-	call := keptCall{fn: fn, object: 1, given: ^uint64(1)}
+	return k.settle(keptCall{fn: fn, object: 1, given: ^uint64(1)})
+}
+
+// function says the same of a function that the library calls with what it has.
+func (k *keepers) function(fn *ssa.Function) *kept {
+	return k.settle(keptCall{fn: fn, given: ^uint64(0)})
+}
+
+func (k *keepers) settle(call keptCall) *kept {
 	for k.changed = !k.done[call]; k.changed; {
 		k.changed = false
 		k.round = make(map[keptCall]bool)

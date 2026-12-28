@@ -221,8 +221,8 @@ pub(crate) struct FlowFunction {
     pub(crate) consts: Vec<String>,
     /// The kind of value each slot holds (`c` a context, `b` a boolean, `n` a
     /// number, `s` text, `p` a list of pointers, `l` another list, `o` one that can only refer to an
-    /// object, never to a variable, `a` a value of any type, `.` anything else); empty
-    /// when every slot is `.`.
+    /// object, never to a variable, `a` a value of any type, `*` a pointer, `.` anything
+    /// else); empty when every slot is `.`.
     pub(crate) classes: Vec<u8>,
     pub(crate) stmts: Vec<Stmt>,
     /// The calls whose last argument is a list the compiler makes, each with the
@@ -253,6 +253,9 @@ pub(crate) struct Unsure {
     /// Slots that hold text, a number or another value that refers to nothing, which no
     /// callee can change.
     pub(crate) text: BTreeSet<Slot>,
+    /// Slots with nothing behind their value that the program reaches in another way: what
+    /// a library function writes there is only seen through the value.
+    pub(crate) bare: BTreeSet<Slot>,
     /// Code the program does not show may call the body.
     pub(crate) exposed: bool,
     /// Constructs that can use any value of the body unseen, with their lines.
@@ -285,6 +288,8 @@ pub(crate) struct CallShape {
     pub(crate) translated: bool,
     /// It is not written: another call does this too. That one is the sink or source.
     pub(crate) implied: bool,
+    /// By means of the result, an object can be stored below an argument unseen.
+    pub(crate) installs: bool,
     /// Other statements move what the call moves, but for a model's propagators.
     pub(crate) settled: bool,
     /// The result can be, or hold, a part of an argument.
@@ -341,13 +346,22 @@ impl FlowFunction {
         self.classes.get(slot as usize) == Some(&b'o')
     }
 
-    /// Whether an object in a slot can have a place at a path: it has only its own fields.
+    /// Whether an object in a slot can have a place at a path: it has only its own fields,
+    /// and a pointer has no elements.
     pub(crate) fn can_have(&self, slot: Slot, path: &Path) -> bool {
+        if path.steps().first() == Some(&Step::Elem) && self.is_pointer(slot) {
+            return false;
+        }
         let first = path.steps().iter().find(|step| **step != Step::Deref);
         let Some(Step::Field(field)) = first.filter(|_| !self.has.is_empty()) else {
             return true;
         };
         *field == UNUSED_NAME || self.has.get(&slot).is_none_or(|own| own.contains(field))
+    }
+
+    /// Whether a slot is a pointer, which has no elements itself.
+    pub(crate) fn is_pointer(&self, slot: Slot) -> bool {
+        self.classes.get(slot as usize) == Some(&b'*')
     }
 
     /// Whether a slot is a list, a map or a channel, whose elements can be replaced.

@@ -51,7 +51,8 @@ import (
 //     `returned` gives the library function called before it what a function it calls
 //     gave back.
 //     A call with nm only names its function: other statements do what it does. One
-//     with im is such a statement, which the program does not have.
+//     with im is such a statement, which the program does not have. in says that an
+//     object can be stored in an argument later, by means of the result.
 //   - ret:     the body returns args (one per result).
 //
 // Path steps: `f:Name` a struct field, `[]` an element of a slice, array, map,
@@ -61,11 +62,14 @@ import (
 // `classes` has one character per slot naming what kind of value its type holds,
 // for queries that declare some kinds unable to carry the data they track: `c` a
 // context.Context, `b` a boolean, `n` a number, `s` text, `p` a list or map whose
-// elements are pointers or interfaces, `a` a value of any type (`any`), `.` anything
-// else. It is omitted when every slot is `.`.
+// elements are pointers or interfaces, `a` a value of any type (`any`), `*` a pointer,
+// `.` anything else. It is omitted when every slot is `.`.
 //
 // `plain` has the slots whose value refers to nothing that can be written to, beside
 // those the classes say so of: a struct of texts, or an interface that holds a number.
+//
+// `bare` has the slots with nothing behind their value that the program reaches in another
+// way.
 //
 // `made` names the interfaces of the library that the body makes objects into, and `has`
 // the fields of an object where it is taken out of an interface: the receiver of a
@@ -87,6 +91,7 @@ type flowBody struct {
 	Consts  []string    `json:"consts,omitempty"`
 	Classes string      `json:"classes,omitempty"`
 	Plain   []int       `json:"plain,omitempty"`
+	Bare    []int       `json:"bare,omitempty"`
 	Made    []string    `json:"made,omitempty"`
 	Has     []flowHas   `json:"has,omitempty"`
 	Stmts   []*flowStmt `json:"stmts"`
@@ -127,6 +132,7 @@ type flowStmt struct {
 	Error     int      `json:"er,omitempty"`
 	OnlyNames bool     `json:"nm,omitempty"`
 	Implied   bool     `json:"im,omitempty"`
+	Installs  bool     `json:"in,omitempty"`
 	Line      int      `json:"l,omitempty"`
 	Col       int      `json:"c,omitempty"`
 	StartByte int      `json:"sb,omitempty"`
@@ -157,6 +163,8 @@ type flowBuilder struct {
 	made      map[string]bool
 	end       token.Pos
 	placeless bool
+	// linked says that the body has the statement that joins the two default loggers.
+	linked bool
 }
 
 // emitFlowBodies emits one `flow_body` row per function body of the program:
@@ -181,6 +189,7 @@ func (e *emitter) emitFlowBodies(prog *ssa.Program) {
 	})
 	certain := findCertainMoves(prog, cg)
 	library := newLibraryCallers(prog, cg)
+	library.stored = newStoredObjects(library)
 	library.defaults = newDefaults(library)
 	library.defaults.scan()
 	for first := 0; first < len(functions); {
@@ -290,7 +299,7 @@ func isList(typ types.Type) bool {
 
 // valueClass names the kind of value a type holds: `c` context.Context, `b` a
 // boolean, `n` a number, `s` text, `p` a list or map of pointers or interfaces, `l` one
-// of other elements, `a` a value of any type, `.` anything else.
+// of other elements, `a` a value of any type, `*` a pointer, `.` anything else.
 func valueClass(typ types.Type) byte {
 	typ = types.Unalias(typ)
 	if named, ok := typ.(*types.Named); ok {
@@ -298,8 +307,13 @@ func valueClass(typ types.Type) byte {
 			return 'c'
 		}
 	}
-	if any, ok := typ.Underlying().(*types.Interface); ok && any.Empty() {
-		return 'a'
+	switch under := typ.Underlying().(type) {
+	case *types.Interface:
+		if under.Empty() {
+			return 'a'
+		}
+	case *types.Pointer:
+		return '*'
 	}
 	if basic, ok := typ.Underlying().(*types.Basic); ok {
 		switch info := basic.Info(); {
@@ -329,6 +343,12 @@ func (b *flowBuilder) slot(value ssa.Value) int {
 	if slot, ok := b.slots[value]; ok {
 		return slot
 	}
+	if grown := grownList(value); grown != nil {
+		// The list before and after share their elements, however often it grows.
+		slot := b.slot(grown)
+		b.slots[value] = slot
+		return slot
+	}
 	slot := b.newSlot(valueClass(value.Type()))
 	b.slots[value] = slot
 	inside, called := value.Type(), false
@@ -337,8 +357,11 @@ func (b *flowBuilder) slot(value ssa.Value) int {
 		inside = boxed.X.Type()
 		called = len(b.library.methodsOf(inside)) > 0
 	}
-	if class := b.classes[slot]; (class == '.' || class == 'l' || class == 'a') && !called && !b.library.refers(inside, 0) {
+	if class := b.classes[slot]; (class == '.' || class == 'l' || class == 'a' || class == '*') && !called && !b.library.refers(inside, 0) {
 		b.body.Plain = append(b.body.Plain, slot)
+	}
+	if class := b.classes[slot]; class != 's' && class != 'n' && class != 'b' && b.library.refers(inside, 0) && !b.library.stored.holdsBehind(value, inside) {
+		b.body.Bare = append(b.body.Bare, slot)
 	}
 	if global, ok := value.(*ssa.Global); ok {
 		name := global.Name()
@@ -681,6 +704,7 @@ func (b *flowBuilder) call(call ssa.CallInstruction) {
 		}
 		pos = syntax.Pos()
 	}
+	stmt.Installs = b.library.stored.installs(call)
 	implied := b.defaultCalls(call, stmt)
 	b.add(stmt, pos)
 	for _, stmt := range implied {
@@ -701,7 +725,7 @@ func (b *flowBuilder) call(call ssa.CallInstruction) {
 		}
 		b.libraryCalls(call, values, len(stmt.Callees) > 0)
 		if fn := common.StaticCallee(); fn != nil && b.library.runsTemplate(fn) {
-			b.add(&flowStmt{Op: "call", Algorithm: "assumed", Iface: templateCall, Args: b.operands(args)}, call.Pos())
+			b.add(&flowStmt{Op: "call", Algorithm: "assumed", Iface: b.library.templateCalls(), Args: b.operands(args)}, call.Pos())
 		}
 	}
 }
@@ -724,6 +748,21 @@ func errorResult(signature *types.Signature) int {
 func isText(list *types.Slice) bool {
 	basic, ok := list.Elem().Underlying().(*types.Basic)
 	return ok && (basic.Kind() == types.Uint8 || basic.Kind() == types.Int32)
+}
+
+// grownList is the list that `append` makes a value of, or nil when it makes a new one.
+func grownList(value ssa.Value) ssa.Value {
+	call, ok := value.(*ssa.Call)
+	if !ok {
+		return nil
+	}
+	if builtin, ok := call.Call.Value.(*ssa.Builtin); !ok || builtin.Name() != "append" || len(call.Call.Args) == 0 {
+		return nil
+	}
+	if _, ok := call.Call.Args[0].(*ssa.Const); ok {
+		return nil
+	}
+	return call.Call.Args[0]
 }
 
 // into writes the elements of a list, or the bytes of a text, over those of another.
@@ -755,10 +794,15 @@ func (b *flowBuilder) builtin(result ssa.Value, name string, args []ssa.Value, p
 	switch name {
 	case "append":
 		// What is added can be written over what is behind the end of the first list.
-		b.change(result, args[0], true, pos)
-		if len(args) > 1 {
-			b.change(result, args[1], true, pos)
-			b.into(args[0], args[1], pos)
+		if grownList(result) == nil {
+			b.change(result, args[0], true, pos)
+		}
+		if written := packedArguments(args); written != nil {
+			for _, value := range written {
+				b.add(&flowStmt{Op: "store", A: b.slot(result), B: b.operand(value), Step: "[]"}, pos)
+			}
+		} else if len(args) > 1 {
+			b.into(result, args[1], pos)
 		}
 	case "ssa:wrapnilchk", "Add":
 		b.copy(result, args[0], pos)

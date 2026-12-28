@@ -204,6 +204,8 @@ struct GoFlowBodyFrame {
     #[serde(default, deserialize_with = "null_as_empty")]
     plain: Vec<u32>,
     #[serde(default, deserialize_with = "null_as_empty")]
+    bare: Vec<u32>,
+    #[serde(default, deserialize_with = "null_as_empty")]
     made: Vec<String>,
     #[serde(default, deserialize_with = "null_as_empty")]
     has: Vec<GoFlowFieldsFrame>,
@@ -279,6 +281,8 @@ struct GoFlowStmtFrame {
     nm: bool,
     #[serde(default)]
     im: bool,
+    #[serde(default, rename = "in")]
+    installs: bool,
 }
 
 /// Adds one `flow_body` row's body to `program`. A row without a body, or one
@@ -348,6 +352,7 @@ fn lower_flow_body(program: &mut FlowProgram, row: &GoFlowRowFrame) {
         unsure: Unsure {
             may: uncertain_moves(&body.stmts),
             text: plain_values(&body.classes, &body.plain),
+            bare: body.bare.iter().copied().collect(),
             calls: call_shapes(&body.stmts, &stmts),
             ..Unsure::default()
         },
@@ -411,6 +416,7 @@ fn call_shapes(rows: &[GoFlowStmtFrame], stmts: &[Stmt]) -> BTreeMap<u32, CallSh
             },
             translated: row.nm,
             implied: row.im,
+            installs: row.installs,
             given_to: library_call.filter(|_| row.builtin == GIVEN || row.builtin == RETURNED),
             ..CallShape::default()
         };

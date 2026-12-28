@@ -319,6 +319,22 @@ impl BodyIndex {
         Some(fields)
     }
 
+    /// Whether a slot is the address of something that the body makes, or of a part of it.
+    pub(crate) fn is_local(&self, mut slot: Slot) -> bool {
+        for _ in 0..self.made.len() {
+            if self.made[slot as usize] {
+                return true;
+            }
+            let mut into = self.by_dst[slot as usize].iter();
+            let base = into.find(|edge| self.edges[**edge as usize].alias);
+            let Some(edge) = base else {
+                return false;
+            };
+            slot = self.edges[*edge as usize].src;
+        }
+        false
+    }
+
     /// The slots, and those whose value the body stores below them.
     pub(crate) fn stored_in(&self, mut slots: Vec<Slot>) -> Vec<Slot> {
         let mut seen = FxHashSet::default();
@@ -558,6 +574,8 @@ pub(crate) struct SharedObjects {
     stored: StoredPlaces,
     /// What each body returns.
     returned: Vec<Returned>,
+    /// The parameters whose object, or a part of it, a body keeps elsewhere or gives back.
+    kept: FxHashSet<(FnId, u16)>,
 }
 
 /// The first step to where a value is stored below an object.
@@ -631,11 +649,67 @@ fn stored_places(program: &FlowProgram, bodies: &[BodyIndex]) -> StoredPlaces {
     stored
 }
 
+/// Finds the parameters, and captured variables after them, of which a body keeps the
+/// object or a part of it in another place, or gives it back.
+fn kept_parameters(program: &FlowProgram, bodies: &[BodyIndex]) -> FxHashSet<(FnId, u16)> {
+    let mut kept = FxHashSet::default();
+    let mut waiting: FxHashMap<(FnId, u16), Vec<(FnId, u16)>> = FxHashMap::default();
+    let mut work = Vec::new();
+    for (id, body) in bodies.iter().enumerate() {
+        let id = id as FnId;
+        let function = &program.functions[id as usize];
+        let places = function.params.iter().chain(&function.free);
+        for (place, slot) in places.enumerate() {
+            let place = (id, place as u16);
+            let mut seen = FxHashSet::default();
+            let mut slots = vec![*slot];
+            while let Some(slot) = slots.pop() {
+                if function.unsure.text.contains(&slot) || !seen.insert(slot) {
+                    continue;
+                }
+                let at = slot as usize;
+                let from = body.by_src[at].iter();
+                for edge in from.map(|edge| &body.edges[*edge as usize]) {
+                    if edge.alias || edge.dst_path.is_empty() {
+                        slots.push(edge.dst);
+                    } else {
+                        work.push(place);
+                    }
+                }
+                if !body.returns[at].is_empty() {
+                    work.push(place);
+                }
+                for (stmt, position) in &body.arg_uses[at] {
+                    let StmtKind::Call { callees, .. } = &function.stmts[*stmt as usize].kind
+                    else {
+                        continue;
+                    };
+                    for callee in callees {
+                        if let Callee::Body(callee) = callee {
+                            let target = &program.functions[*callee as usize];
+                            for at in function.parameters_of(*stmt, *position, target) {
+                                waiting.entry((*callee, at)).or_default().push(place);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    while let Some(place) = work.pop() {
+        if kept.insert(place) {
+            work.extend(waiting.get(&place).into_iter().flatten());
+        }
+    }
+    kept
+}
+
 impl SharedObjects {
     fn new(program: &FlowProgram, bodies: &[BodyIndex]) -> SharedObjects {
         let functions = program.functions.iter().zip(bodies);
         SharedObjects {
             stored: stored_places(program, bodies),
+            kept: kept_parameters(program, bodies),
             returned: functions
                 .map(|(function, body)| body.returned_objects(function))
                 .collect(),
@@ -656,6 +730,22 @@ impl SharedObjects {
         let at = step.map_or(StoredAt::Whole, |step| StoredAt::of(*step));
         self.stored.get(&(body, place)).is_some_and(|places| {
             places.contains(&at) || (step.is_some() && places.contains(&StoredAt::Element))
+        })
+    }
+
+    /// Whether a body may store an object at a value below a parameter, or behind it, or
+    /// makes it known to a place where another can. Captured variables are counted after
+    /// the parameters.
+    pub(crate) fn stores_below(&self, body: FnId, parameter: u16, value: &[Step]) -> bool {
+        if self.kept.contains(&(body, parameter)) {
+            return true;
+        }
+        let first = value.iter().find(|step| **step != Step::Deref);
+        self.stored.get(&(body, parameter)).is_some_and(|places| {
+            let any = [StoredAt::Element, StoredAt::Whole];
+            first.is_none_or(|step| {
+                places.contains(&StoredAt::of(*step)) || any.iter().any(|at| places.contains(at))
+            })
         })
     }
 

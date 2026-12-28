@@ -55,6 +55,7 @@ type libraryCallers struct {
 	cg      *callGraphAnalysis
 	held    *heldValues
 	keepers *keepers
+	stored  *storedObjects
 	// methods caches a type's methods with a body, by name.
 	methods map[types.Type]map[string]*ssa.Function
 	// objects are the types of the program with such methods, found on first use.
@@ -75,6 +76,8 @@ type libraryCallers struct {
 	// lends says which methods give back a list or a map.
 	lends    map[string]bool
 	defaults *defaults
+	// templatesKeep says that a function a template can call keeps what it gets.
+	templatesKeep bool
 	// called are the functions a call of the library does not name, but can call.
 	called map[string]bool
 }
@@ -397,6 +400,15 @@ func (l *libraryCallers) ownInterface(typ types.Type) bool {
 // exported method of an object, and the functions it is given in a map.
 const templateCall = "a function or method a template calls"
 
+// templateCalls names what a template can call. No body has the longer name, so what goes
+// there is reported whatever the question is.
+func (l *libraryCallers) templateCalls() string {
+	if l.templatesKeep {
+		return templateCall + " that can keep it"
+	}
+	return templateCall
+}
+
 func (l *libraryCallers) runsTemplate(fn *ssa.Function) bool {
 	path := packagePath(fn.Pkg)
 	if path != "text/template" && path != "html/template" || fn.Name() != "Execute" && fn.Name() != "ExecuteTemplate" {
@@ -418,6 +430,9 @@ func (l *libraryCallers) runsTemplate(fn *ssa.Function) bool {
 						if _, ok := boxed.X.Type().Underlying().(*types.Signature); ok {
 							for _, name := range l.held.functions(boxed.X).names {
 								found[name] = true
+							}
+							if fn := functionOf(boxed.X); fn != nil && hasBody(fn) {
+								l.templatesKeep = l.templatesKeep || l.keepers.function(fn).stays
 							}
 						}
 					}
@@ -691,6 +706,12 @@ func (b *flowBuilder) libraryCalls(call ssa.CallInstruction, values []ssa.Value,
 			continue
 		}
 		at := b.operand(value)
+		for _, kept := range functionsIn(value) {
+			// A function that the program puts into a map for the library.
+			element := b.newSlot('.')
+			b.add(&flowStmt{Op: "load", Dst: slotRef(element), A: at, Step: "[]"}, call.Pos())
+			function(kept, element)
+		}
 		object(value, at)
 		if at >= 0 {
 			typ := value.Type()
@@ -715,6 +736,43 @@ func (b *flowBuilder) libraryCalls(call ssa.CallInstruction, values []ssa.Value,
 	for _, stmt := range stmts {
 		b.add(stmt, call.Pos())
 	}
+}
+
+// functionOf is the function a value is, if it is one written there.
+func functionOf(value ssa.Value) *ssa.Function {
+	switch value := value.(type) {
+	case *ssa.Function:
+		return value
+	case *ssa.MakeClosure:
+		fn, _ := value.Fn.(*ssa.Function)
+		return fn
+	}
+	return nil
+}
+
+// functionsIn are the functions that a body puts into a map it makes
+// (`template.FuncMap{"upper": f}`).
+func functionsIn(value ssa.Value) []ssa.Value {
+	for {
+		changed, ok := value.(*ssa.ChangeType)
+		if !ok {
+			break
+		}
+		value = changed.X
+	}
+	made, ok := value.(*ssa.MakeMap)
+	if !ok {
+		return nil
+	}
+	var found []ssa.Value
+	for _, use := range *made.Referrers() {
+		if update, ok := use.(*ssa.MapUpdate); ok && update.Map == value {
+			if boxed, ok := update.Value.(*ssa.MakeInterface); ok && isFunction(boxed.X.Type()) {
+				found = append(found, boxed.X)
+			}
+		}
+	}
+	return found
 }
 
 // givesBack says whether a function gives back more than yes or no.
