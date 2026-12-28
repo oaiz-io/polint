@@ -304,15 +304,17 @@ question is still open. A model of a library function settles its places.
 
 `is_complete()` without a flow says that no value was seen to go where the analysis
 does not follow it, and none was seen to reach the sink. It is not a proof. In Go, flows
-are known that are missing from a complete answer. In each, a value is written below
-something of which all is tracked already, so that the write says nothing new there, and
-the other places that hold the object are not looked at:
+are known that are missing from a complete answer. In the first three, a value is written
+below something of which all is tracked already, so that the write says nothing new there,
+and the other places that hold the object are not looked at:
 
 - an object that comes out of a context by a tracked key: `ctx.Value(key).(*info).user = name`
 - an object behind one that came out of a library container and is tracked as a whole:
   `pointer.Load().next.name = name`
 - an object that a method changes which only a template calls, where the template's data is
   tracked as a whole
+- the target of a decoder that is set through an address out of a library container:
+  `p, _ := addresses.Load("id"); *p.(**string) = &id`, and then `json.Unmarshal(data, &reply)`
 
 An answer also rests on what the tables say of library functions, and a table can say
 too much. The built-in ones follow the documentation and the source of the Go standard
