@@ -313,6 +313,10 @@ and the other places that hold the object are not looked at:
   `pointer.Load().next.name = name`
 - an object that a method changes which only a template calls, where the template's data is
   tracked as a whole
+- an object that a function of the program stores in two places two or more levels below what
+  it returns, where the program writes to it by name: after `reply, session := open()`,
+  `reply.page.user.name = name` is not seen in `session.page.user.name`. A decoder that fills
+  `reply` is reported
 - the target of a decoder that is set in a reply taken out of a context, before the reply is
   filled by another name: `ctx.Value(key).(*reply).ID = &id`, and then
   `json.Unmarshal(data, reply)`
