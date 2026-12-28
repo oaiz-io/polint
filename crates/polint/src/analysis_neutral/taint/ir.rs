@@ -37,6 +37,9 @@ pub(crate) enum Step {
     Names,
     /// The Nth value of a tuple (a call with several results).
     Result(u16),
+    /// All that is reached from the value, but not the value: a library function that is
+    /// given it wrote there. Only the last step of a path.
+    Behind,
     /// The Nth free-variable binding of a closure of the body with this id
     /// ([`NO_BODY`] when the program has no body for it).
     Capture(FnId, u16),
@@ -60,7 +63,10 @@ impl Step {
     /// A step into memory another value may share: through a pointer, or into
     /// the elements a slice, map or channel refers to.
     pub(crate) fn is_memory(self) -> bool {
-        matches!(self, Step::Deref | Step::Elem | Step::Property)
+        matches!(
+            self,
+            Step::Deref | Step::Elem | Step::Property | Step::Behind
+        )
     }
 }
 
@@ -215,8 +221,8 @@ pub(crate) struct FlowFunction {
     pub(crate) consts: Vec<String>,
     /// The kind of value each slot holds (`c` a context, `b` a boolean, `n` a
     /// number, `s` text, `p` a list of pointers, `l` another list, `o` one that can only refer to an
-    /// object, never to a variable, `.` anything else); empty when every slot is
-    /// `.`.
+    /// object, never to a variable, `a` a value of any type, `.` anything else); empty
+    /// when every slot is `.`.
     pub(crate) classes: Vec<u8>,
     pub(crate) stmts: Vec<Stmt>,
     /// The calls whose last argument is a list the compiler makes, each with the
@@ -350,6 +356,12 @@ impl FlowFunction {
     /// Whether a slot is a list whose elements point to something.
     pub(crate) fn lists_pointers(&self, slot: Slot) -> bool {
         self.classes.get(slot as usize) == Some(&b'p')
+    }
+
+    /// Whether a function that writes to what a slot refers to can reach all that is stored
+    /// there: it gets a value of any type, and finds out what it is.
+    pub(crate) fn is_filled_deeply(&self, slot: Slot) -> bool {
+        matches!(self.classes.get(slot as usize), Some(b'a' | b'p'))
     }
 
     /// The names that are the body's own, for a question and for a model.

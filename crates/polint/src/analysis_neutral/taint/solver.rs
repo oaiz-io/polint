@@ -1621,7 +1621,7 @@ impl<'p> Solver<'p> {
             }
             SourceSpec::CallArgumentPointee { argument, .. } => {
                 for slot in self.arguments_at(function, stmt, args, *argument) {
-                    let filled = pointed_to(function, slot, k);
+                    let filled = filled_in(function, slot, k);
                     out.extend(filled.map(|fact| (function_id, fact)));
                 }
             }
@@ -1969,7 +1969,14 @@ impl<'p> Solver<'p> {
         if !self.program.function(id).can_have(fact.slot, &fact.path) || self.in_given(id, fact) {
             return false;
         }
-        if self.holds(frame, fact) {
+        if let Some(value) = fact.path.behind() {
+            // No fact of a value says what is behind it, but one of a value around it does.
+            let facts = &self.frames[frame].facts;
+            let around = |len| Path::join(&value[..len], &[Step::Behind], self.query.k);
+            if (0..=value.len()).any(|len| facts.contains(&Fact::new(fact.slot, around(len)))) {
+                return false;
+            }
+        } else if self.holds(frame, fact) {
             if self.frames[frame].facts.contains(&fact) || !self.is_kept(frame, fact, origin) {
                 return false;
             }
@@ -2083,8 +2090,12 @@ impl<'p> Solver<'p> {
                 return;
             }
             let slot = fact.slot as usize;
+            let behind = fact.path.behind();
+            if let Some(value) = behind {
+                self.fill_behind(frame, fact, value, &mut derived);
+            }
             // Moves out of the fact's slot.
-            for edge_id in &body.by_src[slot] {
+            for edge_id in body.by_src[slot].iter().filter(|_| behind.is_none()) {
                 let edge = &body.edges[*edge_id as usize];
                 if let Some(mut path) =
                     forward(&fact.path, edge.src_path.steps(), edge.dst_path.steps(), k)
@@ -2103,11 +2114,13 @@ impl<'p> Solver<'p> {
                     ));
                 }
             }
-            move_back(body, fact, k, &mut derived);
-            self.share_with_arguments(function_id, fact, &mut derived);
+            if behind.is_none() {
+                move_back(body, fact, k, &mut derived);
+                self.share_with_arguments(function_id, fact, &mut derived);
+            }
             let keeps = self.frames[frame].kept.contains(&fact);
             // Leaving the body.
-            for (stmt, position) in &body.returns[slot] {
+            for (stmt, position) in body.returns[slot].iter().filter(|_| behind.is_none()) {
                 self.frames[frame].leave(Exit::Return(*position, fact.path));
                 if let Some(sink) = return_sink {
                     self.frames[frame].hits.push(Hit {
@@ -2148,12 +2161,12 @@ impl<'p> Solver<'p> {
                 }
             }
             if let Some(global) = body.global_of[slot]
-                && fact.path.steps().first() == Some(&Step::Deref)
+                && matches!(fact.path.steps().first(), Some(Step::Deref | Step::Behind))
             {
                 self.frames[frame].leave(Exit::Global(global, fact.path));
             }
             // Calls.
-            for (stmt, position) in &body.arg_uses[slot] {
+            for (stmt, position) in body.arg_uses[slot].iter().filter(|_| behind.is_none()) {
                 self.call(
                     frame,
                     function_id,
@@ -2163,10 +2176,10 @@ impl<'p> Solver<'p> {
                     &mut derived,
                 );
             }
-            for (stmt, position) in &body.packed_uses[slot] {
+            for (stmt, position) in body.packed_uses[slot].iter().filter(|_| behind.is_none()) {
                 self.reach_sinks(frame, function_id, *stmt, *position, fact);
             }
-            for stmt in &body.closure_uses[slot] {
+            for stmt in body.closure_uses[slot].iter().filter(|_| behind.is_none()) {
                 self.call(frame, function_id, *stmt, None, fact, &mut derived);
             }
             for (fact, origin) in derived.drain(..) {
@@ -2196,6 +2209,104 @@ impl<'p> Solver<'p> {
             }
         }
         self.report_covered(frame, covered);
+    }
+
+    /// Follows what a library function wrote behind a value: into each object that is stored
+    /// there, at whatever depth. The value itself did not change.
+    fn fill_behind(
+        &mut self,
+        frame: usize,
+        fact: Fact,
+        value: &[Step],
+        derived: &mut Vec<(Fact, Origin)>,
+    ) {
+        let id = self.frames[frame].function;
+        let index = self.index;
+        let body = &index.bodies[id as usize];
+        let k = self.query.k;
+        let function = self.program.function(id);
+        let at = |slot: Slot, before: &[Step], rest: &[Step], last: Step| {
+            let steps = before.iter().chain(rest).chain(std::slice::from_ref(&last));
+            Fact::new(slot, Path::limited(steps.copied(), k))
+        };
+        let edges = |ids: &'p [u32]| ids.iter().map(|id| &body.edges[*id as usize]);
+        let text = &function.unsure.text;
+        for edge in edges(&body.by_dst[fact.slot as usize]) {
+            let (to, from) = (edge.dst_path.steps(), edge.src_path.steps());
+            let captured = matches!(to.get(value.len()), Some(Step::Capture(..)));
+            if text.contains(&edge.src) || captured || !same_steps(value, to) {
+                continue;
+            }
+            let origin = Origin::Move {
+                from: fact,
+                stmt: edge.stmt,
+            };
+            let rest = value.get(to.len()..).unwrap_or_default();
+            derived.push((at(edge.src, from, rest, Step::Behind), origin));
+            // Where all of the object is tracked already, only this says that what is
+            // stored there is written to.
+            if !edge.alias {
+                let filled = [Step::Deref, Step::Elem].map(|last| at(edge.src, from, rest, last));
+                derived.extend(filled.map(|fact| (fact, origin)));
+            }
+        }
+        self.report_behind(frame, id, fact.slot, value);
+        // An object is also stored there through another name of the place.
+        for edge in edges(&body.by_src[fact.slot as usize]) {
+            let (to, from) = (edge.dst_path.steps(), edge.src_path.steps());
+            let kind = &function.stmts[edge.stmt as usize].kind;
+            let name = edge.alias || matches!(kind, StmtKind::Copy { .. });
+            if !name || text.contains(&edge.dst) || !same_steps(value, from) {
+                continue;
+            }
+            let origin = Origin::Move {
+                from: fact,
+                stmt: edge.stmt,
+            };
+            let rest = value.get(from.len()..).unwrap_or_default();
+            derived.push((at(edge.dst, to, rest, Step::Behind), origin));
+        }
+    }
+
+    /// Reports what is written behind a value where a callee may have stored an object: one
+    /// that made the value, or one that got it.
+    fn report_behind(&mut self, frame: usize, id: FnId, slot: Slot, value: &[Step]) {
+        if self.tracing {
+            return;
+        }
+        let shared = &self.index.shared_objects;
+        let body = &self.index.bodies[id as usize];
+        let function = self.program.function(id);
+        let callees = |stmt: u32| {
+            let callees = match &function.stmts[stmt as usize].kind {
+                StmtKind::Call { callees, .. } => callees.as_slice(),
+                _ => &[],
+            };
+            let bodies = callees.iter().filter_map(|callee| match callee {
+                Callee::Body(target) => Some(*target),
+                Callee::External(_) => None,
+            });
+            (bodies, function.stmts[stmt as usize].pos.line)
+        };
+        for stmt in &body.results[slot as usize] {
+            let (mut bodies, line) = callees(*stmt);
+            if bodies.any(|target| shared.returned(target) != Returned::New) {
+                self.frames[frame].lose(RETURNED_OBJECT, line);
+            }
+        }
+        let step = value.iter().find(|step| **step != Step::Deref);
+        let at = step.map_or(StoredAt::Element, |step| StoredAt::of(*step));
+        for (stmt, position) in &body.arg_uses[slot as usize] {
+            let (mut bodies, line) = callees(*stmt);
+            let stored = bodies.any(|target| {
+                let callee = self.program.function(target);
+                let mut parameters = function.parameters_of(*stmt, *position, callee);
+                parameters.any(|position| shared.stores_at(target, position, at))
+            });
+            if stored {
+                self.frames[frame].lose(SHARED_OBJECT, line);
+            }
+        }
     }
 
     /// Notes a write to a captured variable that the body loses sight of: where all of the
@@ -2494,7 +2605,13 @@ impl<'p> Solver<'p> {
                     continue;
                 }
                 let reached = self.taken_objects(function, *stmt, args, it.from, it.from_field);
-                derived.extend(reached.into_iter().map(|fact| (fact, origin)));
+                let slots: BTreeSet<Slot> = reached.iter().map(|fact| fact.slot).collect();
+                let deep = slots
+                    .into_iter()
+                    .filter(|slot| function.is_filled_deeply(*slot));
+                let behind = Path::limited([Step::Behind], self.query.k);
+                let behind = deep.map(|slot| Fact::new(slot, behind));
+                derived.extend(reached.into_iter().chain(behind).map(|fact| (fact, origin)));
             }
         }
     }
@@ -2908,7 +3025,7 @@ impl<'p> Solver<'p> {
             let filled = |slots: Vec<Slot>| -> Vec<Fact> {
                 let slots = slots.into_iter();
                 slots
-                    .flat_map(|slot| pointed_to(function, slot, k))
+                    .flat_map(|slot| filled_in(function, slot, k))
                     .collect()
             };
             // No callee can change a text or a number.
@@ -3755,6 +3872,13 @@ fn pointed_to(function: &FlowFunction, slot: Slot, k: usize) -> impl Iterator<It
     };
     let path = move |steps: &&[Step]| Path::limited(steps.iter().copied(), k);
     places.iter().map(move |steps| Fact::new(slot, path(steps)))
+}
+
+/// What a library function writes to when it fills an argument.
+fn filled_in(function: &FlowFunction, slot: Slot, k: usize) -> impl Iterator<Item = Fact> {
+    let behind = function.is_filled_deeply(slot);
+    let behind = behind.then(|| Fact::new(slot, Path::limited([Step::Behind], k)));
+    pointed_to(function, slot, k).chain(behind)
 }
 
 /// The paths of a field of the object a slot refers to, or of what the field points to.

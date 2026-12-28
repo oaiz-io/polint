@@ -78,18 +78,21 @@ impl Path {
 
     /// The path of `steps`, cut to the field limit `k` (dereferences do not count)
     /// and to [`MAX_STEPS`]. Cutting widens the fact: it then covers everything
-    /// below the cut.
+    /// below the cut. What is only behind a value stays so.
     pub(crate) fn limited(steps: impl IntoIterator<Item = Step>, k: usize) -> Path {
         let mut path = Path::EMPTY;
         let mut fields = 0;
-        for step in steps {
-            if !matches!(step, Step::Deref) {
+        let mut steps = steps.into_iter();
+        while let Some(step) = steps.next() {
+            if !matches!(step, Step::Deref | Step::Behind) {
                 fields += 1;
-                if fields > k {
-                    break;
-                }
             }
-            if path.len as usize == MAX_STEPS {
+            if fields > k || path.len as usize == MAX_STEPS {
+                if step == Step::Behind || steps.any(|step| step == Step::Behind) {
+                    let last = (path.len as usize).min(MAX_STEPS - 1);
+                    path.steps[last] = Step::Behind;
+                    path.len = last as u8 + 1;
+                }
                 break;
             }
             path.steps[path.len as usize] = step;
@@ -115,6 +118,11 @@ impl Path {
         prefix.steps[..len].copy_from_slice(&self.steps[..len]);
         prefix.len = len as u8;
         prefix
+    }
+
+    /// The path to the value that all of this is behind, if it is.
+    pub(crate) fn behind(&self) -> Option<&[Step]> {
+        self.steps().strip_suffix(&[Step::Behind])
     }
 
     pub(crate) fn has_memory_step(&self) -> bool {

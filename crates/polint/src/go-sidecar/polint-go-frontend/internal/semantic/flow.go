@@ -59,7 +59,8 @@ import (
 // `classes` has one character per slot naming what kind of value its type holds,
 // for queries that declare some kinds unable to carry the data they track: `c` a
 // context.Context, `b` a boolean, `n` a number, `s` text, `p` a list or map whose
-// elements are pointers or interfaces, `.` anything else. It is omitted when every
+// elements are pointers or interfaces, `a` a value of any type (`any`), `.` anything
+// else. It is omitted when every
 // slot is `.`.
 //
 // `plain` has the slots whose value refers to nothing that can be written to, beside
@@ -284,14 +285,16 @@ func isList(typ types.Type) bool {
 
 // valueClass names the kind of value a type holds: `c` context.Context, `b` a
 // boolean, `n` a number, `s` text, `p` a list or map of pointers or interfaces, `l` one
-// of other elements, `.`
-// anything else.
+// of other elements, `a` a value of any type, `.` anything else.
 func valueClass(typ types.Type) byte {
 	typ = types.Unalias(typ)
 	if named, ok := typ.(*types.Named); ok {
 		if obj := named.Obj(); obj != nil && obj.Pkg() != nil && obj.Pkg().Path() == "context" && obj.Name() == "Context" {
 			return 'c'
 		}
+	}
+	if any, ok := typ.Underlying().(*types.Interface); ok && any.Empty() {
+		return 'a'
 	}
 	if basic, ok := typ.Underlying().(*types.Basic); ok {
 		switch info := basic.Info(); {
@@ -329,7 +332,7 @@ func (b *flowBuilder) slot(value ssa.Value) int {
 		inside = boxed.X.Type()
 		called = len(b.library.methodsOf(inside)) > 0
 	}
-	if class := b.classes[slot]; (class == '.' || class == 'l') && !called && !b.library.refers(inside, 0) {
+	if class := b.classes[slot]; (class == '.' || class == 'l' || class == 'a') && !called && !b.library.refers(inside, 0) {
 		b.body.Plain = append(b.body.Plain, slot)
 	}
 	if global, ok := value.(*ssa.Global); ok {
