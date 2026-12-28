@@ -19685,3 +19685,85 @@ func on023(_ http.ResponseWriter, r *http.Request) { got = r.Header.Get("k") }
 func Run() { all := []*http.Server{{Handler: http.HandlerFunc(on000)}, {Handler: http.HandlerFunc(on001)}, {Handler: http.HandlerFunc(on002)}, {Handler: http.HandlerFunc(on003)}, {Handler: http.HandlerFunc(on004)}, {Handler: http.HandlerFunc(on005)}, {Handler: http.HandlerFunc(on006)}, {Handler: http.HandlerFunc(on007)}, {Handler: http.HandlerFunc(on008)}, {Handler: http.HandlerFunc(on009)}, {Handler: http.HandlerFunc(on010)}, {Handler: http.HandlerFunc(on011)}, {Handler: http.HandlerFunc(on012)}, {Handler: http.HandlerFunc(on013)}, {Handler: http.HandlerFunc(on014)}, {Handler: http.HandlerFunc(on015)}, {Handler: http.HandlerFunc(on016)}, {Handler: http.HandlerFunc(on017)}, {Handler: http.HandlerFunc(on018)}, {Handler: http.HandlerFunc(on019)}, {Handler: http.HandlerFunc(on020)}, {Handler: http.HandlerFunc(on021)}, {Handler: http.HandlerFunc(on022)}, {Handler: http.HandlerFunc(on023)}}
 for _, s := range all { r := httptest.NewRequest("GET", "/", nil); r.Header.Set("k", Input()); s.Handler.ServeHTTP(httptest.NewRecorder(), r) }
 Sink(got) }
+=== an envelope and the object in it as two results | reached | none, open
+import "encoding/json"
+type user struct { Name string }
+type envelope struct { Data *user }
+func reserve() (*envelope, *user) { u := new(user); return &envelope{u}, u }
+func Run() { r, u := reserve(); if err := json.Unmarshal([]byte(`{"Data":{"Name":"`+Input()+`"}}`), r); err != nil { return }; Sink(u.Name) }
+=== two named results that share an object | reached | none, open
+import "encoding/json"
+type user struct { Name string }
+type envelope struct { Data *user }
+func reserve() (e *envelope, u *user) { u = &user{}; e = &envelope{Data: u}; return }
+func Run() { r, u := reserve(); json.Unmarshal([]byte(`{"Data":{"Name":"`+Input()+`"}}`), r); Sink(u.Name) }
+=== two results that hold one object in their fields | reached | none, open
+import "encoding/json"
+type user struct { Name string }
+type in struct { Data *user }
+type out struct { User *user }
+func pair() (*in, *out) { u := &user{}; return &in{u}, &out{u} }
+func Run() { a, b := pair(); json.Unmarshal([]byte(`{"Data":{"Name":"`+Input()+`"}}`), a); Sink(b.User.Name) }
+=== a result and a list that has it | reached | none, open
+import "encoding/json"
+type user struct { Name string }
+type page struct { Items []*user }
+func pages() (*page, []*user) { u := &user{}; return &page{[]*user{u}}, []*user{u} }
+func Run() { p, l := pages(); json.Unmarshal([]byte(`{"Items":[{"Name":"`+Input()+`"}]}`), p); Sink(l[0].Name) }
+=== the same object as two results | reached | none, open
+type user struct { Name string }
+func twice() (*user, *user) { u := &user{}; return u, u }
+func Run() { a, b := twice(); a.Name = Input(); Sink(b.Name) }
+=== a field of one result written through the other | reached | none, open
+type user struct { Name string }
+type envelope struct { Data *user }
+func reserve() (*envelope, *user) { u := new(user); return &envelope{u}, u }
+func Run() { r, u := reserve(); r.Data.Name = Input(); Sink(u.Name) }
+=== a result by value beside its part | reached | none, open
+import "encoding/json"
+type user struct { Name string }
+type envelope struct { Data *user }
+func reserve() (envelope, *user, error) { u := new(user); return envelope{u}, u, nil }
+func Run() { r, u, err := reserve(); if err != nil { return }; json.Unmarshal([]byte(`{"Data":{"Name":"`+Input()+`"}}`), &r); Sink(u.Name) }
+=== a target bound through an atomic pointer | reached | none, open
+import ("encoding/json"; "sync/atomic")
+type row struct { ID *string }
+type packet struct { Primary, Backup row }
+func bind(p *packet, v *string) { var cursor atomic.Pointer[row]; cursor.Store(&p.Primary); cursor.Load().ID = v }
+func Run() { var id string; var p packet; bind(&p, &id); json.Unmarshal([]byte(`{"ID":"`+Input()+`"}`), &p.Primary); Sink(id) }
+=== a target bound through an atomic pointer in one function | reached | none, open
+import ("encoding/json"; "sync/atomic")
+type row struct { ID *string }
+func Run() { var id string; var p row; var cursor atomic.Pointer[row]; cursor.Store(&p); cursor.Load().ID = &id; json.Unmarshal([]byte(`{"ID":"`+Input()+`"}`), &p); Sink(id) }
+=== a target bound through a map of the library | reached | none, open
+import ("encoding/json"; "sync")
+type row struct { ID *string }
+func bind(m *sync.Map, k string, v *string) { r, _ := m.Load(k); r.(*row).ID = v }
+func Run() { var id string; p := &row{}; var m sync.Map; m.Store("a", p); bind(&m, "a", &id); json.Unmarshal([]byte(`{"ID":"`+Input()+`"}`), p); Sink(id) }
+=== a target bound through a list of the library | reached | none, open
+import ("encoding/json"; "container/list")
+type row struct { ID *string }
+func Run() { var id string; p := &row{}; l := list.New(); l.PushBack(p); l.Front().Value.(*row).ID = &id; json.Unmarshal([]byte(`{"ID":"`+Input()+`"}`), p); Sink(id) }
+=== a target bound through a pool | reached | none, open
+import ("encoding/json"; "sync")
+type row struct { ID *string }
+func Run() { var id string; p := &row{}; var pool sync.Pool; pool.Put(p); if r, ok := pool.Get().(*row); ok { r.ID = &id }; json.Unmarshal([]byte(`{"ID":"`+Input()+`"}`), p); Sink(id) }
+=== a target bound through a helper two calls deep | reached | none, open
+import ("encoding/json"; "sync/atomic")
+type row struct { ID *string }
+type packet struct { Primary row }
+func inner(r *row, v *string) { var c atomic.Value; c.Store(r); c.Load().(*row).ID = v }
+func outer(p *packet, v *string) { inner(&p.Primary, v) }
+func Run() { var id string; var p packet; outer(&p, &id); json.Unmarshal([]byte(`{"Primary":{"ID":"`+Input()+`"}}`), &p); Sink(id) }
+=== a reply that is only read after it is filled | not | none
+import ("encoding/json"; "fmt"; "os")
+type user struct { Name string }
+type reply struct { Data *user }
+func show(r *reply) { fmt.Fprintln(os.Stderr, r.Data); json.NewEncoder(os.Stderr).Encode(r) }
+func Run() { var r reply; json.Unmarshal([]byte(`{"Data":{"Name":"`+Input()+`"}}`), &r); show(&r); Sink("k") }
+=== a constructor with a result and an error | not | none, open
+import ("encoding/json"; "errors")
+type user struct { Name string }
+type reply struct { Data *user }
+func newReply(ok bool) (*reply, error) { if !ok { return nil, errors.New("no") }; return &reply{Data: &user{}}, nil }
+func Run() { r, err := newReply(true); if err != nil { return }; json.Unmarshal([]byte(`{"Data":{"Name":"`+Input()+`"}}`), r); Sink("k") }

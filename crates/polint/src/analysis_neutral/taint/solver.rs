@@ -2383,8 +2383,8 @@ impl<'p> Solver<'p> {
     }
 
     /// The line where a library function gave back a value that shares memory with an object
-    /// it was given (`pointer.Load()`), or put another object into it (`pointer.Store(e)`).
-    /// What is written behind the value is then also behind that object.
+    /// it was given (`pointer.Load()`), or put another object into it (`pointer.Store(e)`), or
+    /// it into another one. What is written behind the value is then also behind that object.
     fn shared_by_library(&self, id: FnId, slot: Slot, value: &[Step]) -> Option<u32> {
         let function = self.program.function(id);
         let body = &self.index.bodies[id as usize];
@@ -2407,7 +2407,30 @@ impl<'p> Solver<'p> {
         let results = body.results[slot as usize].iter().copied();
         let mut results = results.filter(|stmt| shares(*stmt, &result));
         let mut uses = body.arg_uses[slot as usize].iter().copied();
-        let found = results.next().or_else(|| {
+        // Where a library function put the value into another object it was given.
+        let puts = |stmt: u32| {
+            let StmtKind::Call { args, .. } = &function.stmts[stmt as usize].kind else {
+                return false;
+            };
+            let receiver = usize::from(function.call_shape(stmt).receiver);
+            let matched = self.matches.get(&(id, stmt));
+            let mut moves = matched.into_iter().flat_map(|matched| &matched.propagators);
+            moves.any(|it| {
+                let argument = |at: usize| args.get(at).and_then(|arg| arg.slot());
+                let into = match it.to {
+                    Given::Argument(at) => argument(usize::from(at) + receiver),
+                    Given::Receiver if receiver > 0 => argument(0),
+                    _ => None,
+                };
+                let taken = self.taken_objects(function, stmt, args, it.from, it.from_field);
+                !it.fresh
+                    && into.is_some_and(|into| into != slot)
+                    && taken.iter().any(|taken| taken.slot == slot)
+            })
+        };
+        let mut given = body.arg_uses[slot as usize].iter().map(|(stmt, _)| *stmt);
+        let found = results.next().or_else(|| given.find(|stmt| puts(*stmt)));
+        let found = found.or_else(|| {
             let used = uses.find(|(stmt, position)| {
                 let receiver = u16::from(function.call_shape(*stmt).receiver);
                 shares(*stmt, &|to| match to {
@@ -2471,7 +2494,8 @@ impl<'p> Solver<'p> {
         } else {
             at
         };
-        if !self.index.shared_objects.stores_below(target, place, value) {
+        let shared = &self.index.shared_objects;
+        if !shared.stores_below(target, place, value) && !shared.lends(target, place) {
             return;
         }
         let path = Path::join(entry_path(value).steps(), &[Step::Behind], self.query.k);

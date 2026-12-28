@@ -354,7 +354,7 @@ impl BodyIndex {
     }
 
     /// Which of the objects a body returns it makes itself and keeps nowhere
-    /// else.
+    /// else. An object that two results hold can be reached through the other one.
     fn returned_objects(&self, function: &FlowFunction) -> Returned {
         let mut made = FxHashSet::default();
         for stmt in &function.stmts {
@@ -362,11 +362,37 @@ impl BodyIndex {
                 made.insert(*dst);
             }
         }
+        let mut results: BTreeMap<u16, Vec<Slot>> = BTreeMap::new();
+        for (slot, _, position) in &self.returned {
+            results.entry(*position).or_default().push(*slot);
+        }
+        let mut worst = Returned::New;
+        let mut held = FxHashSet::default();
+        for slots in results.into_values() {
+            let mut seen = FxHashSet::default();
+            let found = self.returned_object(function, &made, slots, &mut seen);
+            if found == Returned::Shared || seen.iter().any(|slot| held.contains(slot)) {
+                return Returned::Shared;
+            }
+            if found == Returned::NewOutside {
+                worst = found;
+            }
+            held.extend(seen);
+        }
+        worst
+    }
+
+    /// The same for one result, which is one of some slots. `seen` gets all that it holds.
+    fn returned_object(
+        &self,
+        function: &FlowFunction,
+        made: &FxHashSet<Slot>,
+        mut work: Vec<Slot>,
+        seen: &mut FxHashSet<Slot>,
+    ) -> Returned {
         // The value itself, or what a promise of it settles to.
         let value = |path: &Path| matches!(path.steps(), [] | [Step::Settled]);
-        let mut seen = FxHashSet::default();
         // The returned objects first, and then what is stored below them.
-        let mut work: Vec<Slot> = self.returned.iter().map(|(slot, _, _)| *slot).collect();
         let mut below = Vec::new();
         for kept in [Returned::Shared, Returned::NewOutside] {
             while let Some(slot) = work.pop() {
@@ -402,7 +428,7 @@ impl BodyIndex {
                     return kept;
                 }
                 let parts = parts.iter().map(|edge| edge.dst).collect();
-                let Some(stored) = self.stored_through(parts, &mut seen) else {
+                let Some(stored) = self.stored_through(parts, seen) else {
                     return kept;
                 };
                 below.extend(stored);
@@ -576,6 +602,9 @@ pub(crate) struct SharedObjects {
     returned: Vec<Returned>,
     /// The parameters whose object, or a part of it, a body keeps elsewhere or gives back.
     kept: FxHashSet<(FnId, u16)>,
+    /// The parameters whose object, or a part of it, a body gives to a library function,
+    /// which can share it with another object.
+    lent: FxHashSet<(FnId, u16)>,
 }
 
 /// The first step to where a value is stored below an object.
@@ -650,11 +679,11 @@ fn stored_places(program: &FlowProgram, bodies: &[BodyIndex]) -> StoredPlaces {
 }
 
 /// Finds the parameters, and captured variables after them, of which a body keeps the
-/// object or a part of it in another place, or gives it back.
-fn kept_parameters(program: &FlowProgram, bodies: &[BodyIndex]) -> FxHashSet<(FnId, u16)> {
-    let mut kept = FxHashSet::default();
+/// object or a part of it in another place or gives it back, and those of which it gives
+/// one to a library function.
+fn kept_parameters(program: &FlowProgram, bodies: &[BodyIndex]) -> [FxHashSet<(FnId, u16)>; 2] {
     let mut waiting: FxHashMap<(FnId, u16), Vec<(FnId, u16)>> = FxHashMap::default();
-    let mut work = Vec::new();
+    let (mut work, mut lent) = (Vec::new(), Vec::new());
     for (id, body) in bodies.iter().enumerate() {
         let id = id as FnId;
         let function = &program.functions[id as usize];
@@ -685,31 +714,38 @@ fn kept_parameters(program: &FlowProgram, bodies: &[BodyIndex]) -> FxHashSet<(Fn
                         continue;
                     };
                     for callee in callees {
-                        if let Callee::Body(callee) = callee {
-                            let target = &program.functions[*callee as usize];
-                            for at in function.parameters_of(*stmt, *position, target) {
-                                waiting.entry((*callee, at)).or_default().push(place);
-                            }
+                        let Callee::Body(callee) = callee else {
+                            lent.push(place);
+                            continue;
+                        };
+                        let target = &program.functions[*callee as usize];
+                        for at in function.parameters_of(*stmt, *position, target) {
+                            waiting.entry((*callee, at)).or_default().push(place);
                         }
                     }
                 }
             }
         }
     }
-    while let Some(place) = work.pop() {
-        if kept.insert(place) {
-            work.extend(waiting.get(&place).into_iter().flatten());
+    [work, lent].map(|mut work| {
+        let mut found = FxHashSet::default();
+        while let Some(place) = work.pop() {
+            if found.insert(place) {
+                work.extend(waiting.get(&place).into_iter().flatten());
+            }
         }
-    }
-    kept
+        found
+    })
 }
 
 impl SharedObjects {
     fn new(program: &FlowProgram, bodies: &[BodyIndex]) -> SharedObjects {
         let functions = program.functions.iter().zip(bodies);
+        let [kept, lent] = kept_parameters(program, bodies);
         SharedObjects {
             stored: stored_places(program, bodies),
-            kept: kept_parameters(program, bodies),
+            kept,
+            lent,
             returned: functions
                 .map(|(function, body)| body.returned_objects(function))
                 .collect(),
@@ -747,6 +783,11 @@ impl SharedObjects {
                 places.contains(&StoredAt::of(*step)) || any.iter().any(|at| places.contains(at))
             })
         })
+    }
+
+    /// Whether a body gives an object of a parameter, or a part of it, to the library.
+    pub(crate) fn lends(&self, body: FnId, parameter: u16) -> bool {
+        self.lent.contains(&(body, parameter))
     }
 
     /// Whether a body may store an object at a place below a parameter. A name
