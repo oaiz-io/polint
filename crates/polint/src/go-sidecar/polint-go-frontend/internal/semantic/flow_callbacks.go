@@ -423,7 +423,7 @@ func (l *libraryCallers) runsTemplate(fn *ssa.Function) bool {
 				}
 			}
 		}
-		for fn := range l.cg.funcs {
+		for _, fn := range l.cg.inOrder() {
 			for _, block := range fn.Blocks {
 				for _, instr := range block.Instrs {
 					if boxed, ok := instr.(*ssa.MakeInterface); ok {
@@ -672,9 +672,7 @@ func (b *flowBuilder) libraryCalls(call ssa.CallInstruction, values []ssa.Value,
 			}
 			held := b.newSlot('.')
 			b.add(&flowStmt{Op: "load", Dst: slotRef(held), A: from, Step: fieldStep(typ, field.index)}, call.Pos())
-			if field.handed {
-				unknown(held, handed(1), true)
-			}
+			more := field.handed
 			kinds := make(map[string]bool)
 			for _, value := range field.values {
 				kind := canonicalTypeString(value.Type())
@@ -685,7 +683,16 @@ func (b *flowBuilder) libraryCalls(call ssa.CallInstruction, values []ssa.Value,
 				if isFunction(value.Type()) {
 					kind = strings.Join(b.library.held.functions(value).names, ",")
 				}
-				if kinds[kind] || len(kinds) > maxHeldFunctions {
+				if kinds[kind] {
+					continue
+				}
+				if len(kinds) > maxHeldFunctions {
+					more = true
+					if isFunction(value.Type()) {
+						for _, name := range b.library.held.functions(value).names {
+							b.library.called[name] = true
+						}
+					}
 					continue
 				}
 				kinds[kind] = true
@@ -697,6 +704,9 @@ func (b *flowBuilder) libraryCalls(call ssa.CallInstruction, values []ssa.Value,
 				if boxed, ok := inside.(*ssa.MakeInterface); ok {
 					fields(boxed.X.Type(), held, seen)
 				}
+			}
+			if more {
+				unknown(held, handed(1), true)
 			}
 		}
 	}

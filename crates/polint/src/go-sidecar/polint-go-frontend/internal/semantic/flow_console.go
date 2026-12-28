@@ -39,7 +39,7 @@ func (s *programStores) scan() {
 		return
 	}
 	s.scanned = true
-	for fn := range s.library.cg.funcs {
+	for _, fn := range s.library.cg.inOrder() {
 		for _, block := range fn.Blocks {
 			for _, instr := range block.Instrs {
 				if store, ok := instr.(*ssa.Store); ok {

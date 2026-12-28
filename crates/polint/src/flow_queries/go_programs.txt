@@ -16193,7 +16193,7 @@ func Run() {
 	slog.Info(x)
 	Sink(b.String())
 }
-=== log stream: attr1 | reached | none, open
+=== log stream: attr1 | reached | heuristic, open
 import (
 	"bytes"
 	"log/slog"
@@ -16223,7 +16223,7 @@ func Run() {
 	slog.Info(x)
 	Sink(b.String())
 }
-=== log stream: attr3 | reached | none, open
+=== log stream: attr3 | reached | heuristic, open
 import (
 	"bytes"
 	"io"
@@ -16590,17 +16590,17 @@ func Run() { slog.SetDefault(slog.New(slog.NewJSONHandler(audit{}, nil))); slog.
 === options of a handler in a variable | reached | heuristic, open
 import ("bytes"; "log/slog"; "os")
 func Run() { var b bytes.Buffer; o := slog.HandlerOptions{ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a }}; slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, &o))); slog.Info("m", "k", Input()); Sink(b.String()) }
-=== options of a handler from a helper | reached | none, open
+=== options of a handler from a helper | reached | conservative, open
 import ("log/slog"; "os")
 var seen string
 func opts() *slog.HandlerOptions { return &slog.HandlerOptions{Level: slog.LevelDebug, ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr { seen += a.Value.String(); return a }} }
 func Run() { seen = ""; slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, opts()))); slog.Info("m", "k", Input()); Sink(seen) }
-=== options of a handler changed by a helper | reached | none, open
+=== options of a handler changed by a helper | reached | conservative, open
 import ("log/slog"; "os")
 var seen string
 func hook(o *slog.HandlerOptions) { o.ReplaceAttr = func(_ []string, a slog.Attr) slog.Attr { seen += a.Value.String(); return a } }
 func Run() { seen = ""; o := &slog.HandlerOptions{}; hook(o); slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, o))); slog.Info("m", "k", Input()); Sink(seen) }
-=== options of a handler copied | reached | none, open
+=== options of a handler copied | reached | conservative, open
 import ("log/slog"; "os")
 var seen string
 var base = slog.HandlerOptions{ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr { seen += a.Value.String(); return a }}
@@ -16644,7 +16644,7 @@ func Run() { var b bytes.Buffer; o := &slog.HandlerOptions{}; if len(os.Args) > 
 import ("bytes"; "log/slog"; "os")
 func set(o *slog.HandlerOptions, n int) { if n > 0 { set(o, n-1); return }; slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, o))) }
 func Run() { var b bytes.Buffer; set(&slog.HandlerOptions{}, 2); slog.Info(Input()); Sink(b.String()) }
-=== options kept in a loop and changed there | reached | none, open
+=== options kept in a loop and changed there | reached | heuristic, open
 import ("bytes"; "log/slog"; "os")
 func Run() { var b bytes.Buffer; var o *slog.HandlerOptions; for i := 0; i < 2; i++ { if o != nil { o.ReplaceAttr = func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } } else { o = &slog.HandlerOptions{} } }; slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, o))); slog.Info(Input()); Sink(b.String()) }
 === the console behind a named writer type | reached | heuristic, open
@@ -17368,7 +17368,7 @@ func Run() { var b bytes.Buffer; slog.SetDefault(slog.New(ctxH{slog.NewJSONHandl
 import ("log/slog"; "log"; "bytes")
 var lg = slog.Default()
 func Run() { var b bytes.Buffer; log.SetOutput(&b); lg.Info("m", "k", Input()); Sink(b.String()) }
-=== replace attr by a method value records | reached | none, open
+=== replace attr by a method value records | reached | heuristic, open
 import ("log/slog"; "os")
 type rec struct { seen []string }
 func (r *rec) attr(_ []string, a slog.Attr) slog.Attr { r.seen = append(r.seen, a.Value.String()); return a }
@@ -18658,7 +18658,7 @@ func Run() {
 	slog.Info("event", "id", x)
 	Sink(b.String())
 }
-=== log options with a hook, case 17 | reached | heuristic, open
+=== log options with a hook, case 17 | reached | none, open
 import (
 	"bytes"
 	"log/slog"
@@ -18847,7 +18847,7 @@ func Run() {
 	slog.Info("request", "id", x)
 	Sink(b.String())
 }
-=== log options copied and passed on, case 2 | reached | heuristic, open
+=== log options copied and passed on, case 2 | reached | none, open
 import (
 	"bytes"
 	"log/slog"
@@ -18892,7 +18892,7 @@ func Run() {
 	slog.Info("request", "id", x)
 	Sink(b.String())
 }
-=== log options copied and passed on, case 5 | reached | heuristic, open
+=== log options copied and passed on, case 5 | reached | none, open
 import (
 	"bytes"
 	"log/slog"
@@ -18910,7 +18910,7 @@ func Run() {
 	slog.Info("request", "id", x)
 	Sink(b.String())
 }
-=== log options copied and passed on, case 6 | reached | heuristic, open
+=== log options copied and passed on, case 6 | reached | none, open
 import (
 	"bytes"
 	"log/slog"
@@ -18925,7 +18925,7 @@ func Run() {
 	slog.Info("request", "id", x)
 	Sink(b.String())
 }
-=== log options copied and passed on, case 7 | reached | heuristic, open
+=== log options copied and passed on, case 7 | reached | none, open
 import (
 	"bytes"
 	"log/slog"
@@ -18940,7 +18940,7 @@ func Run() {
 	slog.Info("request", "id", x)
 	Sink(b.String())
 }
-=== log options copied and passed on, case 8 | reached | heuristic, open
+=== log options copied and passed on, case 8 | reached | none, open
 import (
 	"bytes"
 	"log/slog"
@@ -18956,7 +18956,7 @@ func Run() {
 	slog.Info("request", "id", x)
 	Sink(b.String())
 }
-=== log options copied and passed on, case 9 | reached | heuristic, open
+=== log options copied and passed on, case 9 | reached | none, open
 import (
 	"bytes"
 	"log/slog"
@@ -18991,3 +18991,697 @@ func Run() {
 	slog.Info("request", "id", x)
 	Sink(b.String())
 }
+=== 17 log hooks and the last one keeps the text | reached | none, open
+import ("bytes"; "log/slog"; "io")
+type hook = func([]string, slog.Attr) slog.Attr
+func hook000(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook001(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook002(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook003(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook004(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook005(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook006(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook007(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook008(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook009(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook010(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook011(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook012(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook013(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook014(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook015(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook016(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func logTo(o *slog.HandlerOptions) { slog.New(slog.NewTextHandler(io.Discard, o)).Info("m", "k", Input()) }
+func Run() { var last bytes.Buffer
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook000(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook001(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook002(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook003(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook004(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook005(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook006(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook007(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook008(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook009(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook010(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook011(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook012(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook013(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook014(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook015(&b)}) }
+logTo(&slog.HandlerOptions{ReplaceAttr: hook016(&last)})
+Sink(last.String()) }
+=== a registry of 17 functions the library calls | reached | none, open
+import "strings"
+var seen string
+func map000(r rune) rune { return r + 0 }
+func map001(r rune) rune { return r + 1 }
+func map002(r rune) rune { return r + 2 }
+func map003(r rune) rune { return r + 0 }
+func map004(r rune) rune { return r + 1 }
+func map005(r rune) rune { return r + 2 }
+func map006(r rune) rune { return r + 0 }
+func map007(r rune) rune { return r + 1 }
+func map008(r rune) rune { return r + 2 }
+func map009(r rune) rune { return r + 0 }
+func map010(r rune) rune { return r + 1 }
+func map011(r rune) rune { return r + 2 }
+func map012(r rune) rune { return r + 0 }
+func map013(r rune) rune { return r + 1 }
+func map014(r rune) rune { return r + 2 }
+func map015(r rune) rune { return r + 0 }
+func map016(r rune) rune { seen += string(r); return r + 1 }
+func Run() { hooks := map[string]func(rune) rune{"h0": map000, "h1": map001, "h2": map002, "h3": map003, "h4": map004, "h5": map005, "h6": map006, "h7": map007, "h8": map008, "h9": map009, "h10": map010, "h11": map011, "h12": map012, "h13": map013, "h14": map014, "h15": map015, "h16": map016}
+for _, h := range hooks { strings.Map(h, Input()) }; Sink(seen) }
+=== a registry of 17 closures the library calls | reached | none, open
+import "strings"
+func Run() { var b strings.Builder; hooks := map[string]func(rune) rune{}
+hooks["h0"] = func(r rune) rune { return r + 0 }
+hooks["h1"] = func(r rune) rune { return r + 1 }
+hooks["h2"] = func(r rune) rune { return r + 2 }
+hooks["h3"] = func(r rune) rune { return r + 0 }
+hooks["h4"] = func(r rune) rune { return r + 1 }
+hooks["h5"] = func(r rune) rune { return r + 2 }
+hooks["h6"] = func(r rune) rune { return r + 0 }
+hooks["h7"] = func(r rune) rune { return r + 1 }
+hooks["h8"] = func(r rune) rune { return r + 2 }
+hooks["h9"] = func(r rune) rune { return r + 0 }
+hooks["h10"] = func(r rune) rune { return r + 1 }
+hooks["h11"] = func(r rune) rune { return r + 2 }
+hooks["h12"] = func(r rune) rune { return r + 0 }
+hooks["h13"] = func(r rune) rune { return r + 1 }
+hooks["h14"] = func(r rune) rune { return r + 2 }
+hooks["h15"] = func(r rune) rune { return r + 0 }
+hooks["h16"] = func(r rune) rune { b.WriteRune(r); return r + 1 }
+for _, h := range hooks { strings.Map(h, Input()) }; Sink(b.String()) }
+=== 24 log hooks and the last one keeps the text | reached | none, open
+import ("bytes"; "log/slog"; "io")
+type hook = func([]string, slog.Attr) slog.Attr
+func hook000(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook001(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook002(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook003(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook004(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook005(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook006(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook007(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook008(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook009(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook010(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook011(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook012(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook013(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook014(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook015(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook016(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook017(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook018(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook019(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook020(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook021(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook022(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook023(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func logTo(o *slog.HandlerOptions) { slog.New(slog.NewTextHandler(io.Discard, o)).Info("m", "k", Input()) }
+func Run() { var last bytes.Buffer
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook000(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook001(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook002(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook003(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook004(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook005(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook006(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook007(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook008(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook009(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook010(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook011(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook012(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook013(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook014(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook015(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook016(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook017(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook018(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook019(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook020(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook021(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook022(&b)}) }
+logTo(&slog.HandlerOptions{ReplaceAttr: hook023(&last)})
+Sink(last.String()) }
+=== a registry of 24 functions the library calls | reached | none, open
+import "strings"
+var seen string
+func map000(r rune) rune { return r + 0 }
+func map001(r rune) rune { return r + 1 }
+func map002(r rune) rune { return r + 2 }
+func map003(r rune) rune { return r + 0 }
+func map004(r rune) rune { return r + 1 }
+func map005(r rune) rune { return r + 2 }
+func map006(r rune) rune { return r + 0 }
+func map007(r rune) rune { return r + 1 }
+func map008(r rune) rune { return r + 2 }
+func map009(r rune) rune { return r + 0 }
+func map010(r rune) rune { return r + 1 }
+func map011(r rune) rune { return r + 2 }
+func map012(r rune) rune { return r + 0 }
+func map013(r rune) rune { return r + 1 }
+func map014(r rune) rune { return r + 2 }
+func map015(r rune) rune { return r + 0 }
+func map016(r rune) rune { return r + 1 }
+func map017(r rune) rune { return r + 2 }
+func map018(r rune) rune { return r + 0 }
+func map019(r rune) rune { return r + 1 }
+func map020(r rune) rune { return r + 2 }
+func map021(r rune) rune { return r + 0 }
+func map022(r rune) rune { return r + 1 }
+func map023(r rune) rune { seen += string(r); return r + 2 }
+func Run() { hooks := map[string]func(rune) rune{"h0": map000, "h1": map001, "h2": map002, "h3": map003, "h4": map004, "h5": map005, "h6": map006, "h7": map007, "h8": map008, "h9": map009, "h10": map010, "h11": map011, "h12": map012, "h13": map013, "h14": map014, "h15": map015, "h16": map016, "h17": map017, "h18": map018, "h19": map019, "h20": map020, "h21": map021, "h22": map022, "h23": map023}
+for _, h := range hooks { strings.Map(h, Input()) }; Sink(seen) }
+=== a registry of 24 closures the library calls | reached | none, open
+import "strings"
+func Run() { var b strings.Builder; hooks := map[string]func(rune) rune{}
+hooks["h0"] = func(r rune) rune { return r + 0 }
+hooks["h1"] = func(r rune) rune { return r + 1 }
+hooks["h2"] = func(r rune) rune { return r + 2 }
+hooks["h3"] = func(r rune) rune { return r + 0 }
+hooks["h4"] = func(r rune) rune { return r + 1 }
+hooks["h5"] = func(r rune) rune { return r + 2 }
+hooks["h6"] = func(r rune) rune { return r + 0 }
+hooks["h7"] = func(r rune) rune { return r + 1 }
+hooks["h8"] = func(r rune) rune { return r + 2 }
+hooks["h9"] = func(r rune) rune { return r + 0 }
+hooks["h10"] = func(r rune) rune { return r + 1 }
+hooks["h11"] = func(r rune) rune { return r + 2 }
+hooks["h12"] = func(r rune) rune { return r + 0 }
+hooks["h13"] = func(r rune) rune { return r + 1 }
+hooks["h14"] = func(r rune) rune { return r + 2 }
+hooks["h15"] = func(r rune) rune { return r + 0 }
+hooks["h16"] = func(r rune) rune { return r + 1 }
+hooks["h17"] = func(r rune) rune { return r + 2 }
+hooks["h18"] = func(r rune) rune { return r + 0 }
+hooks["h19"] = func(r rune) rune { return r + 1 }
+hooks["h20"] = func(r rune) rune { return r + 2 }
+hooks["h21"] = func(r rune) rune { return r + 0 }
+hooks["h22"] = func(r rune) rune { return r + 1 }
+hooks["h23"] = func(r rune) rune { b.WriteRune(r); return r + 2 }
+for _, h := range hooks { strings.Map(h, Input()) }; Sink(b.String()) }
+=== 100 log hooks and the last one keeps the text | reached | none, open
+import ("bytes"; "log/slog"; "io")
+type hook = func([]string, slog.Attr) slog.Attr
+func hook000(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook001(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook002(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook003(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook004(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook005(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook006(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook007(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook008(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook009(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook010(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook011(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook012(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook013(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook014(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook015(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook016(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook017(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook018(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook019(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook020(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook021(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook022(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook023(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook024(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook025(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook026(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook027(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook028(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook029(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook030(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook031(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook032(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook033(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook034(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook035(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook036(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook037(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook038(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook039(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook040(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook041(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook042(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook043(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook044(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook045(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook046(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook047(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook048(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook049(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook050(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook051(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook052(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook053(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook054(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook055(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook056(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook057(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook058(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook059(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook060(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook061(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook062(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook063(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook064(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook065(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook066(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook067(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook068(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook069(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook070(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook071(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook072(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook073(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook074(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook075(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook076(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook077(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook078(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook079(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook080(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook081(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook082(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook083(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook084(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook085(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook086(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook087(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook088(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook089(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook090(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook091(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook092(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook093(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook094(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook095(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook096(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook097(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook098(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook099(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func logTo(o *slog.HandlerOptions) { slog.New(slog.NewTextHandler(io.Discard, o)).Info("m", "k", Input()) }
+func Run() { var last bytes.Buffer
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook000(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook001(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook002(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook003(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook004(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook005(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook006(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook007(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook008(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook009(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook010(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook011(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook012(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook013(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook014(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook015(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook016(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook017(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook018(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook019(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook020(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook021(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook022(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook023(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook024(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook025(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook026(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook027(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook028(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook029(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook030(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook031(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook032(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook033(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook034(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook035(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook036(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook037(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook038(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook039(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook040(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook041(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook042(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook043(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook044(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook045(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook046(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook047(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook048(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook049(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook050(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook051(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook052(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook053(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook054(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook055(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook056(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook057(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook058(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook059(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook060(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook061(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook062(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook063(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook064(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook065(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook066(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook067(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook068(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook069(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook070(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook071(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook072(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook073(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook074(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook075(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook076(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook077(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook078(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook079(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook080(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook081(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook082(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook083(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook084(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook085(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook086(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook087(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook088(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook089(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook090(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook091(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook092(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook093(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook094(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook095(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook096(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook097(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook098(&b)}) }
+logTo(&slog.HandlerOptions{ReplaceAttr: hook099(&last)})
+Sink(last.String()) }
+=== a registry of 100 functions the library calls | reached | none, open
+import "strings"
+var seen string
+func map000(r rune) rune { return r + 0 }
+func map001(r rune) rune { return r + 1 }
+func map002(r rune) rune { return r + 2 }
+func map003(r rune) rune { return r + 0 }
+func map004(r rune) rune { return r + 1 }
+func map005(r rune) rune { return r + 2 }
+func map006(r rune) rune { return r + 0 }
+func map007(r rune) rune { return r + 1 }
+func map008(r rune) rune { return r + 2 }
+func map009(r rune) rune { return r + 0 }
+func map010(r rune) rune { return r + 1 }
+func map011(r rune) rune { return r + 2 }
+func map012(r rune) rune { return r + 0 }
+func map013(r rune) rune { return r + 1 }
+func map014(r rune) rune { return r + 2 }
+func map015(r rune) rune { return r + 0 }
+func map016(r rune) rune { return r + 1 }
+func map017(r rune) rune { return r + 2 }
+func map018(r rune) rune { return r + 0 }
+func map019(r rune) rune { return r + 1 }
+func map020(r rune) rune { return r + 2 }
+func map021(r rune) rune { return r + 0 }
+func map022(r rune) rune { return r + 1 }
+func map023(r rune) rune { return r + 2 }
+func map024(r rune) rune { return r + 0 }
+func map025(r rune) rune { return r + 1 }
+func map026(r rune) rune { return r + 2 }
+func map027(r rune) rune { return r + 0 }
+func map028(r rune) rune { return r + 1 }
+func map029(r rune) rune { return r + 2 }
+func map030(r rune) rune { return r + 0 }
+func map031(r rune) rune { return r + 1 }
+func map032(r rune) rune { return r + 2 }
+func map033(r rune) rune { return r + 0 }
+func map034(r rune) rune { return r + 1 }
+func map035(r rune) rune { return r + 2 }
+func map036(r rune) rune { return r + 0 }
+func map037(r rune) rune { return r + 1 }
+func map038(r rune) rune { return r + 2 }
+func map039(r rune) rune { return r + 0 }
+func map040(r rune) rune { return r + 1 }
+func map041(r rune) rune { return r + 2 }
+func map042(r rune) rune { return r + 0 }
+func map043(r rune) rune { return r + 1 }
+func map044(r rune) rune { return r + 2 }
+func map045(r rune) rune { return r + 0 }
+func map046(r rune) rune { return r + 1 }
+func map047(r rune) rune { return r + 2 }
+func map048(r rune) rune { return r + 0 }
+func map049(r rune) rune { return r + 1 }
+func map050(r rune) rune { return r + 2 }
+func map051(r rune) rune { return r + 0 }
+func map052(r rune) rune { return r + 1 }
+func map053(r rune) rune { return r + 2 }
+func map054(r rune) rune { return r + 0 }
+func map055(r rune) rune { return r + 1 }
+func map056(r rune) rune { return r + 2 }
+func map057(r rune) rune { return r + 0 }
+func map058(r rune) rune { return r + 1 }
+func map059(r rune) rune { return r + 2 }
+func map060(r rune) rune { return r + 0 }
+func map061(r rune) rune { return r + 1 }
+func map062(r rune) rune { return r + 2 }
+func map063(r rune) rune { return r + 0 }
+func map064(r rune) rune { return r + 1 }
+func map065(r rune) rune { return r + 2 }
+func map066(r rune) rune { return r + 0 }
+func map067(r rune) rune { return r + 1 }
+func map068(r rune) rune { return r + 2 }
+func map069(r rune) rune { return r + 0 }
+func map070(r rune) rune { return r + 1 }
+func map071(r rune) rune { return r + 2 }
+func map072(r rune) rune { return r + 0 }
+func map073(r rune) rune { return r + 1 }
+func map074(r rune) rune { return r + 2 }
+func map075(r rune) rune { return r + 0 }
+func map076(r rune) rune { return r + 1 }
+func map077(r rune) rune { return r + 2 }
+func map078(r rune) rune { return r + 0 }
+func map079(r rune) rune { return r + 1 }
+func map080(r rune) rune { return r + 2 }
+func map081(r rune) rune { return r + 0 }
+func map082(r rune) rune { return r + 1 }
+func map083(r rune) rune { return r + 2 }
+func map084(r rune) rune { return r + 0 }
+func map085(r rune) rune { return r + 1 }
+func map086(r rune) rune { return r + 2 }
+func map087(r rune) rune { return r + 0 }
+func map088(r rune) rune { return r + 1 }
+func map089(r rune) rune { return r + 2 }
+func map090(r rune) rune { return r + 0 }
+func map091(r rune) rune { return r + 1 }
+func map092(r rune) rune { return r + 2 }
+func map093(r rune) rune { return r + 0 }
+func map094(r rune) rune { return r + 1 }
+func map095(r rune) rune { return r + 2 }
+func map096(r rune) rune { return r + 0 }
+func map097(r rune) rune { return r + 1 }
+func map098(r rune) rune { return r + 2 }
+func map099(r rune) rune { seen += string(r); return r + 0 }
+func Run() { hooks := map[string]func(rune) rune{"h0": map000, "h1": map001, "h2": map002, "h3": map003, "h4": map004, "h5": map005, "h6": map006, "h7": map007, "h8": map008, "h9": map009, "h10": map010, "h11": map011, "h12": map012, "h13": map013, "h14": map014, "h15": map015, "h16": map016, "h17": map017, "h18": map018, "h19": map019, "h20": map020, "h21": map021, "h22": map022, "h23": map023, "h24": map024, "h25": map025, "h26": map026, "h27": map027, "h28": map028, "h29": map029, "h30": map030, "h31": map031, "h32": map032, "h33": map033, "h34": map034, "h35": map035, "h36": map036, "h37": map037, "h38": map038, "h39": map039, "h40": map040, "h41": map041, "h42": map042, "h43": map043, "h44": map044, "h45": map045, "h46": map046, "h47": map047, "h48": map048, "h49": map049, "h50": map050, "h51": map051, "h52": map052, "h53": map053, "h54": map054, "h55": map055, "h56": map056, "h57": map057, "h58": map058, "h59": map059, "h60": map060, "h61": map061, "h62": map062, "h63": map063, "h64": map064, "h65": map065, "h66": map066, "h67": map067, "h68": map068, "h69": map069, "h70": map070, "h71": map071, "h72": map072, "h73": map073, "h74": map074, "h75": map075, "h76": map076, "h77": map077, "h78": map078, "h79": map079, "h80": map080, "h81": map081, "h82": map082, "h83": map083, "h84": map084, "h85": map085, "h86": map086, "h87": map087, "h88": map088, "h89": map089, "h90": map090, "h91": map091, "h92": map092, "h93": map093, "h94": map094, "h95": map095, "h96": map096, "h97": map097, "h98": map098, "h99": map099}
+for _, h := range hooks { strings.Map(h, Input()) }; Sink(seen) }
+=== a registry of 100 closures the library calls | reached | none, open
+import "strings"
+func Run() { var b strings.Builder; hooks := map[string]func(rune) rune{}
+hooks["h0"] = func(r rune) rune { return r + 0 }
+hooks["h1"] = func(r rune) rune { return r + 1 }
+hooks["h2"] = func(r rune) rune { return r + 2 }
+hooks["h3"] = func(r rune) rune { return r + 0 }
+hooks["h4"] = func(r rune) rune { return r + 1 }
+hooks["h5"] = func(r rune) rune { return r + 2 }
+hooks["h6"] = func(r rune) rune { return r + 0 }
+hooks["h7"] = func(r rune) rune { return r + 1 }
+hooks["h8"] = func(r rune) rune { return r + 2 }
+hooks["h9"] = func(r rune) rune { return r + 0 }
+hooks["h10"] = func(r rune) rune { return r + 1 }
+hooks["h11"] = func(r rune) rune { return r + 2 }
+hooks["h12"] = func(r rune) rune { return r + 0 }
+hooks["h13"] = func(r rune) rune { return r + 1 }
+hooks["h14"] = func(r rune) rune { return r + 2 }
+hooks["h15"] = func(r rune) rune { return r + 0 }
+hooks["h16"] = func(r rune) rune { return r + 1 }
+hooks["h17"] = func(r rune) rune { return r + 2 }
+hooks["h18"] = func(r rune) rune { return r + 0 }
+hooks["h19"] = func(r rune) rune { return r + 1 }
+hooks["h20"] = func(r rune) rune { return r + 2 }
+hooks["h21"] = func(r rune) rune { return r + 0 }
+hooks["h22"] = func(r rune) rune { return r + 1 }
+hooks["h23"] = func(r rune) rune { return r + 2 }
+hooks["h24"] = func(r rune) rune { return r + 0 }
+hooks["h25"] = func(r rune) rune { return r + 1 }
+hooks["h26"] = func(r rune) rune { return r + 2 }
+hooks["h27"] = func(r rune) rune { return r + 0 }
+hooks["h28"] = func(r rune) rune { return r + 1 }
+hooks["h29"] = func(r rune) rune { return r + 2 }
+hooks["h30"] = func(r rune) rune { return r + 0 }
+hooks["h31"] = func(r rune) rune { return r + 1 }
+hooks["h32"] = func(r rune) rune { return r + 2 }
+hooks["h33"] = func(r rune) rune { return r + 0 }
+hooks["h34"] = func(r rune) rune { return r + 1 }
+hooks["h35"] = func(r rune) rune { return r + 2 }
+hooks["h36"] = func(r rune) rune { return r + 0 }
+hooks["h37"] = func(r rune) rune { return r + 1 }
+hooks["h38"] = func(r rune) rune { return r + 2 }
+hooks["h39"] = func(r rune) rune { return r + 0 }
+hooks["h40"] = func(r rune) rune { return r + 1 }
+hooks["h41"] = func(r rune) rune { return r + 2 }
+hooks["h42"] = func(r rune) rune { return r + 0 }
+hooks["h43"] = func(r rune) rune { return r + 1 }
+hooks["h44"] = func(r rune) rune { return r + 2 }
+hooks["h45"] = func(r rune) rune { return r + 0 }
+hooks["h46"] = func(r rune) rune { return r + 1 }
+hooks["h47"] = func(r rune) rune { return r + 2 }
+hooks["h48"] = func(r rune) rune { return r + 0 }
+hooks["h49"] = func(r rune) rune { return r + 1 }
+hooks["h50"] = func(r rune) rune { return r + 2 }
+hooks["h51"] = func(r rune) rune { return r + 0 }
+hooks["h52"] = func(r rune) rune { return r + 1 }
+hooks["h53"] = func(r rune) rune { return r + 2 }
+hooks["h54"] = func(r rune) rune { return r + 0 }
+hooks["h55"] = func(r rune) rune { return r + 1 }
+hooks["h56"] = func(r rune) rune { return r + 2 }
+hooks["h57"] = func(r rune) rune { return r + 0 }
+hooks["h58"] = func(r rune) rune { return r + 1 }
+hooks["h59"] = func(r rune) rune { return r + 2 }
+hooks["h60"] = func(r rune) rune { return r + 0 }
+hooks["h61"] = func(r rune) rune { return r + 1 }
+hooks["h62"] = func(r rune) rune { return r + 2 }
+hooks["h63"] = func(r rune) rune { return r + 0 }
+hooks["h64"] = func(r rune) rune { return r + 1 }
+hooks["h65"] = func(r rune) rune { return r + 2 }
+hooks["h66"] = func(r rune) rune { return r + 0 }
+hooks["h67"] = func(r rune) rune { return r + 1 }
+hooks["h68"] = func(r rune) rune { return r + 2 }
+hooks["h69"] = func(r rune) rune { return r + 0 }
+hooks["h70"] = func(r rune) rune { return r + 1 }
+hooks["h71"] = func(r rune) rune { return r + 2 }
+hooks["h72"] = func(r rune) rune { return r + 0 }
+hooks["h73"] = func(r rune) rune { return r + 1 }
+hooks["h74"] = func(r rune) rune { return r + 2 }
+hooks["h75"] = func(r rune) rune { return r + 0 }
+hooks["h76"] = func(r rune) rune { return r + 1 }
+hooks["h77"] = func(r rune) rune { return r + 2 }
+hooks["h78"] = func(r rune) rune { return r + 0 }
+hooks["h79"] = func(r rune) rune { return r + 1 }
+hooks["h80"] = func(r rune) rune { return r + 2 }
+hooks["h81"] = func(r rune) rune { return r + 0 }
+hooks["h82"] = func(r rune) rune { return r + 1 }
+hooks["h83"] = func(r rune) rune { return r + 2 }
+hooks["h84"] = func(r rune) rune { return r + 0 }
+hooks["h85"] = func(r rune) rune { return r + 1 }
+hooks["h86"] = func(r rune) rune { return r + 2 }
+hooks["h87"] = func(r rune) rune { return r + 0 }
+hooks["h88"] = func(r rune) rune { return r + 1 }
+hooks["h89"] = func(r rune) rune { return r + 2 }
+hooks["h90"] = func(r rune) rune { return r + 0 }
+hooks["h91"] = func(r rune) rune { return r + 1 }
+hooks["h92"] = func(r rune) rune { return r + 2 }
+hooks["h93"] = func(r rune) rune { return r + 0 }
+hooks["h94"] = func(r rune) rune { return r + 1 }
+hooks["h95"] = func(r rune) rune { return r + 2 }
+hooks["h96"] = func(r rune) rune { return r + 0 }
+hooks["h97"] = func(r rune) rune { return r + 1 }
+hooks["h98"] = func(r rune) rune { return r + 2 }
+hooks["h99"] = func(r rune) rune { b.WriteRune(r); return r + 0 }
+for _, h := range hooks { strings.Map(h, Input()) }; Sink(b.String()) }
+=== 24 log hooks and the first one keeps the text | reached | none, open
+import ("bytes"; "log/slog"; "io")
+type hook = func([]string, slog.Attr) slog.Attr
+func hook000(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook001(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook002(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook003(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook004(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook005(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook006(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook007(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook008(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook009(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook010(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook011(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook012(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook013(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook014(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook015(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook016(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook017(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook018(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook019(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook020(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook021(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook022(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func hook023(b *bytes.Buffer) hook { return func(_ []string, a slog.Attr) slog.Attr { b.WriteString(a.Value.String()); return a } }
+func logTo(o *slog.HandlerOptions) { slog.New(slog.NewTextHandler(io.Discard, o)).Info("m", "k", Input()) }
+func Run() { var last bytes.Buffer
+logTo(&slog.HandlerOptions{ReplaceAttr: hook000(&last)})
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook001(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook002(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook003(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook004(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook005(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook006(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook007(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook008(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook009(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook010(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook011(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook012(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook013(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook014(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook015(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook016(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook017(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook018(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook019(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook020(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook021(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook022(&b)}) }
+{ var b bytes.Buffer; logTo(&slog.HandlerOptions{ReplaceAttr: hook023(&b)}) }
+Sink(last.String()) }
+=== a list of 24 servers with a handler each | reached | none, open
+import "net/http"
+import "net/http/httptest"
+var got string
+func on000(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on001(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on002(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on003(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on004(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on005(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on006(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on007(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on008(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on009(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on010(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on011(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on012(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on013(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on014(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on015(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on016(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on017(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on018(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on019(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on020(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on021(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on022(_ http.ResponseWriter, r *http.Request) { _ = r }
+func on023(_ http.ResponseWriter, r *http.Request) { got = r.Header.Get("k") }
+func Run() { all := []*http.Server{{Handler: http.HandlerFunc(on000)}, {Handler: http.HandlerFunc(on001)}, {Handler: http.HandlerFunc(on002)}, {Handler: http.HandlerFunc(on003)}, {Handler: http.HandlerFunc(on004)}, {Handler: http.HandlerFunc(on005)}, {Handler: http.HandlerFunc(on006)}, {Handler: http.HandlerFunc(on007)}, {Handler: http.HandlerFunc(on008)}, {Handler: http.HandlerFunc(on009)}, {Handler: http.HandlerFunc(on010)}, {Handler: http.HandlerFunc(on011)}, {Handler: http.HandlerFunc(on012)}, {Handler: http.HandlerFunc(on013)}, {Handler: http.HandlerFunc(on014)}, {Handler: http.HandlerFunc(on015)}, {Handler: http.HandlerFunc(on016)}, {Handler: http.HandlerFunc(on017)}, {Handler: http.HandlerFunc(on018)}, {Handler: http.HandlerFunc(on019)}, {Handler: http.HandlerFunc(on020)}, {Handler: http.HandlerFunc(on021)}, {Handler: http.HandlerFunc(on022)}, {Handler: http.HandlerFunc(on023)}}
+for _, s := range all { r := httptest.NewRequest("GET", "/", nil); r.Header.Set("k", Input()); s.Handler.ServeHTTP(httptest.NewRecorder(), r) }
+Sink(got) }

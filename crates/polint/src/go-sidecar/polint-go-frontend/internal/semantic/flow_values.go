@@ -76,7 +76,7 @@ func (h *heldValues) scan() {
 		known, _ := into.At(typ).([]ssa.Value)
 		into.Set(typ, append(known, value))
 	}
-	for fn := range h.cg.funcs {
+	for _, fn := range h.cg.inOrder() {
 		for _, block := range fn.Blocks {
 			for _, instr := range block.Instrs {
 				h.scanAddresses(instr)
@@ -445,7 +445,7 @@ func (l *libraryCallers) libraryFields(typ types.Type) []libraryField {
 			}
 			return &fields[at]
 		}
-		for fn := range l.cg.funcs {
+		for _, fn := range l.cg.inOrder() {
 			for _, block := range fn.Blocks {
 				for _, instr := range block.Instrs {
 					switch instr := instr.(type) {
@@ -471,9 +471,6 @@ func (l *libraryCallers) libraryFields(typ types.Type) []libraryField {
 		}
 		for _, fields := range l.fills {
 			sort.Slice(fields, func(i, j int) bool { return fields[i].index < fields[j].index })
-			for _, field := range fields {
-				sort.Slice(field.values, func(i, j int) bool { return field.values[i].Pos() < field.values[j].Pos() })
-			}
 		}
 	}
 	named, ok := types.Unalias(pointee(typ)).(*types.Named)

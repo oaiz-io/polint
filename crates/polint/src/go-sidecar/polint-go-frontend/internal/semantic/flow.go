@@ -171,18 +171,11 @@ type flowBuilder struct {
 func (e *emitter) emitFlowBodies(prog *ssa.Program) {
 	cg := e.callGraphAnalysis(prog)
 	var functions []*ssa.Function
-	for fn := range cg.funcs {
+	for _, fn := range cg.inOrder() {
 		if hasBody(fn) {
 			functions = append(functions, fn)
 		}
 	}
-	sort.Slice(functions, func(i, j int) bool {
-		left, right := functionName(functions[i]), functionName(functions[j])
-		if left != right {
-			return left < right
-		}
-		return functions[i].Pos() < functions[j].Pos()
-	})
 	certain := findCertainMoves(prog, cg)
 	library := newLibraryCallers(prog, cg)
 	library.stores = newProgramStores(library)

@@ -88,7 +88,7 @@ func (o *defaultObject) replaces(fn *types.Func) bool {
 // packages can be called.
 func (d *defaults) scan() {
 	asked, set := make(map[*types.Package]bool), make(map[*types.Package]bool)
-	for fn := range d.library.cg.funcs {
+	for _, fn := range d.library.cg.inOrder() {
 		for _, block := range fn.Blocks {
 			for _, instr := range block.Instrs {
 				call, _ := instr.(ssa.CallInstruction)
