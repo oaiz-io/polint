@@ -76,6 +76,12 @@ func (h *heldValues) scan() {
 		known, _ := into.At(typ).([]ssa.Value)
 		into.Set(typ, append(known, value))
 	}
+	// What is stored in a field or a package variable is also read through a pointer to it.
+	type named struct {
+		place any
+		value ssa.Value
+	}
+	var places []named
 	for _, fn := range h.cg.inOrder() {
 		for _, block := range fn.Blocks {
 			for _, instr := range block.Instrs {
@@ -95,9 +101,11 @@ func (h *heldValues) scan() {
 					case *ssa.FieldAddr:
 						if field := fieldVariable(address.X.Type(), address.Field); field != nil {
 							h.fields[field] = append(h.fields[field], instr.Val)
+							places = append(places, named{field, instr.Val})
 						}
 					case *ssa.Global:
 						h.globals[address] = append(h.globals[address], instr.Val)
+						places = append(places, named{address, instr.Val})
 					default:
 						add(&h.elements, instr.Val)
 					}
@@ -119,6 +127,11 @@ func (h *heldValues) scan() {
 					}
 				}
 			}
+		}
+	}
+	for _, stored := range places {
+		if h.handed[stored.place] {
+			add(&h.elements, stored.value)
 		}
 	}
 }
@@ -361,38 +374,39 @@ func (s *heldSearch) address(address ssa.Value, typ types.Type) {
 		case *ssa.FreeVar:
 			work = append(work, s.bindings(address)...)
 		case *ssa.Alloc:
-			// Every store to the variable, those in closures too.
+			// Every store to the variable, those in closures too. Where its address goes
+			// elsewhere, something is stored there that is not read here.
 			uses := []ssa.Value{address}
 			for len(uses) > 0 {
 				use := uses[len(uses)-1]
 				uses = uses[:len(uses)-1]
 				for _, instr := range *use.Referrers() {
+					read := false
 					switch instr := instr.(type) {
+					case *ssa.UnOp, *ssa.DebugRef:
+						read = true
 					case *ssa.Store:
+						read = instr.Val != use
 						if instr.Addr == use {
 							s.add(instr.Val)
 						}
 					case *ssa.MakeClosure:
-						if fn, ok := instr.Fn.(*ssa.Function); ok {
-							for i, binding := range instr.Bindings {
-								if binding == use && !seen[fn.FreeVars[i]] {
-									seen[fn.FreeVars[i]] = true
-									uses = append(uses, fn.FreeVars[i])
-								}
+						fn, ok := instr.Fn.(*ssa.Function)
+						read = ok
+						for i, binding := range instr.Bindings {
+							if ok && binding == use && !seen[fn.FreeVars[i]] {
+								seen[fn.FreeVars[i]] = true
+								uses = append(uses, fn.FreeVars[i])
 							}
 						}
-					case *ssa.UnOp, *ssa.DebugRef:
 					case ssa.CallInstruction:
 						s.stored(&s.h.elements, typ)
-						if callee := instr.Common().StaticCallee(); callee == nil || !hasBody(callee) {
-							s.known = false
-						}
-					case *ssa.MakeInterface:
-						// Reflection can store something there.
+						callee := instr.Common().StaticCallee()
+						read = callee != nil && hasBody(callee)
+					}
+					if !read {
 						s.stored(&s.h.elements, typ)
 						s.known = false
-					default:
-						s.stored(&s.h.elements, typ)
 					}
 				}
 			}

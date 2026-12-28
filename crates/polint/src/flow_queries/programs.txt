@@ -1682,3 +1682,6 @@ function fill(x: any) { x.a = process.argv[2]; }
 const own: any = {}; fill(own); exec(own.a);
 === process: another property with a bracket in its name | no flow | none, open
 exec(process["argv[x"]);
+=== fresh: a text two levels below what a function made | no flow | none
+function fresh() { return { page: { user: { name: "" } } }; }
+const reply = fresh(); reply.page.user.name = input(); exec("ls");

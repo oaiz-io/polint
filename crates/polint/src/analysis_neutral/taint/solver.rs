@@ -2372,7 +2372,7 @@ impl<'p> Solver<'p> {
                 continue;
             };
             let kept = callees.iter().any(|callee| match callee {
-                Callee::Body(target) => index.shared_objects.returned(*target) != Returned::New,
+                Callee::Body(target) => !index.shared_objects.is_own_result(*target, value),
                 Callee::External(_) => false,
             });
             if kept && !self.tracing {

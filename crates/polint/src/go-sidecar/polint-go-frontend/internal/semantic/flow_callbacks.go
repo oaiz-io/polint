@@ -451,8 +451,9 @@ func (l *libraryCallers) runsTemplate(fn *ssa.Function) bool {
 							for _, name := range l.held.functions(boxed.X).names {
 								found[name] = true
 							}
-							if fn := functionOf(boxed.X); fn != nil && hasBody(fn) {
-								l.templatesKeep = l.templatesKeep || l.keepers.function(fn).stays
+							// What a function that is not written there keeps is not known.
+							if fn := functionOf(boxed.X); fn == nil || hasBody(fn) {
+								l.templatesKeep = l.templatesKeep || fn == nil || l.keepers.function(fn).stays
 							}
 						}
 					}

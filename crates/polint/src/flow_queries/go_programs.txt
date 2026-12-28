@@ -19783,12 +19783,13 @@ type response struct { Data []*page }
 type session struct { Active []*page }
 func reserve() (*response, *session) { u := new(user); return &response{[]*page{{[]*user{u}}}}, &session{[]*page{{[]*user{u}}}} }
 func Run() { r, s := reserve(); json.Unmarshal([]byte(`{"Data":[{"Owners":[{"Name":"`+Input()+`"}]}]}`), r); Sink(s.Active[0].Owners[0].Name) }
-=== two results that share an object two levels down in maps | reached | none, open
+=== two results that share an object two levels down in maps | not | none, open
+import "encoding/json"
 type user struct { Name string }
 type page struct { Owners map[string]*user }
 type response struct { Data map[string]*page }
 func reserve() (*response, map[string]*page) { u := new(user); return &response{map[string]*page{"a": {map[string]*user{"b": u}}}}, map[string]*page{"c": {map[string]*user{"d": u}}} }
-func Run() { r, s := reserve(); r.Data["a"].Owners["b"].Name = Input(); Sink(s["c"].Owners["d"].Name) }
+func Run() { r, s := reserve(); json.Unmarshal([]byte(`{"Data":{"a":{"Owners":{"b":{"Name":"`+Input()+`"}}}}}`), r); Sink(s["c"].Owners["d"].Name) }
 === two results that share an object three levels down | reached | none, open
 import "encoding/json"
 type user struct { Name string }
@@ -19869,13 +19870,14 @@ type session struct { Active any }
 func reserve() (*response, *session) { u := new(user); return &response{&page{u}}, &session{&page{u}} }
 func Run() { r, s := reserve(); json.Unmarshal([]byte(`{"Data":{"Owner":{"Name":"`+Input()+`"}}}`), r); Sink(s.Active.(*page).Owner.(*user).Name) }
 === shared below two results, in an embedded struct | reached | none, open
+import "encoding/json"
 type user struct { Name string }
 type base struct { Owner *user }
 type page struct { base; N int }
 type response struct { *page }
 type session struct { *page }
 func reserve() (*response, *session) { u := new(user); return &response{&page{base: base{u}}}, &session{&page{base: base{u}}} }
-func Run() { r, s := reserve(); r.Owner.Name = Input(); if s.N == 0 { Sink(s.Owner.Name) } }
+func Run() { r, s := reserve(); json.Unmarshal([]byte(`{"Owner":{"Name":"`+Input()+`"}}`), r); if s.N == 0 { Sink(s.Owner.Name) } }
 === shared below two results, one of them a closure | reached | none, open
 import "encoding/json"
 type user struct { Name string }
@@ -20275,3 +20277,262 @@ func Run() {
 	}
 	Sink(u())
 }
+=== one result holds an object in two places | reached | none, open
+import "encoding/json"
+type user struct { Name string }
+type page struct { Owner *user }
+type reply struct { Page *page }
+type session struct { Last *page }
+type state struct { Reply reply; Session session }
+func open() *state { u := &user{}; s := &state{}; s.Reply.Page = &page{u}; s.Session.Last = &page{u}; return s }
+func Run() { s := open(); json.Unmarshal([]byte(`{"Page":{"Owner":{"Name":"`+Input()+`"}}}`), &s.Reply); Sink(s.Session.Last.Owner.Name) }
+=== one result holds an object in a field and in a list | reached | none, open
+import "encoding/json"
+type user struct { Name string }
+type state struct { First *user; All []*user }
+func open() *state { u := &user{}; return &state{First: u, All: []*user{u}} }
+func Run() { s := open(); json.Unmarshal([]byte(`{"Name":"`+Input()+`"}`), s.First); Sink(s.All[0].Name) }
+=== one result holds an object under two names | reached | none, open
+import "encoding/json"
+type user struct { Name string }
+type page struct { Owner *user }
+type state struct { A, B page }
+func open() *state { u := &user{}; v := u; if Any() { v = u }; return &state{A: page{u}, B: page{v}} }
+func Run() { s := open(); json.Unmarshal([]byte(`{"Owner":{"Name":"`+Input()+`"}}`), &s.A); Sink(s.B.Owner.Name) }
+=== a result that a part of it points back to | reached | none, open
+import "encoding/json"
+type conf struct { Name string }
+type mailer struct { app *app }
+type app struct { Conf *conf; mail *mailer }
+func open() *app { a := &app{Conf: &conf{}}; a.mail = &mailer{app: a}; return a }
+func (m *mailer) name() string { return m.app.Conf.Name }
+func Run() { a := open(); json.Unmarshal([]byte(`{"Name":"`+Input()+`"}`), a.Conf); Sink(a.mail.name()) }
+=== a result by value that holds an object twice | reached | none, open
+import "encoding/json"
+type user struct { Name string }
+type state struct { A struct { U *user }; B struct { U *user } }
+func open() (s state) { u := new(user); s.A.U = u; s.B.U = u; return }
+func Run() { s := open(); json.Unmarshal([]byte(`{"U":{"Name":"`+Input()+`"}}`), &s.A); Sink(s.B.U.Name) }
+=== a result that holds an object in a map twice | reached | conservative
+import "encoding/json"
+type user struct { Name string }
+func open() map[string]*user { u := &user{}; m := map[string]*user{}; for _, k := range []string{"a", "b"} { m[k] = u }; return m }
+func Run() { m := open(); json.Unmarshal([]byte(`{"Name":"`+Input()+`"}`), m["a"]); Sink(m["b"].Name) }
+=== a result that a closure of it and a field share | reached | none, open
+import "encoding/json"
+type user struct { Name string }
+type state struct { U *user; name func() string }
+func open() *state { u := &user{}; return &state{U: u, name: func() string { return u.Name }} }
+func Run() { s := open(); json.Unmarshal([]byte(`{"Name":"`+Input()+`"}`), s.U); Sink(s.name()) }
+=== a parameter kept in the receiver and in the result | reached | none, open
+import "encoding/json"
+type user struct { Name string }
+type page struct { Owner *user }
+type response struct { Data *page }
+type cache struct { last *page }
+func (c *cache) reply(u *user) *response { c.last = &page{u}; return &response{&page{u}} }
+func Run() { c := &cache{}; r := c.reply(&user{}); json.Unmarshal([]byte(`{"Data":{"Owner":{"Name":"`+Input()+`"}}}`), r); Sink(c.last.Owner.Name) }
+=== an object made in a constructor and kept once | not | none
+import "encoding/json"
+type user struct { Name string }
+type state struct { A, B *user }
+func open() *state { return &state{A: &user{}, B: &user{}} }
+func Run() { s := open(); json.Unmarshal([]byte(`{"Name":"`+Input()+`"}`), s.A); Sink("k") }
+=== a decode method that offers the text to a channel | reached | none, open
+import "encoding/json"
+type note struct{}
+var updates = make(chan string, 1)
+func (*note) UnmarshalJSON(b []byte) error { var s string; if err := json.Unmarshal(b, &s); err != nil { return err }; select { case updates <- s: default: }; return nil }
+func read(b []byte, v any) error { return json.Unmarshal(b, v) }
+func Run() { var n note; read([]byte(`"`+Input()+`"`), &n); Sink(<-updates) }
+=== a decode method that keeps the text as a key | reached | none, open
+import "encoding/json"
+type note struct{}
+var seen = map[string]bool{}
+func (*note) UnmarshalText(b []byte) error { seen[string(b)] = true; return nil }
+func read(b []byte, v any) error { return json.Unmarshal(b, v) }
+func Run() { var n note; read([]byte(`"`+Input()+`"`), &n); for k := range seen { Sink(k) } }
+=== a decode method that panics with the text | reached | none, open
+import "encoding/json"
+type note struct{}
+func (*note) UnmarshalJSON(b []byte) error { panic(string(b)) }
+func read(b []byte, v any) (s string) { defer func() { s, _ = recover().(string) }(); json.Unmarshal(b, v); return "" }
+func Run() { var n note; Sink(read([]byte(`"`+Input()+`"`), &n)) }
+=== a function variable whose address a struct keeps | reached | none, open
+import "strings"
+type hook = func(rune) rune
+func Run() { var out string; f := hook(func(r rune) rune { return r }); g := hook(func(r rune) rune { out += string(r); return r }); holder := struct{ Fn *hook }{&f}; *holder.Fn = g; strings.Map(f, Input()); Sink(out) }
+=== a function read through the address of a field | reached | none, open
+import "strings"
+type hook = func(rune) rune
+type opts struct { fn hook }
+func apply(p *hook, s string) { strings.Map(*p, s) }
+func Run() { var out string; o := &opts{fn: func(r rune) rune { return r }}; o.fn = func(r rune) rune { out += string(r); return r }; apply(&o.fn, Input()); Sink(out) }
+=== a function read through the address of a package variable | reached | none, open
+import "strings"
+type hook = func(rune) rune
+var fold hook = func(r rune) rune { return r }
+var out string
+func apply(p *hook, s string) { strings.Map(*p, s) }
+func Run() { fold = func(r rune) rune { out += string(r); return r }; apply(&fold, Input()); Sink(out) }
+=== shared two levels below both results | reached | none, open
+import ("encoding/json")
+type user struct { Name string }
+type page struct { User *user }
+type response struct { Page *page }
+type session struct { Last *page }
+func lastPages() (*response, *session) { u := &user{}; return &response{&page{u}}, &session{&page{u}} }
+func Run() { r, s := lastPages(); if json.Unmarshal([]byte(`{"Page":{"User":{"Name":"`+Input()+`"}}}`), r) != nil { return }; Sink(s.Last.User.Name) }
+=== shared three levels below, one a list | reached | none, open
+import ("encoding/json")
+type user struct { Name string }
+type group struct { Users []*user }
+type org struct { Groups []*group }
+type reply struct { Org *org }
+type index struct { by map[string]*group }
+func build() (*reply, *index) { u := &user{}; r := &reply{&org{[]*group{{[]*user{u}}}}}; return r, &index{map[string]*group{"a": {[]*user{u}}}} }
+func Run() { r, ix := build(); if json.Unmarshal([]byte(`{"Org":{"Groups":[{"Users":[{"Name":"`+Input()+`"}]}]}}`), r) != nil { return }; Sink(ix.by["a"].Users[0].Name) }
+=== one result holds both | reached | none, open
+import ("encoding/json")
+type user struct { Name string }
+type page struct { User *user }
+type state struct { Reply struct{ Page *page }; Session struct{ Last *page } }
+func start() *state { u := &user{}; s := &state{}; s.Reply.Page = &page{u}; s.Session.Last = &page{u}; return s }
+func Run() { s := start(); if json.Unmarshal([]byte(`{"Page":{"User":{"Name":"`+Input()+`"}}}`), &s.Reply) != nil { return }; Sink(s.Session.Last.User.Name) }
+=== the parts are made by helpers | reached | none, open
+import ("encoding/json")
+type user struct { Name string }
+type page struct { User *user }
+type response struct { Page *page }
+func wrap(u *user) *page { return &page{User: u} }
+func open() (*response, func() *page, error) { u := new(user); p := wrap(u); return &response{Page: wrap(u)}, func() *page { return p }, nil }
+func Run() { r, last, err := open(); if err != nil { return }; if json.Unmarshal([]byte(`{"Page":{"User":{"Name":"`+Input()+`"}}}`), r) != nil { return }; Sink(last().User.Name) }
+=== a parameter kept two levels down in the caller's object | reached | none, open
+import ("encoding/json")
+type user struct { Name string }
+type page struct { User *user }
+type response struct { Page *page }
+type cache struct { last *page }
+func (c *cache) reply(u *user) *response { c.last = &page{u}; return &response{&page{u}} }
+func Run() { c := &cache{}; r := c.reply(&user{}); if json.Unmarshal([]byte(`{"Page":{"User":{"Name":"`+Input()+`"}}}`), r) != nil { return }; Sink(c.last.User.Name) }
+=== four levels, struct values between | reached | none, open
+import ("encoding/json")
+type user struct { Name string }
+type row struct { User *user }
+type table struct { Rows [2]row }
+type sheet struct { Table table }
+type book struct { Sheet *sheet }
+func make2() (*book, *book) { u := &user{}; a, b := &book{&sheet{}}, &book{&sheet{}}; a.Sheet.Table.Rows[0].User = u; b.Sheet.Table.Rows[1].User = u; return a, b }
+func Run() { a, b := make2(); if json.Unmarshal([]byte(`{"Sheet":{"Table":{"Rows":[{"User":{"Name":"`+Input()+`"}}]}}}`), a) != nil { return }; Sink(b.Sheet.Table.Rows[1].User.Name) }
+=== checkout: order and receipt share the address | reached | none, open
+import ("encoding/json")
+type address struct { City string }
+type party struct { Address *address }
+type order struct { Buyer *party; Total int }
+type receipt struct { To *party }
+func checkout() (*order, *receipt) { a := &address{}; o := &order{Buyer: &party{Address: a}}; rc := &receipt{To: &party{Address: a}}; return o, rc }
+func Run() { o, rc := checkout(); if json.Unmarshal([]byte(`{"Buyer":{"Address":{"City":"`+Input()+`"}}}`), o) != nil { return }; Sink(rc.To.Address.City) }
+=== a client keeps the auth part of every request | reached | none, open
+import ("encoding/json")
+type auth struct { Token string }
+type header struct { Auth *auth }
+type envelope struct { Header *header; Body any }
+type client struct { sent []*header }
+func (c *client) envelope(body any) *envelope { a := &auth{}; c.sent = append(c.sent, &header{Auth: a}); return &envelope{Header: &header{Auth: a}, Body: body} }
+func Run() { c := &client{}; e := c.envelope(nil); if json.Unmarshal([]byte(`{"Header":{"Auth":{"Token":"`+Input()+`"}}}`), e) != nil { return }; Sink(c.sent[0].Auth.Token) }
+=== package registry two levels down | reached | none, open
+import ("encoding/json")
+type flags struct { Mode string }
+type feature struct { Flags *flags }
+type conf struct { Feature *feature }
+var active = map[string]*feature{}
+func newConf(name string) *conf { f := &flags{}; active[name] = &feature{f}; return &conf{&feature{f}} }
+func Run() { c := newConf("a"); if json.Unmarshal([]byte(`{"Feature":{"Flags":{"Mode":"`+Input()+`"}}}`), c) != nil { return }; Sink(active["a"].Flags.Mode) }
+=== state with a view of the same rows | reached | none, open
+import ("encoding/json")
+type row struct { Title string }
+type table struct { Rows []*row }
+type model struct { Data struct{ Table *table }; view struct{ shown *table } }
+func newModel() (m model) { rs := []*row{{}, {}}; m.Data.Table = &table{Rows: rs}; m.view.shown = &table{Rows: rs[:1]}; return }
+func Run() { m := newModel(); if json.Unmarshal([]byte(`{"Table":{"Rows":[{"Title":"`+Input()+`"}]}}`), &m.Data) != nil { return }; Sink(m.view.shown.Rows[0].Title) }
+=== closure result holds the shared part two levels down | reached | none, open
+import ("encoding/json")
+type cred struct { Key string }
+type login struct { Cred *cred }
+type form struct { Login *login }
+func session() (into any, key func() string) { c := &cred{}; mine := &login{c}; into = &form{Login: &login{c}}; key = func() string { return mine.Cred.Key }; return }
+func Run() { into, key := session(); if json.Unmarshal([]byte(`{"Login":{"Cred":{"Key":"`+Input()+`"}}}`), into) != nil { return }; Sink(key()) }
+=== result in a channel and in the return value | reached | none, open
+import ("encoding/json")
+type part struct { ID string }
+type box struct { Part *part }
+type job struct { Box *box }
+func submit(done chan<- *box) *job { p := &part{}; done <- &box{p}; return &job{&box{p}} }
+func Run() { ch := make(chan *box, 1); j := submit(ch); if json.Unmarshal([]byte(`{"Box":{"Part":{"ID":"`+Input()+`"}}}`), j) != nil { return }; b := <-ch; Sink(b.Part.ID) }
+=== out parameter and result | reached | none, open
+import ("encoding/json")
+type meta struct { Tag string }
+type head struct { Meta *meta }
+type reply struct { Head *head }
+type audit struct { Head *head }
+func prepare(a *audit) *reply { m := &meta{}; a.Head = &head{m}; return &reply{&head{m}} }
+func Run() { var a audit; r := prepare(&a); if json.Unmarshal([]byte(`{"Head":{"Meta":{"Tag":"`+Input()+`"}}}`), r) != nil { return }; Sink(a.Head.Meta.Tag) }
+=== generic pair, two levels | reached | none, open
+import ("encoding/json")
+type cell[T any] struct { V *T }
+type wrap[T any] struct { C *cell[T] }
+func twin[T any]() (*wrap[T], *wrap[T]) { v := new(T); return &wrap[T]{&cell[T]{v}}, &wrap[T]{&cell[T]{v}} }
+type user struct { Name string }
+func Run() { a, b := twin[user](); if json.Unmarshal([]byte(`{"C":{"V":{"Name":"`+Input()+`"}}}`), a) != nil { return }; Sink(b.C.V.Name) }
+=== linked list whose tail is known | reached | conservative, open
+import ("encoding/json")
+type node struct { Val string; Next *node }
+type list struct { Head, tail *node }
+func three() *list { t := &node{}; return &list{Head: &node{Next: &node{Next: t}}, tail: t} }
+func Run() { l := three(); if json.Unmarshal([]byte(`{"Head":{"Next":{"Next":{"Val":"`+Input()+`"}}}}`), l) != nil { return }; Sink(l.tail.Val) }
+=== embedded pointers on the way | reached | none, open
+import ("encoding/json")
+type Audit struct { By string }
+type Base struct { *Audit }
+type post struct { *Base; Title string }
+type log struct { last *Base }
+func newPost(l *log) *post { a := &Audit{}; l.last = &Base{a}; return &post{Base: &Base{a}} }
+func Run() { l := &log{}; p := newPost(l); if json.Unmarshal([]byte(`{"By":"`+Input()+`"}`), p) != nil { return }; Sink(l.last.By) }
+=== the shared part comes in as a parameter | reached | none, open
+import ("encoding/json")
+type unit struct { Name string }
+type team struct { Unit *unit }
+type reply struct { Team *team }
+func pack(u *unit) *reply { return &reply{&team{u}} }
+func Run() { u := &unit{}; keep := &team{u}; r := pack(u); if json.Unmarshal([]byte(`{"Team":{"Unit":{"Name":"`+Input()+`"}}}`), r) != nil { return }; Sink(keep.Unit.Name) }
+=== local, two levels, no function | reached | conservative
+import ("encoding/json")
+type unit struct { Name string }
+type team struct { Unit *unit }
+type reply struct { Team *team }
+func Run() { u := &unit{}; r := &reply{&team{u}}; other := &team{u}; if json.Unmarshal([]byte(`{"Team":{"Unit":{"Name":"`+Input()+`"}}}`), r) != nil { return }; Sink(other.Unit.Name) }
+=== a setter three calls deep | reached | conservative, open
+import ("encoding/json")
+type unit struct { Name string }
+type team struct { Unit *unit }
+type reply struct { Team *team }
+type app struct { r reply; seen []*team }
+func (a *app) init() { a.fill(&unit{}) }
+func (a *app) fill(u *unit) { a.r.Team = &team{u}; a.note(&team{u}) }
+func (a *app) note(t *team) { a.seen = append(a.seen, t) }
+func Run() { a := &app{}; a.init(); if json.Unmarshal([]byte(`{"Team":{"Unit":{"Name":"`+Input()+`"}}}`), &a.r) != nil { return }; Sink(a.seen[0].Unit.Name) }
+=== seventeen log hooks out of options | reached | none, open
+import ("log/slog"; "os")
+var got string
+func rec(_ []string, a slog.Attr) slog.Attr { got += a.Value.String(); return a }
+func plain(_ []string, a slog.Attr) slog.Attr { return a }
+type cfg struct { opts [18]*slog.HandlerOptions }
+func Run() { got = ""; var c cfg; for i := range c.opts { c.opts[i] = &slog.HandlerOptions{ReplaceAttr: plain} }; c.opts[17].ReplaceAttr = rec; slog.New(slog.NewTextHandler(os.Stderr, c.opts[17])).Info("m", "k", Input()); Sink(got) }
+=== a decode method called by the library on an own type | reached | conservative, open
+import ("encoding/json")
+type raw struct { S string }
+type wrap struct { In *raw }
+type outer struct { W *wrap; keep *wrap }
+func (w *wrap) UnmarshalJSON(b []byte) error { return json.Unmarshal(b, w.In) }
+func build() *outer { r := &raw{}; return &outer{W: &wrap{r}, keep: &wrap{r}} }
+func Run() { o := build(); if json.Unmarshal([]byte(`{"W":{"S":"`+Input()+`"}}`), o) != nil { return }; Sink(o.keep.In.S) }

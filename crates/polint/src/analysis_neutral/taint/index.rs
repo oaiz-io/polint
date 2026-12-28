@@ -394,9 +394,7 @@ impl BodyIndex {
         let value = |path: &Path| matches!(path.steps(), [] | [Step::Settled]);
         // The returned objects first, and then what is stored below them.
         let mut below = Vec::new();
-        // What is not known to be new at any depth can be reached another way.
-        let mut kept = Returned::Shared;
-        while !work.is_empty() {
+        for kept in [Returned::Shared, Returned::NewOutside] {
             while let Some(slot) = work.pop() {
                 let at = slot as usize;
                 if function.unsure.text.contains(&slot) || !seen.insert(slot) {
@@ -439,9 +437,106 @@ impl BodyIndex {
                 below.extend(stores.iter().map(|edge| edge.src));
             }
             work = std::mem::take(&mut below);
-            kept = Returned::NewOutside;
         }
         Returned::New
+    }
+
+    /// The results that are a tree of objects of their own: the body makes the result and all
+    /// that it stores below it, at any depth, and each of these objects has one place, there.
+    /// An object that is not known to be so can be reached in another way too: it goes into a
+    /// call or a closure, it came from elsewhere, or it is stored a second time.
+    fn own_results(&self, function: &FlowFunction) -> Vec<u16> {
+        let mut results: BTreeMap<u16, Vec<Slot>> = BTreeMap::new();
+        for (slot, _, position) in &self.returned {
+            results.entry(*position).or_default().push(*slot);
+        }
+        let own = |(position, slots): &(u16, Vec<Slot>)| self.is_own(function, *position, slots);
+        let own = results.into_iter().filter(own);
+        own.map(|(position, _)| position).collect()
+    }
+
+    fn is_own(&self, function: &FlowFunction, position: u16, result: &[Slot]) -> bool {
+        // Objects that have their place, under all the names that the body has for them.
+        let mut placed = FxHashSet::default();
+        for slot in result {
+            self.place(*slot, &mut placed);
+        }
+        let mut seen = FxHashSet::default();
+        // What an object holds comes after the object.
+        let mut work = result.to_vec();
+        let mut below = Vec::new();
+        while !work.is_empty() {
+            while let Some(slot) = work.pop() {
+                let at = slot as usize;
+                if function.unsure.text.contains(&slot) || !seen.insert(slot) {
+                    continue;
+                }
+                let edges = |ids: &[u32]| -> Vec<&Edge> {
+                    ids.iter().map(|id| &self.edges[*id as usize]).collect()
+                };
+                let (sources, stores): (Vec<_>, Vec<_>) = edges(&self.by_dst[at])
+                    .into_iter()
+                    .partition(|edge| edge.dst_path.is_empty());
+                let (parts, uses): (Vec<_>, Vec<_>) = edges(&self.by_src[at])
+                    .into_iter()
+                    .partition(|edge| edge.alias);
+                let (copies, places): (Vec<_>, Vec<_>) =
+                    uses.into_iter().partition(|edge| edge.dst_path.is_empty());
+                let elsewhere = !self.arg_uses[at].is_empty()
+                    || !self.packed_uses[at].is_empty()
+                    || !self.closure_uses[at].is_empty()
+                    || !self.results[at].is_empty()
+                    || self.closure_of[at].is_some()
+                    || self.returns[at].iter().any(|(_, other)| *other != position)
+                    || places.iter().any(|edge| !seen.contains(&edge.dst));
+                let again = places.len() > 1 || (!places.is_empty() && placed.contains(&slot));
+                let made = self.made[at] || !sources.is_empty();
+                if elsewhere || again || !made || !sources.iter().all(|edge| self.is_copy(edge)) {
+                    return false;
+                }
+                if !places.is_empty() {
+                    self.place(slot, &mut placed);
+                }
+                let parts = parts.iter().map(|edge| edge.dst).collect();
+                let Some(stored) = self.stored_through(parts, &mut seen) else {
+                    return false;
+                };
+                below.extend(stored);
+                work.extend(sources.iter().map(|edge| edge.src));
+                work.extend(copies.iter().map(|edge| edge.dst));
+                below.extend(stores.iter().map(|edge| edge.src));
+            }
+            work = std::mem::take(&mut below);
+        }
+        true
+    }
+
+    /// Whether a move gives a slot what another one is, or all that a variable of the body
+    /// holds: a struct is made in a variable and then copied to its place. What is read out of
+    /// a part of an object is no copy, because it is still there.
+    fn is_copy(&self, edge: &Edge) -> bool {
+        let whole = match edge.src_path.steps() {
+            [] => true,
+            [Step::Deref] => self.made[edge.src as usize],
+            _ => false,
+        };
+        !edge.alias && whole && edge.dst_path.is_empty()
+    }
+
+    /// Notes an object as one that has its place, under every name that copies give it.
+    fn place(&self, slot: Slot, placed: &mut FxHashSet<Slot>) {
+        let mut names = vec![slot];
+        while let Some(name) = names.pop() {
+            if !placed.insert(name) {
+                continue;
+            }
+            let edge = |id: &u32| &self.edges[*id as usize];
+            let copies = |edge: &&Edge| self.is_copy(edge);
+            let from = self.by_dst[name as usize].iter().map(edge).filter(copies);
+            names.extend(from.map(|edge| edge.src));
+            let to = self.by_src[name as usize].iter().map(edge).filter(copies);
+            names.extend(to.map(|edge| edge.dst));
+        }
     }
 
     /// What the body stores and reads through the addresses of parts of an object, or
@@ -603,6 +698,8 @@ pub(crate) struct SharedObjects {
     stored: StoredPlaces,
     /// What each body returns.
     returned: Vec<Returned>,
+    /// The results of each body that are a tree of objects of their own.
+    own: FxHashSet<(FnId, u16)>,
     /// The parameters whose object, or a part of it, a body keeps elsewhere or gives back.
     kept: FxHashSet<(FnId, u16)>,
     /// The parameters whose object, or a part of it, a body gives to a library function,
@@ -745,7 +842,13 @@ impl SharedObjects {
     fn new(program: &FlowProgram, bodies: &[BodyIndex]) -> SharedObjects {
         let functions = program.functions.iter().zip(bodies);
         let [kept, lent] = kept_parameters(program, bodies);
+        let results = functions.clone().enumerate();
+        let own = results.flat_map(|(id, (function, body))| {
+            let own = body.own_results(function).into_iter();
+            own.map(move |position| (id as FnId, position))
+        });
         SharedObjects {
+            own: own.collect(),
             stored: stored_places(program, bodies),
             kept,
             lent,
@@ -755,7 +858,20 @@ impl SharedObjects {
         }
     }
 
-    /// Whether the object a body returns can also be reached another way.
+    /// Whether a value is or lies in a result of a body that is a tree of objects of its own.
+    pub(crate) fn is_own_result(&self, body: FnId, value: &[Step]) -> bool {
+        let position = match value.first() {
+            Some(Step::Result(position)) => *position,
+            _ => 0,
+        };
+        self.own.contains(&(body, position))
+    }
+
+    /// Whether the object a body returns can also be reached another way. This is asked of a
+    /// write that the program makes by name (`reply.page.name = x`): what it writes is
+    /// followed where it lands, and the search only goes to what lies directly below the
+    /// result. What a library function writes behind a value has no name in the program, so
+    /// that asks [`SharedObjects::is_own_result`].
     pub(crate) fn returned(&self, body: FnId) -> Returned {
         self.returned[body as usize]
     }

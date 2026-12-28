@@ -103,14 +103,20 @@ func (k *keepers) madeOf(fn *ssa.Function, params uint64) map[ssa.Value]bool {
 					mark(value)
 				}
 				// What is written to has it from then on.
-				var into ssa.Value
+				var written []ssa.Value
 				switch instr := instr.(type) {
 				case *ssa.Store:
-					into = instr.Addr
+					written = append(written, instr.Addr)
 				case *ssa.MapUpdate:
-					into = instr.Map
+					written = append(written, instr.Map)
 				case *ssa.Send:
-					into = instr.Chan
+					written = append(written, instr.Chan)
+				case *ssa.Select:
+					for _, state := range instr.States {
+						if state.Dir == types.SendOnly && made[state.Send] {
+							written = append(written, state.Chan)
+						}
+					}
 				case ssa.CallInstruction:
 					if k.fillsArguments(fn, instr, made) {
 						for _, arg := range instr.Common().Args {
@@ -120,17 +126,19 @@ func (k *keepers) madeOf(fn *ssa.Function, params uint64) map[ssa.Value]bool {
 						}
 					}
 				}
-				for into != nil {
-					mark(into)
-					switch part := into.(type) {
-					case *ssa.FieldAddr:
-						into = part.X
-					case *ssa.IndexAddr:
-						into = part.X
-					case *ssa.Slice:
-						into = part.X
-					default:
-						into = nil
+				for _, into := range written {
+					for into != nil {
+						mark(into)
+						switch part := into.(type) {
+						case *ssa.FieldAddr:
+							into = part.X
+						case *ssa.IndexAddr:
+							into = part.X
+						case *ssa.Slice:
+							into = part.X
+						default:
+							into = nil
+						}
 					}
 				}
 			}
@@ -204,15 +212,32 @@ func (k *keepers) read(call keptCall) *kept {
 			case *ssa.Store:
 				note(instr.Addr, instr.Val)
 			case *ssa.MapUpdate:
+				note(instr.Map, instr.Key)
 				note(instr.Map, instr.Value)
 			case *ssa.Send:
 				note(instr.Chan, instr.X)
+			case *ssa.Select:
+				for _, state := range instr.States {
+					if state.Dir == types.SendOnly {
+						note(state.Chan, state.Send)
+					}
+				}
 			case *ssa.MakeClosure:
 				if closure, ok := instr.Fn.(*ssa.Function); ok {
 					found.add(k.read(keptCall{fn: closure}))
 				}
 			case ssa.CallInstruction:
 				k.call(call.fn, instr, found, object, given, note)
+			default:
+				if keepsNothing(instr) {
+					continue
+				}
+				for _, operand := range instr.Operands(nil) {
+					if *operand != nil {
+						found.stays = found.stays || given[*operand]
+						found.leaves = found.leaves || object[*operand]
+					}
+				}
 			}
 		}
 	}
@@ -221,6 +246,20 @@ func (k *keepers) read(call keptCall) *kept {
 		k.changed = true
 	}
 	return before
+}
+
+// keepsNothing says whether an instruction is known to put nothing anywhere: it only makes a
+// value of others, which is followed by itself, or says where the body goes on.
+func keepsNothing(instr ssa.Instruction) bool {
+	switch instr.(type) {
+	case *ssa.Alloc, *ssa.BinOp, *ssa.ChangeInterface, *ssa.ChangeType, *ssa.Convert, *ssa.Extract,
+		*ssa.Field, *ssa.FieldAddr, *ssa.Index, *ssa.IndexAddr, *ssa.Lookup, *ssa.MakeChan,
+		*ssa.MakeInterface, *ssa.MakeMap, *ssa.MakeSlice, *ssa.MultiConvert, *ssa.Next, *ssa.Phi,
+		*ssa.Range, *ssa.Slice, *ssa.SliceToArrayPointer, *ssa.TypeAssert, *ssa.UnOp,
+		*ssa.DebugRef, *ssa.If, *ssa.Jump, *ssa.Return, *ssa.RunDefers:
+		return true
+	}
+	return false
 }
 
 // call adds what a call leaves behind: a body of the program is read, and a library
