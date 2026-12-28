@@ -303,31 +303,23 @@ question is still open. A model of a library function settles its places.
 #### What a complete answer means
 
 `is_complete()` without a flow says that no value was seen to go where the analysis
-does not follow it, and none was seen to reach the sink. It is not a proof. In Go these
-cases are known in which a flow is missing and the answer is complete all the same:
+does not follow it, and none was seen to reach the sink. It is not a proof. In Go one
+case is known in which a flow is missing and the answer is complete all the same: **a
+value is written below something of which all is tracked already**. The write then says
+nothing new there, and where else the object is held is not looked at.
 
-- **A value is decoded into a struct or list that holds a pointer to the target**, as
-  when the data comes in an envelope. Decoding straight into the target is followed.
+```go
+func set(dst any, values map[string]string) {
+	fields := reflect.ValueOf(dst).Elem()
+	for name, value := range values {
+		fields.FieldByName(name).SetString(value) // the name is tracked, so all of the field is
+	}
+}
+set(&u, input())
+run(u.Name) // not found, and not reported
+```
 
-  ```go
-  var u user
-  env := struct{ Data any }{&u}
-  json.Unmarshal(body, &env)
-  run(u.Name) // not found, and not reported
-  ```
-- **A function writes a value it captured to a variable it captured, and is called out
-  of a list, map, struct or channel**: a list of hooks, a table of handlers, a queue of
-  jobs. Calling the function itself, or passing it alone, is followed.
-
-  ```go
-  x := input()
-  var name string
-  hooks := []func(){func() { name = x }}
-  runAll(hooks) // for _, hook := range hooks { hook() }
-  run(name)     // not found, and not reported
-  ```
-- **The program reads back what the default logger wrote**, after `log.SetOutput` or
-  `slog.SetDefault`. A logger of its own is followed.
+With a name that is not tracked the flow is found.
 
 An answer also rests on what the tables say of library functions, and a table can say
 too much. The built-in ones follow the documentation and the source of the Go standard
@@ -342,7 +334,8 @@ There can be other cases. Do not let a security policy rest on a complete answer
 Go used to follow looser rules. Now:
 
 - **More flows.** Values are followed through buffers and builders, package variables,
-  any number of returning functions, and what the library calls back.
+  any number of returning functions, what the library calls back, functions kept in
+  lists, maps, structs and channels, and targets inside the object a decoder fills.
 - **Lower tiers.** A flow through a library function, an element, bytes or a package
   variable was often `Exact` and is `Conservative`, and so is one through most fields.
   A rule that keeps only `Exact` and `SetupAware` flows reports less, so check that
@@ -390,6 +383,10 @@ What `append` adds counts as written into the array of its first list too, and w
 library function gives back shares memory with what it got, unless a table says that it
 is a copy.
 
+A library function that is given a value of any type to fill (`json.Unmarshal(data, &reply)`,
+`rows.Scan(targets...)`) can write to every object stored behind it, at any depth: also to
+the one that `reply.Data` points to.
+
 What a library function is given can be called by it: a function, or a method of an
 object (`fmt.Fprintf` calls the `Write` of its writer). The value is followed there
 as a `Heuristic` flow when the call shows which function or type it is. When it shows
@@ -399,8 +396,10 @@ The same holds for a method or function a template calls by name. What such a fu
 returns goes where the table of the library function sends what it is given. Without a
 table it goes into the results of that call and the object it is a method of, and the
 answer has a `LeavesProgram`. A log line counts as
-arrived: a logger the program sets with `log.SetOutput` or `slog.SetDefault` is not
-followed. A function the program exports and also calls counts as called only there.
+arrived, unless the program gives the default logger something of its own to write to
+(`log.SetOutput(&buf)`, `slog.SetDefault(l)`). Every log line of the program can then
+be there. A logger that writes to a variable of the library, such as `os.Stderr`, stays
+as it is. A function the program exports and also calls counts as called only there.
 
 A call of a function value enters every function the program is seen to store in its
 variable or field. Where something else can write there (through a pointer, a `select`, a

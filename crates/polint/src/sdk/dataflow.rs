@@ -396,11 +396,9 @@ impl FlowAnswer {
     /// are not complete: its values go into databases, clients and other libraries.
     ///
     /// A complete answer without a flow is evidence, not a proof. In Go it can miss a
-    /// value that is decoded into a struct or list holding a pointer to the target,
-    /// one that a function captured and writes to another captured variable when it is
-    /// called out of a list, map, struct or channel, and what the default logger writes
-    /// after `log.SetOutput` or `slog.SetDefault`. A table of library functions can be
-    /// wrong, too.
+    /// value that is written below something of which all is tracked already, as in
+    /// `fields.FieldByName(name).SetString(value)` with a tracked name. A table of
+    /// library functions can be wrong, too.
     pub fn is_complete(&self) -> bool {
         !self.unknowns.iter().any(|unknown| {
             matches!(
