@@ -465,6 +465,11 @@ from = "any"
 to = 0
 
 [[propagator]]
+functions = ["slices.AppendSeq", "slices.Insert", "slices.Replace"]
+from = "any"
+to = "result"
+
+[[propagator]]
 functions = [
   "fmt.Errorf", "fmt.FormatString",
   "fmt.Sprint", "fmt.Sprintf", "fmt.Sprintln", "io.LimitReader", "io.MultiReader",
@@ -835,9 +840,8 @@ fresh = true
 receivers = [
   "encoding.TextUnmarshaler", "encoding.BinaryUnmarshaler", "encoding/json.Unmarshaler",
   "encoding/json.RawMessage", "time.Time", "net/url.URL", "net/netip.Addr",
-  "net/netip.AddrPort", "net/netip.Prefix", "regexp.Regexp", "net.IP", "math/big.Int",
-  "math/big.Rat", "math/big.Float", "github.com/google/uuid.UUID", "log/slog.Level",
-  "log/slog.LevelVar",
+  "net/netip.AddrPort", "net/netip.Prefix", "regexp.Regexp", "net.IP",
+  "github.com/google/uuid.UUID", "log/slog.Level", "log/slog.LevelVar",
 ]
 methods = ["GobDecode", "Scan", "Set", "UnmarshalBinary", "UnmarshalJSON", "UnmarshalText"]
 from = "any"
@@ -1011,6 +1015,41 @@ packages = ["math/big"]
 from = "any"
 to = "result"
 fresh = true
+
+# Some also write to what they are given: the remainder, the factors, the parts.
+
+[[propagator]]
+receivers = ["math/big.Int"]
+methods = ["DivMod", "GCD", "QuoRem"]
+from = "any"
+to = "arguments"
+fresh = true
+
+[[propagator]]
+receivers = ["math/big.Int"]
+methods = ["DivMod", "GCD", "QuoRem"]
+from = "any"
+to = "receiver"
+fresh = true
+
+[[propagator]]
+receivers = ["math/big.Int"]
+methods = ["DivMod", "GCD", "QuoRem"]
+from = "any"
+to = "result"
+
+[[propagator]]
+receivers = ["math/big.Float", "math/big.Rat"]
+methods = ["Int", "MantExp", "Rat"]
+from = "receiver"
+to = "arguments"
+fresh = true
+
+[[propagator]]
+receivers = ["math/big.Float", "math/big.Rat"]
+methods = ["Int", "MantExp", "Rat"]
+from = "any"
+to = "result"
 
 [[propagator]]
 receivers = ["math/big.Int"]
