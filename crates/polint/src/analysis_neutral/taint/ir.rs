@@ -283,6 +283,8 @@ pub(crate) struct CallShape {
     /// Other statements already move what the call moves. It only names the
     /// function.
     pub(crate) translated: bool,
+    /// It is not written: another call does this too. That one is the sink or source.
+    pub(crate) implied: bool,
     /// Other statements move what the call moves, but for a model's propagators.
     pub(crate) settled: bool,
     /// The result can be, or hold, a part of an argument.

@@ -275,6 +275,10 @@ struct GoFlowStmtFrame {
     sp: u16,
     #[serde(default)]
     er: u16,
+    #[serde(default)]
+    nm: bool,
+    #[serde(default)]
+    im: bool,
 }
 
 /// Adds one `flow_body` row's body to `program`. A row without a body, or one
@@ -405,6 +409,8 @@ fn call_shapes(rows: &[GoFlowStmtFrame], stmts: &[Stmt]) -> BTreeMap<u32, CallSh
                 1 => Some(ErrorResult::Only),
                 at => Some(ErrorResult::At(at - 2)),
             },
+            translated: row.nm,
+            implied: row.im,
             given_to: library_call.filter(|_| row.builtin == GIVEN || row.builtin == RETURNED),
             ..CallShape::default()
         };

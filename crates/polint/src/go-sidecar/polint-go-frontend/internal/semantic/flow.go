@@ -50,6 +50,8 @@ import (
 //     which result is an error (1 the only one, 2+N the Nth of several). The builtin
 //     `returned` gives the library function called before it what a function it calls
 //     gave back.
+//     A call with nm only names its function: other statements do what it does. One
+//     with im is such a statement, which the program does not have.
 //   - ret:     the body returns args (one per result).
 //
 // Path steps: `f:Name` a struct field, `[]` an element of a slice, array, map,
@@ -60,8 +62,7 @@ import (
 // for queries that declare some kinds unable to carry the data they track: `c` a
 // context.Context, `b` a boolean, `n` a number, `s` text, `p` a list or map whose
 // elements are pointers or interfaces, `a` a value of any type (`any`), `.` anything
-// else. It is omitted when every
-// slot is `.`.
+// else. It is omitted when every slot is `.`.
 //
 // `plain` has the slots whose value refers to nothing that can be written to, beside
 // those the classes say so of: a struct of texts, or an interface that holds a number.
@@ -124,6 +125,8 @@ type flowStmt struct {
 	Variadic  []int    `json:"va,omitempty"`
 	Spread    int      `json:"sp,omitempty"`
 	Error     int      `json:"er,omitempty"`
+	OnlyNames bool     `json:"nm,omitempty"`
+	Implied   bool     `json:"im,omitempty"`
 	Line      int      `json:"l,omitempty"`
 	Col       int      `json:"c,omitempty"`
 	StartByte int      `json:"sb,omitempty"`
@@ -178,6 +181,8 @@ func (e *emitter) emitFlowBodies(prog *ssa.Program) {
 	})
 	certain := findCertainMoves(prog, cg)
 	library := newLibraryCallers(prog, cg)
+	library.defaults = newDefaults(library)
+	library.defaults.scan()
 	for first := 0; first < len(functions); {
 		last := first + 1
 		for last < len(functions) && functionName(functions[last]) == functionName(functions[first]) {
@@ -676,7 +681,11 @@ func (b *flowBuilder) call(call ssa.CallInstruction) {
 		}
 		pos = syntax.Pos()
 	}
+	implied := b.defaultCalls(call, stmt)
 	b.add(stmt, pos)
+	for _, stmt := range implied {
+		b.add(stmt, pos)
+	}
 	if outside {
 		values := append([]ssa.Value{}, args...)
 		if written != nil {

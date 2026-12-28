@@ -527,3 +527,48 @@ func sequence(s string) { for v := range strings.SplitSeq(s, ",") { _ = v } }
 		}
 	}
 }
+
+// A function that works on an object of its package is written as the method of that
+// object, where the program gives the object something of its own.
+func TestFlowBodiesUseTheDefaultObjectOfAPackage(t *testing.T) {
+	const set = `
+import (
+	"bytes"
+	"io"
+	"log"
+	"log/slog"
+	"os"
+)
+
+var _, _, _, _ = io.Discard, os.Stderr, bytes.NewBuffer, slog.With
+func use(s string) string { log.Print(s); return log.Prefix() }
+func ask() *log.Logger { return log.Default() }
+`
+	for given, follows := range map[string]bool{
+		"":                            false,
+		"log.SetFlags(0)":             false,
+		"log.SetOutput(os.Stderr)":    false,
+		"log.SetOutput(io.Discard)":   false,
+		"log.SetOutput(&b)":           true,
+		"log.Default().SetOutput(&b)": true,
+		"slog.SetDefault(slog.New(slog.NewTextHandler(&b, nil)))": true,
+	} {
+		bodies := flowOf(t, set+"func setup() { var b bytes.Buffer; _ = &b; "+given+" }\n")
+		var methods []string
+		for _, stmt := range bodies["use"].Stmts {
+			if stmt.Implied {
+				methods = append(methods, stmt.Callees...)
+			}
+		}
+		want := ""
+		if follows {
+			want = "(*log.Logger).Print, (*log.Logger).Prefix"
+		}
+		if got := strings.Join(methods, ", "); got != want {
+			t.Errorf("%q: the methods are %q, want %q", given, got, want)
+		}
+		if got := len(bodies["ask"].Globals) > 0; got != follows {
+			t.Errorf("%q: log.Default reads the variable: %v, want %v", given, got, follows)
+		}
+	}
+}

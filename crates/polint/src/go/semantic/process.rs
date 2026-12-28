@@ -65,6 +65,10 @@ const EMBEDDED_GO_FRONTEND_FILES: &[(&str, &str)] = &[
         include_str!("../../go-sidecar/polint-go-frontend/internal/semantic/flow_certain.go"),
     ),
     (
+        "internal/semantic/flow_defaults.go",
+        include_str!("../../go-sidecar/polint-go-frontend/internal/semantic/flow_defaults.go"),
+    ),
+    (
         "internal/semantic/flow_values.go",
         include_str!("../../go-sidecar/polint-go-frontend/internal/semantic/flow_values.go"),
     ),

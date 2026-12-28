@@ -73,7 +73,8 @@ type libraryCallers struct {
 	fills  map[*types.Named][]libraryField
 	filled bool
 	// lends says which methods give back a list or a map.
-	lends map[string]bool
+	lends    map[string]bool
+	defaults *defaults
 	// called are the functions a call of the library does not name, but can call.
 	called map[string]bool
 }

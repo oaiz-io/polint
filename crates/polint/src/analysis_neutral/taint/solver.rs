@@ -995,6 +995,10 @@ impl<'p> Solver<'p> {
                     // The reader of the call sees the sanitizer's name.
                     call.blocked |= found.blocked && written == Some(name);
                 }
+                if function.call_shape(at).implied {
+                    call.sinks.clear();
+                    call.sources.clear();
+                }
                 if !call.is_empty() {
                     call.finish();
                     matches.insert((id as FnId, stmt_index as u32), call);
