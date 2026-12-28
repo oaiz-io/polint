@@ -313,8 +313,12 @@ and the other places that hold the object are not looked at:
   `pointer.Load().next.name = name`
 - an object that a method changes which only a template calls, where the template's data is
   tracked as a whole
-- the target of a decoder that is set through an address out of a library container:
-  `p, _ := addresses.Load("id"); *p.(**string) = &id`, and then `json.Unmarshal(data, &reply)`
+- the target of a decoder that is set in a reply taken out of a context, before the reply is
+  filled by another name: `ctx.Value(key).(*reply).ID = &id`, and then
+  `json.Unmarshal(data, reply)`
+- what a default logger writes, where the program changes unseen where that goes: it assigns
+  another handler or logger through a pointer (`*handler = *other`), converts the options from
+  a type of its own, or sets a hook, a standard stream or the output by reflection
 
 An answer also rests on what the tables say of library functions, and a table can say
 too much. The built-in ones follow the documentation and the source of the Go standard
