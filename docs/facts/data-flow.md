@@ -317,8 +317,10 @@ and the other places that hold the object are not looked at:
   filled by another name: `ctx.Value(key).(*reply).ID = &id`, and then
   `json.Unmarshal(data, reply)`
 - what a default logger writes, where the program changes unseen where that goes: it assigns
-  another handler or logger through a pointer (`*handler = *other`), converts the options from
-  a type of its own, or sets a hook, a standard stream or the output by reflection
+  another handler, logger or file through a pointer (`*handler = *other`), converts the options
+  from a type of its own (`slog.HandlerOptions(own)`), sets a hook by reflection, or replaces
+  the descriptor of a standard stream
+- an object that is sent to a channel by reflection (`reflect.Value.Send`)
 
 An answer also rests on what the tables say of library functions, and a table can say
 too much. The built-in ones follow the documentation and the source of the Go standard
