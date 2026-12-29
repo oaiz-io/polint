@@ -77,14 +77,16 @@ fn ts_flows(db: &AnalysisDb, spec: &FlowSpec, answer: &mut FlowAnswer) {
     let missing = missing.map(|kind| FlowUnknown::NoModel { kind });
     answer.unknowns.extend(missing);
     let external = models.map(Models::external).unwrap_or_default();
-    let query = query(spec, models, Instant::now() + DEADLINE);
+    let query = Query {
+        unnamed_calls: unnamed_calls(db),
+        ..query(spec, models, Instant::now() + DEADLINE)
+    };
     if query.sinks.is_empty() {
         return;
     }
     let lowered = db.ts_flow_program();
     let program = lowered.program();
-    let mut output = solve(program, lowered.index(), &external, &query);
-    drop_rejected_sinks(db, program, &mut output);
+    let output = solve(program, lowered.index(), &external, &query);
     add_output(db, program, &output, answer);
 
     let origins = Query {
@@ -135,41 +137,37 @@ fn ts_flows(db: &AnalysisDb, spec: &FlowSpec, answer: &mut FlowAnswer) {
             }),
     );
     unknowns.extend(corrected_calls(db));
-    for unknown in unknowns {
-        if !answer.unknowns.contains(&unknown) {
-            answer.unknowns.push(unknown);
-        }
-    }
+    let said = answer.unknowns.iter().collect::<BTreeSet<_>>();
+    let new = unknowns
+        .into_iter()
+        .filter(|unknown| !said.contains(unknown))
+        .collect::<Vec<_>>();
+    answer.unknowns.extend(new);
 }
 
-/// Drops the flows into a call that only its written name makes a sink, when a
-/// correction rejected the function of that name there.
+/// The calls written with the name of a function that a correction rejected
+/// there, when no other target has that name.
 #[cfg(feature = "lang-typescript")]
-fn drop_rejected_sinks(db: &AnalysisDb, program: &FlowProgram, output: &mut solver::QueryOutput) {
+fn unnamed_calls(db: &AnalysisDb) -> BTreeMap<String, BTreeSet<(u32, u32)>> {
+    let mut calls = BTreeMap::<_, BTreeSet<_>>::new();
     let Some(corrected) = db.corrected_calls() else {
-        return;
+        return calls;
     };
-    let hidden = db
+    let rejected = db
         .refined_call_edges()
         .iter()
         .filter(|row| corrected.sites.contains(&row.site) && row.rejects_written_name())
         .map(|row| row.site)
         .collect::<BTreeSet<_>>();
-    let places = db
-        .call_sites()
-        .iter()
-        .filter(|site| hidden.contains(&site.id))
-        .map(|site| {
-            let span = &site.span;
-            (db.path_for(site.file), span.start_byte, span.end_byte)
-        })
-        .collect::<BTreeSet<_>>();
-    output.flows.retain(|flow| {
-        let file = program.function(flow.sink_function).file.clone();
-        let is_call = flow.sink_argument.is_some();
-        let sink = &flow.sink_pos;
-        !(is_call && places.contains(&(file, sink.start_byte, sink.end_byte)))
-    });
+    for site in db.call_sites() {
+        if rejected.contains(&site.id) {
+            calls
+                .entry(db.path_for(site.file))
+                .or_default()
+                .insert((site.span.start_byte, site.span.end_byte));
+        }
+    }
+    calls
 }
 
 /// The calls a correction changed. A correction says who is called, not what
