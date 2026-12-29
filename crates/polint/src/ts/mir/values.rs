@@ -7,7 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use oxc_ast::ast::{
     ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, CallExpression, Class,
     ClassElement, ExportDefaultDeclaration, ExportDefaultDeclarationKind, Expression,
-    FormalParameters, Function, IdentifierReference, ImportExpression, MethodDefinitionKind,
+    FormalParameters, Function, IdentifierReference, ImportExpression, JSXAttribute,
+    JSXAttributeName, MethodDefinitionKind,
     NewExpression, ObjectProperty, Program, PropertyKey, PropertyKind, Statement, TSType,
     TSTypeName, TaggedTemplateExpression, UpdateExpression, VariableDeclaration,
     VariableDeclarator,
@@ -36,6 +37,13 @@ pub(crate) const NAMES: &str = "property name";
 pub(crate) const ITERATED: &str = "iterator element";
 /// The projection of a class that stands for what it inherits from its parent.
 pub(crate) const INHERITED: &str = "inherited properties";
+
+/// What the projection of an object starts with that stands for either of two
+/// properties: `o[c ? "a" : "b"]`. Their names follow, with [`OR`] between them.
+pub(crate) const EITHER: &str = "either property ";
+pub(crate) const OR: char = '\n';
+/// What the name of a plain tag starts with, as the root of a place.
+pub(crate) const TAG: &str = "jsx#";
 
 /// A source span as byte offsets, the key bodies are found by.
 pub(crate) type Bytes = (u32, u32);
@@ -104,6 +112,11 @@ pub(crate) struct FileSyntax {
     pub(crate) constructions: BTreeSet<CallSiteId>,
     /// Method calls on text, a regular expression or an array.
     pub(crate) plain_receivers: BTreeSet<CallSiteId>,
+    /// The attributes of tags, by name. The lowering gives each one with a value
+    /// a call: the callee is the tag, and the argument the value.
+    pub(crate) attributes: BTreeMap<CallSiteId, String>,
+    /// The functions the file's tags can call to make an element.
+    pub(crate) factories: Vec<String>,
     /// Every call and callable written in the file, to find what was not lowered.
     pub(crate) calls: BTreeMap<CallSiteId, Span>,
 }
@@ -119,6 +132,8 @@ pub(super) fn read_syntax(program: &Program<'_>, source: &str) -> FileSyntax {
     };
     reader.visit_program(program);
     reader.out.plain_receivers = plain_receivers(program, source);
+    let runtime = crate::ts::jsx::Runtime::read(program, source);
+    reader.out.factories = runtime.factories.iter().map(ToString::to_string).collect();
     reader.out
 }
 
@@ -407,6 +422,18 @@ impl<'a> Visit<'a> for Reader<'_> {
     fn visit_tagged_template_expression(&mut self, tagged: &TaggedTemplateExpression<'a>) {
         self.call(normalized_tagged_template_span(tagged));
         walk::walk_tagged_template_expression(self, tagged);
+    }
+
+    fn visit_jsx_attribute(&mut self, attribute: &JSXAttribute<'a>) {
+        let name = match &attribute.name {
+            JSXAttributeName::Identifier(name) => name.name.to_string(),
+            JSXAttributeName::NamespacedName(name) => {
+                format!("{}:{}", name.namespace.name, name.name.name)
+            }
+        };
+        let site = call_site_for_span(attribute.span);
+        self.out.attributes.insert(site, name);
+        walk::walk_jsx_attribute(self, attribute);
     }
 
     fn visit_import_expression(&mut self, import: &ImportExpression<'a>) {

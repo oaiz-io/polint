@@ -291,6 +291,9 @@ pub(crate) struct CallShape {
     pub(crate) settled: bool,
     /// The result can be, or hold, a part of an argument.
     pub(crate) shares: bool,
+    /// Code outside the program keeps what it is given: it can call a function and
+    /// change an object, also when the call only names the place.
+    pub(crate) kept: bool,
     /// The error the call gives. Its text can quote whatever went in.
     pub(crate) error: Option<ErrorResult>,
     /// For [`GIVEN`] and [`RETURNED`]: the call of the library function.

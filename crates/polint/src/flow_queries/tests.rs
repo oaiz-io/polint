@@ -26,6 +26,25 @@ export function input(): string { return process.argv[2]; }
 declare const outside: any;
 ";
 
+/// The same for pages, asked which text of the page's address reaches a place of
+/// the page. A program of one file starts with [`PAGE_HEAD`].
+const PAGE_PROGRAMS: &str = include_str!("page_programs.txt");
+
+const PAGE_HEAD: &str = "import { Link } from \"react-router-dom\";
+const page = () => location.hash;
+declare const outside: any;
+";
+
+/// The kinds of the places a page puts a value in.
+const PAGE_SINKS: [&str; 6] = [
+    "link",
+    "navigation",
+    "resource",
+    "html",
+    "download",
+    "storage",
+];
+
 struct Program {
     name: &'static str,
     truth: &'static str,
@@ -34,9 +53,13 @@ struct Program {
     files: Vec<(String, String)>,
 }
 
-fn programs() -> Vec<Program> {
+fn programs(
+    table: &'static str,
+    first_file: &'static str,
+    head: &'static str,
+) -> Vec<Program> {
     let mut programs: Vec<Program> = Vec::new();
-    for line in PROGRAMS.lines() {
+    for line in table.lines() {
         if let Some(title) = line.strip_prefix("=== ") {
             let parts: Vec<_> = title.split(" | ").collect();
             let [name, truth, answer, detail @ ..] = &parts[..] else {
@@ -57,7 +80,7 @@ fn programs() -> Vec<Program> {
             continue;
         }
         if files.is_empty() {
-            files.push(("app.ts".to_string(), HEAD.to_string()));
+            files.push((first_file.to_string(), head.to_string()));
         }
         let (_, text) = files.last_mut().expect("a file");
         text.push_str(line);
@@ -129,7 +152,7 @@ fn summary(answer: &FlowAnswer) -> String {
 
 #[test]
 fn every_program_gets_its_answer_and_no_flow_is_lost_in_silence() {
-    let wrong: Vec<String> = programs()
+    let wrong: Vec<String> = programs(PROGRAMS, "app.ts", HEAD)
         .par_iter()
         .filter_map(|program| {
             let source =
@@ -152,22 +175,44 @@ fn every_program_gets_its_answer_and_no_flow_is_lost_in_silence() {
                     .then_some("sanitize")
             };
             let answer = ask_cleaned(&program.files, source, FlowSink::model("exec"), sanitizer);
-            let summary = summary(&answer);
-            let honest = match program.truth {
-                "flow" | "may flow" => summary != "none",
-                "no flow" => answer.flows.is_empty(),
-                truth => panic!("unknown truth `{truth}`"),
-            };
-            let detail = answer.flows.first().map(detail).unwrap_or_default();
-            let expected = program.detail.is_none_or(|expected| expected == detail);
-            (summary != program.answer || !honest || !expected).then(|| {
-                format!(
-                    "{}: expected {} {}, got {summary} {detail}",
-                    program.name,
-                    program.answer,
-                    program.detail.unwrap_or_default()
-                )
-            })
+            differs(program, &answer)
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What is wrong with a program's answer, if anything.
+fn differs(program: &Program, answer: &FlowAnswer) -> Option<String> {
+    let summary = summary(answer);
+    let honest = match program.truth {
+        "flow" | "may flow" => summary != "none",
+        "no flow" => answer.flows.is_empty(),
+        truth => panic!("unknown truth `{truth}`"),
+    };
+    let detail = answer.flows.first().map(detail).unwrap_or_default();
+    let expected = program.detail.is_none_or(|expected| expected == detail);
+    (summary != program.answer || !honest || !expected).then(|| {
+        format!(
+            "{}: expected {} {}, got {summary} {detail}",
+            program.name,
+            program.answer,
+            program.detail.unwrap_or_default()
+        )
+    })
+}
+
+#[test]
+fn every_page_gets_its_answer_and_no_flow_is_lost_in_silence() {
+    let wrong: Vec<String> = programs(PAGE_PROGRAMS, "app.tsx", PAGE_HEAD)
+        .par_iter()
+        .filter_map(|program| {
+            let root = tempfile::tempdir().expect("a directory");
+            let db = analyze(root.path(), &program.files);
+            let spec = FlowSpec::new().source(FlowSource::model("page_url"));
+            let spec = PAGE_SINKS
+                .into_iter()
+                .fold(spec, |spec, kind| spec.sink(FlowSink::model(kind)));
+            differs(program, &crate::flow_queries::flows(&db, &spec))
         })
         .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -176,6 +221,7 @@ fn every_program_gets_its_answer_and_no_flow_is_lost_in_silence() {
 /// How a program calls a function a model names, and the import it needs.
 fn written(name: &str, at: usize) -> (String, String) {
     match name.split_once('#') {
+        Some(("jsx", place)) => (String::new(), place.to_string()),
         Some((module, member)) => (
             format!("import * as m{at} from \"node:{module}\";"),
             format!("m{at}.{member}"),
@@ -188,7 +234,7 @@ fn written(name: &str, at: usize) -> (String, String) {
 fn lines_with_a_flow(lines: &[String], sink: FlowSink) -> Vec<usize> {
     let text = format!("{HEAD}{}\n", lines.join("\n"));
     let answer = ask(
-        &[("app.ts".to_string(), text)],
+        &[("app.tsx".to_string(), text)],
         FlowSource::call_result("input"),
         sink,
     );
@@ -208,7 +254,24 @@ fn every_built_in_sink_gets_each_of_its_arguments() {
     let models = crate::ts::flow::load_flow_models(root.path()).models;
     let mut kinds: Vec<&str> = models.sinks.iter().map(|sink| sink.kind.as_str()).collect();
     kinds.dedup();
-    assert_eq!(kinds, ["exec", "code", "file", "url", "log"]);
+    kinds.sort_unstable();
+    kinds.dedup();
+    assert_eq!(
+        kinds,
+        [
+            "code",
+            "download",
+            "exec",
+            "file",
+            "html",
+            "link",
+            "log",
+            "navigation",
+            "resource",
+            "storage",
+            "url"
+        ]
+    );
     for kind in kinds {
         let mut lines = Vec::new();
         for sink in models.sinks.iter().filter(|sink| sink.kind == kind) {
@@ -217,14 +280,36 @@ fn every_built_in_sink_gets_each_of_its_arguments() {
             } else {
                 sink.arguments.clone()
             };
-            for name in &sink.target.functions {
+            let methods = sink.target.methods.iter().flat_map(|method| {
+                let receivers = sink.target.receivers.iter();
+                receivers.map(move |receiver| match receiver.as_str() {
+                    "jsx" => format!("jsx#div.{method}"),
+                    _ => format!("(outside() as any).{method}"),
+                })
+            });
+            for name in sink.target.functions.iter().cloned().chain(methods) {
                 for position in &positions {
                     let at = lines.len();
-                    let (import, callee) = written(name, at);
+                    let (import, callee) = written(&name, at);
                     let before = "\"x\", ".repeat(usize::from(*position));
-                    lines.push(format!(
-                        "{import} export function a{at}() {{ {callee}({before}input()); }}"
-                    ));
+                    let use_ = match callee.strip_suffix('=') {
+                        // An attribute of a tag is named with the tag.
+                        Some(place) if import.is_empty() && !name.contains('#') => {
+                            if *position > 0 {
+                                continue;
+                            }
+                            format!("{place} = input();")
+                        }
+                        Some(place) => {
+                            if *position > 0 {
+                                continue;
+                            }
+                            let (tag, attribute) = place.rsplit_once('.').expect("a tag");
+                            format!("return <{tag} {attribute}={{input()}} />;")
+                        }
+                        None => format!("{callee}({before}input());"),
+                    };
+                    lines.push(format!("{import} export function a{at}() {{ {use_} }}"));
                 }
             }
         }
@@ -279,7 +364,8 @@ fn every_built_in_source_is_recognised() {
     let models = crate::ts::flow::load_flow_models(root.path()).models;
     let mut lines = vec![
         "import { exec } from \"child_process\"; import * as express from \"express\"; \
-         import * as http from \"node:http\"; import * as process_ from \"node:process\";"
+         import * as http from \"node:http\"; import * as process_ from \"node:process\"; \
+         import * as router from \"react-router-dom\"; import * as router_ from \"react-router\";"
             .to_string(),
     ];
     for source in &models.sources {
@@ -303,7 +389,10 @@ fn every_built_in_source_is_recognised() {
             }
         }
         for name in &source.target.functions {
-            add("", format!("{}.x", name.replace("process#", "process_.")));
+            let name = name.replace("process#", "process_.");
+            let name = name.replace("react-router-dom#", "router.");
+            let name = name.replace("react-router#", "router_.");
+            add("", format!("{name}.x"));
         }
     }
     let every: Vec<u32> = (2..=lines.len() as u32).collect();
@@ -315,6 +404,7 @@ fn every_built_in_source_is_recognised() {
             &FlowSpec::new()
                 .source(FlowSource::model("http_request"))
                 .source(FlowSource::model("process_input"))
+                .source(FlowSource::model("page_url"))
                 .sink(FlowSink::model("exec")),
         )
     };

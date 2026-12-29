@@ -7,6 +7,11 @@
 # same way (`process.argv`). What a source or a sink returns is a value of its own
 # (`own_result`): the text of a request, a child process. See
 # `docs/facts/data-flow.md`.
+#
+# A place a value is written to has a name that ends with `=`: a property
+# (`location.href=`, or `(?).href=` where the object is not known), an attribute of
+# a tag (`jsx#a.href=`, or `(jsx).title=` for any tag) and one of a component of a
+# package (`react-router-dom#Link.to=`). The value is its argument 0.
 
 # Data a client controls.
 
@@ -49,6 +54,22 @@ own_result = true
 kind = "process_input"
 functions = ["process.argv", "process.env", "process#argv", "process#env"]
 own_result = true
+
+# The address of the page, which whoever makes a link to it chooses.
+# TypeScript 5.9.3 lib.dom.d.ts, react-router-dom 6.30.6.
+
+[[source]]
+kind = "page_url"
+functions = [
+    "location.search", "location.hash", "location.href", "location.pathname",
+    "window.location.search", "window.location.hash", "window.location.href",
+    "window.location.pathname", "document.location.search", "document.location.hash",
+    "document.location.href", "document.location.pathname", "document.URL", "document.referrer",
+    "window.document.URL", "window.document.referrer",
+    "react-router-dom#useSearchParams", "react-router-dom#useParams",
+    "react-router-dom#useLocation", "react-router#useSearchParams", "react-router#useParams",
+    "react-router#useLocation",
+]
 
 # Runs a command.
 
@@ -108,6 +129,97 @@ own_result = true
 [[sink]]
 kind = "log"
 functions = ["console.log", "console.info", "console.warn", "console.error", "console.debug", "console.trace"]
+own_result = true
+
+# The address behind a link.
+
+[[sink]]
+kind = "link"
+functions = [
+    "jsx#a.href=", "react-router-dom#Link.to=", "react-router-dom#NavLink.to=",
+    "react-router#Link.to=", "react-router#NavLink.to=",
+]
+arguments = [0]
+
+[[sink]]
+kind = "link"
+receivers = ["?"]
+methods = ["href="]
+arguments = [0]
+
+# Takes the page to an address.
+
+[[sink]]
+kind = "navigation"
+functions = [
+    "open", "window.open", "location=", "window.location=", "document.location=",
+    "location.href=", "window.location.href=", "document.location.href=", "location.assign",
+    "window.location.assign", "document.location.assign", "location.replace",
+    "window.location.replace", "document.location.replace",
+]
+arguments = [0]
+
+[[sink]]
+kind = "navigation"
+receivers = ["?"]
+methods = ["location.href="]
+arguments = [0]
+
+[[sink]]
+kind = "navigation"
+functions = [
+    "history.pushState", "history.replaceState", "window.history.pushState",
+    "window.history.replaceState",
+]
+arguments = [2]
+
+# An address the page loads by itself.
+
+[[sink]]
+kind = "resource"
+functions = ["jsx#img.src=", "jsx#iframe.src=", "jsx#script.src="]
+arguments = [0]
+
+# Reads text as HTML.
+
+[[sink]]
+kind = "html"
+receivers = ["jsx"]
+methods = ["dangerouslySetInnerHTML="]
+arguments = [0]
+
+[[sink]]
+kind = "html"
+receivers = ["?"]
+methods = ["innerHTML=", "outerHTML="]
+arguments = [0]
+
+[[sink]]
+kind = "html"
+receivers = ["?"]
+methods = ["insertAdjacentHTML"]
+arguments = [1]
+
+[[sink]]
+kind = "html"
+functions = ["document.write", "document.writeln", "window.document.write", "window.document.writeln"]
+
+# Makes the content of a file. The address it gives stands for that content.
+
+[[sink]]
+kind = "download"
+functions = ["URL.createObjectURL", "window.URL.createObjectURL"]
+arguments = [0]
+own_result = false
+
+# Kept in the browser.
+
+[[sink]]
+kind = "storage"
+functions = [
+    "localStorage.setItem", "sessionStorage.setItem", "window.localStorage.setItem",
+    "window.sessionStorage.setItem",
+]
 own_result = true
 
 # The result is a number or a boolean, never text.

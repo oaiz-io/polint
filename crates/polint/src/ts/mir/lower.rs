@@ -1,7 +1,8 @@
 mod control;
 
 use super::values::{
-    FileSyntax, INHERITED, ITERATED, NAMES, Role, SPREAD, SPREAD_ARGUMENT, ValueMir, assigns,
+    EITHER, FileSyntax, INHERITED, ITERATED, NAMES, OR, Role, SPREAD, SPREAD_ARGUMENT, TAG,
+    ValueMir, assigns,
     hoisted_names, property_name, read_syntax,
 };
 use control::{Control, Label, Step};
@@ -4898,11 +4899,22 @@ impl<'source> FunctionLowering<'source> {
         } else {
             Vec::new()
         };
+        let tag = self.jsx_tag(&element.opening_element.name, places);
         for (index, attribute) in attributes.iter().enumerate() {
             if let Some(boundary) = boundaries.get(index) {
                 self.jsx_order_boundary(interner, operations, attribute.span(), boundary);
             }
             match attribute {
+                oxc_ast::ast::JSXAttributeItem::Attribute(attribute) if self.values => {
+                    self.lower_jsx_attribute(
+                        interner,
+                        tag.as_ref(),
+                        attribute,
+                        places,
+                        operations,
+                        unsupported,
+                    );
+                }
                 oxc_ast::ast::JSXAttributeItem::Attribute(attribute) => {
                     if let Some(value) = &attribute.value {
                         self.lower_jsx_attribute_value(
@@ -4962,6 +4974,94 @@ impl<'source> FunctionLowering<'source> {
             // Even intrinsic tags invoke a factory. Coercing a key, for
             // example, can throw before the following statement runs.
             self.implicit_property_effect(interner, places, operations, element.span);
+        }
+    }
+
+    /// The place a tag names, with value moves on: a variable or a part of one, or
+    /// for a plain tag one no variable can have the name of.
+    fn jsx_tag(
+        &self,
+        name: &oxc_ast::ast::JSXElementName<'_>,
+        places: &mut PlaceTableBuilder,
+    ) -> Option<PlaceShape> {
+        use oxc_ast::ast::{JSXElementName, JSXMemberExpression, JSXMemberExpressionObject};
+        fn member(
+            lowering: &FunctionLowering<'_>,
+            tag: &JSXMemberExpression<'_>,
+            places: &mut PlaceTableBuilder,
+        ) -> Option<PlaceShape> {
+            let object = match &tag.object {
+                JSXMemberExpressionObject::IdentifierReference(name) => {
+                    lowering.lower_identifier(&name.name, places, false)
+                }
+                JSXMemberExpressionObject::MemberExpression(tag) => member(lowering, tag, places),
+                JSXMemberExpressionObject::ThisExpression(_) => {
+                    lowering.lower_identifier("this", places, false)
+                }
+            };
+            let property = PlaceProjection::Property(tag.property.name.to_string());
+            lowering.part(places, object.as_ref(), property)
+        }
+        if !self.values {
+            return None;
+        }
+        let plain = |name: &str| format!("{TAG}{name}");
+        match name {
+            JSXElementName::Identifier(name) => {
+                self.lower_identifier(&plain(&name.name), places, false)
+            }
+            JSXElementName::NamespacedName(name) => {
+                let name = format!("{}:{}", name.namespace.name, name.name.name);
+                self.lower_identifier(&plain(&name), places, false)
+            }
+            JSXElementName::IdentifierReference(name) => {
+                self.lower_identifier(&name.name, places, false)
+            }
+            JSXElementName::MemberExpression(tag) => member(self, tag, places),
+            JSXElementName::ThisExpression(_) => self.lower_identifier("this", places, false),
+        }
+    }
+
+    /// Writes an attribute's value to a place of its own, and says that the tag
+    /// gets it.
+    fn lower_jsx_attribute(
+        &mut self,
+        interner: &crate::internal_core::StableKeyInterner,
+        tag: Option<&PlaceShape>,
+        attribute: &oxc_ast::ast::JSXAttribute<'_>,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        unsupported: &mut Vec<UnsupportedDraft>,
+    ) {
+        use oxc_ast::ast::JSXAttributeValue;
+        let value = match &attribute.value {
+            Some(JSXAttributeValue::ExpressionContainer(container)) => {
+                let Some(expression) = container.expression.as_expression() else {
+                    return;
+                };
+                self.lower_value(interner, expression, places, operations, unsupported)
+            }
+            Some(JSXAttributeValue::Element(element)) => {
+                self.lower_jsx_element(interner, element, places, operations, unsupported);
+                None
+            }
+            Some(JSXAttributeValue::Fragment(fragment)) => {
+                self.lower_jsx_fragment(interner, fragment, places, operations, unsupported);
+                None
+            }
+            Some(JSXAttributeValue::StringLiteral(_)) | None => return,
+        };
+        let value = value.unwrap_or_else(|| ValueDraft::Unknown {
+            evidence: "attribute value".to_string(),
+        });
+        let held = self.temporary_shape(places, attribute.span);
+        let mode = AssignMode::Overwrite;
+        let into = held.key.clone();
+        self.push_assign(interner, operations, attribute.span, into, value, mode);
+        if let Some(tag) = tag {
+            let tag = ValueDraft::PlaceKey(tag.key.clone());
+            let given = vec![held.key];
+            self.push_call(interner, places, operations, attribute.span, tag, given);
         }
     }
 
@@ -5107,7 +5207,10 @@ impl<'source> FunctionLowering<'source> {
         if member.optional {
             self.guard_chain(interner, operations, member.span, Some(shape.key.clone()));
         }
-        shape.projections.push(index_projection(&member.expression));
+        let either = self.values.then(|| either_property(&member.expression));
+        let index = either.flatten();
+        let index = index.unwrap_or_else(|| index_projection(&member.expression));
+        shape.projections.push(index);
         shape.key = self.insert_shape(places, &shape);
         if matches!(
             shape.projections.last(),
@@ -5702,6 +5805,21 @@ impl<'source> FunctionLowering<'source> {
         evidence: &str,
         arguments: Vec<String>,
     ) -> PlaceShape {
+        let callee = ValueDraft::Unknown {
+            evidence: evidence.into(),
+        };
+        self.push_call(interner, places, operations, span, callee, arguments)
+    }
+
+    fn push_call(
+        &self,
+        interner: &crate::internal_core::StableKeyInterner,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        span: oxc_span::Span,
+        callee: ValueDraft,
+        arguments: Vec<String>,
+    ) -> PlaceShape {
         let site = call_site_for_span(span);
         let root = PlaceRoot::CallReturn { call: site };
         let key = self.insert_place(places, root.clone(), Vec::new(), PlaceStatus::Partial);
@@ -5711,9 +5829,7 @@ impl<'source> FunctionLowering<'source> {
             span,
             OperationKindDraft::Call {
                 site,
-                callee: ValueDraft::Unknown {
-                    evidence: evidence.into(),
-                },
+                callee,
                 arguments,
                 return_place_key: key.clone(),
             },
@@ -6792,6 +6908,19 @@ fn unsupported_stable_key(draft: &UnsupportedDraft) -> String {
         ],
     )
     .into_string()
+}
+
+/// The property `o[c ? "a" : "b"]` names, when both names are written out.
+fn either_property(index: &Expression<'_>) -> Option<PlaceProjection> {
+    let Expression::ConditionalExpression(choice) = index.get_inner_expression() else {
+        return None;
+    };
+    let name = |expression: &Expression<'_>| match expression.get_inner_expression() {
+        Expression::StringLiteral(name) => Some(name.value.to_string()),
+        _ => None,
+    };
+    let (first, second) = (name(&choice.consequent)?, name(&choice.alternate)?);
+    Some(index_unknown(&format!("{EITHER}{first}{OR}{second}")))
 }
 
 fn index_projection(expression: &Expression<'_>) -> PlaceProjection {

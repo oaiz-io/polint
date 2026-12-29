@@ -1,0 +1,50 @@
+=== attribute | flow | exact, open
+export function A(){return <a href={page()}/>;}
+=== attribute of a component of a package | flow | conservative, open
+export function A(){return <Link to={page()}/>;}
+=== attribute that shows text | no flow | none, open
+export function A(){return <a title={page()}/>;}
+=== text of a tag | no flow | none, open
+export function A(){return <p>{page()}</p>;}
+=== html of a tag | flow | conservative, open
+export function A(){return <p dangerouslySetInnerHTML={{__html:page()}}/>;}
+=== attribute in a condition | flow | exact, open
+export function A(p:any){return <p>{p.on && <img src={"/x/"+page()}/>}</p>;}
+=== attribute of a tag the file's own factory makes | flow | conservative, open
+/** @jsx h */ function h(...parts:any[]){return parts;} export function A(){return <a href={page()}/>;}
+=== address of the page is written | flow | exact, open
+export function a(){location.href=page();}
+=== address of the window is written | flow | exact, open
+export function a(){window.location.href="/x?back="+page();}
+=== the page itself is written | flow | exact, open
+export function a(){window.location=page() as any;}
+=== address of another window | flow | heuristic
+export function a(){const tab=window.open("/x"); tab!.location.href=page();}
+=== address of an element | flow | heuristic, open
+export function a(){const l=document.createElement("a"); l.href=page(); l.click();}
+=== html of an element | flow | heuristic, open
+export function a(e:HTMLElement){e.innerHTML=page();}
+=== property of the program's own object | may flow | heuristic, open
+export function a(){const row:any={}; row.href=page(); return row;}
+=== property of the class's own object | no flow | none
+class P{href="";set(){this.href=page();}} export function a(){new P().set();}
+=== property with another name | no flow | none
+export function a(){const row:any={}; row.name=page(); return row.other;}
+=== method chosen between two names | flow | conservative
+export function a(again:boolean){window.history[again?"replaceState":"pushState"](null,"",page());}
+=== method chosen by a variable | may flow | none, open
+export function a(name:"pushState"){window.history[name](null,"",page());}
+=== function given to a tag | may flow | none, open
+function go(to:any){open(to);} export function A(){go("/x"); return <form action={go}/>;}
+=== object a tag fills | may flow | none, open
+export function A(){const box:any={current:null}; const go=()=>{open(box.current.value);}; go(); return <input ref={box}/>;}
+=== part of the address that is this site | no flow | none, open
+export function a(){open(window.location.origin+"/x");}
+=== part of the address, destructured | flow | exact, open
+export function a(){const {hash}=window.location; open(hash);}
+=== content of a download | flow | conservative, open
+export function a(){return URL.createObjectURL(new Blob([page()]));}
+=== kept in the browser | flow | exact
+export function a(){localStorage.setItem("back",page());}
+=== read from the browser | no flow | none, open
+export function a(){open(localStorage.getItem("back")!);}

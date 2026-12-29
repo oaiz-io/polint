@@ -168,7 +168,8 @@ impl<'p> Exposure<'p> {
                         builtin: None,
                         ..
                     } => {
-                        if function.call_shape(at as u32).translated {
+                        let shape = function.call_shape(at as u32);
+                        if shape.translated && !shape.kept {
                             continue;
                         }
                         let known = !callees.is_empty()

@@ -20,8 +20,8 @@ use crate::analysis_neutral::taint::ir::{
 use crate::internal_core::{FileId, Span};
 use crate::ts::constraints::platform::{self, Invocation, Method, Operation};
 use crate::ts::mir::{
-    BodyShape, Bytes, ClassShape, INHERITED, ITERATED, NAMES, Role, SPREAD, SPREAD_ARGUMENT,
-    ValueMir,
+    BodyShape, Bytes, ClassShape, EITHER, INHERITED, ITERATED, NAMES, OR, Role, SPREAD,
+    SPREAD_ARGUMENT, TAG, ValueMir,
 };
 
 /// Written values that carry nothing a source could have put there.
@@ -45,6 +45,9 @@ const OPAQUE_CONSTRUCTS: &[&str] = &[
 /// children a component gets, and the prototype an object reads from.
 const JSX: &str = "jsx";
 const PROTOTYPE: &str = "__proto__";
+
+/// The globals that are the window, whose members are the page's own.
+const WINDOW: &[&str] = &["window", "self", "globalThis", "document", "location"];
 
 /// The most arguments of a platform method, whose model numbers them. A spread
 /// argument can be any of them.
@@ -597,6 +600,22 @@ impl<'a, 'db> File<'a, 'db> {
         lowering.names.get(function).cloned()
     }
 
+    /// Whether a tag written in a body can call a function of the program to make
+    /// its element, and not only the runtime of a package.
+    fn has_own_factory(&self, body: usize) -> bool {
+        self.mir.syntax.factories.iter().any(|path| {
+            let name = path.split('.').next().unwrap_or(path);
+            match self.binding(body, name) {
+                Binding::Declared(_) => {
+                    let imported = self.imported(body, name);
+                    imported.is_none_or(|(module, ..)| module.file.is_some())
+                }
+                Binding::Import(import) => import.module.file.is_some(),
+                Binding::Exports | Binding::Global => false,
+            }
+        })
+    }
+
     fn parent_class(&self, lowering: &Lowering<'_>, shape: &ClassShape) -> Option<String> {
         // Only a parent the file declares once is known by its name.
         let parent = format!("{}#{}", self.path, shape.parent.as_deref()?);
@@ -634,6 +653,13 @@ fn enclosing(shapes: &[BodyShape]) -> Vec<Option<usize>> {
         open.push(at);
     }
     parents
+}
+
+/// Whether a place starts at the window or the document, whose members have
+/// members of their own that models name (`window.location.search`).
+fn is_window(root: &PlaceRoot) -> bool {
+    matches!(root, PlaceRoot::Unknown { evidence: name } | PlaceRoot::Global { name, .. }
+        if matches!(name.as_str(), "window" | "document" | "self" | "globalThis"))
 }
 
 /// Whether an outside callee, by the name its import resolves to, is a method of
@@ -1444,7 +1470,11 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         let cell = match self.file.binding(self.at, name) {
             Binding::Declared(owner) => self.variable_cell(owner, name),
             Binding::Exports => self.own_exports(),
-            Binding::Import(_) | Binding::Global => self.cell(format!("global#{name}")),
+            Binding::Import(_) => self.cell(format!("global#{name}")),
+            Binding::Global => {
+                self.arrive(Some(format!("{name}=")), true, None, value);
+                self.cell(format!("global#{name}"))
+            }
         };
         self.push(StmtKind::Store {
             target: Operand::Slot(cell),
@@ -1563,8 +1593,8 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             } else {
                 self.part(base, projection)
             };
-            if at == 0 {
-                self.model_source(place, 1, base);
+            if at == 0 || (at == 1 && is_window(&place.root)) {
+                self.model_source(place, at + 1, base);
             }
         }
         if projections.is_empty() && count == 0 && named > 0 {
@@ -1665,6 +1695,97 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             });
         }
         self.put(base, vec![Step::Deref, step], value);
+        if let PlaceProjection::Property(name) = last {
+            self.name_written(place, before, name, value);
+        }
+    }
+
+    /// Gives a write to a property a name a model can use: `location.href=` where
+    /// the object has a name, and `(?).href=` for one that is not known.
+    fn name_written(
+        &mut self,
+        place: &PlaceFact,
+        before: &[PlaceProjection],
+        name: &str,
+        value: Operand,
+    ) {
+        let root = match &place.root {
+            PlaceRoot::Unknown { evidence: name } | PlaceRoot::Global { name, .. } => name.as_str(),
+            _ => "",
+        };
+        if matches!(root, "this" | "super" | "exports" | "module") {
+            return; // What an object of the program is given is followed.
+        }
+        if let Some(external) = self.file.external(self.at, place) {
+            let written = format!("{}=", external.name);
+            self.arrive(Some(written), external.certain, None, value);
+            if WINDOW.contains(&root) {
+                return;
+            }
+        }
+        let owner = match before.last() {
+            Some(PlaceProjection::Property(owner)) if owner == "location" => "location.",
+            _ => "",
+        };
+        self.arrive(None, false, Some(format!("(?).{owner}{name}=")), value);
+    }
+
+    /// Notes that a value gets to a place a model can name, as if it were a call
+    /// with that value as its argument. Other statements move the value.
+    fn arrive(
+        &mut self,
+        name: Option<String>,
+        certain: bool,
+        method: Option<String>,
+        value: Operand,
+    ) -> u32 {
+        // What is known by the property's name alone is a guess.
+        let algorithm = match (&name, certain) {
+            (None, _) => Algorithm::Assumed,
+            (Some(_), true) => Algorithm::Static,
+            (Some(_), false) => Algorithm::Cha,
+        };
+        let stmt = self.push(StmtKind::Call {
+            dst: None,
+            callees: name.into_iter().map(Callee::External).collect(),
+            algorithm,
+            builtin: None,
+            closure: None,
+            args: vec![NOTHING, value],
+            mode: CallMode::Call,
+            interface: method,
+        });
+        let shape = CallShape {
+            receiver: true,
+            bare: true,
+            translated: true,
+            ..CallShape::default()
+        };
+        self.out.unsure.calls.insert(stmt, shape);
+        stmt
+    }
+
+    /// An attribute of a tag. A plain tag is named `jsx#a`, and a component of a
+    /// package as the package exports it. A component of the program has no name.
+    fn attribute(&mut self, tag: &PlaceFact, name: &str, value: Operand) {
+        let plain = matches!(&tag.root, PlaceRoot::Unknown { evidence } if evidence.starts_with(TAG));
+        let mut place = tag.clone();
+        let property = PlaceProjection::Property(name.to_string());
+        place.projections.push(property);
+        let Some(external) = self.file.external(self.at, &place) else {
+            return;
+        };
+        let certain = plain && !self.file.has_own_factory(self.at);
+        let method = plain.then(|| format!("(jsx).{name}="));
+        let written = format!("{}=", external.name);
+        let stmt = self.arrive(Some(written), certain, method, value);
+        // The page calls a function it gets, and changes an object.
+        if let Some(shape) = self.out.unsure.calls.get_mut(&stmt) {
+            shape.kept = true;
+        }
+        if plain && name == "ref" {
+            self.open_call(None, &format!("{}=", external.name), vec![NOTHING, value]);
+        }
     }
 
     /// Gives `dst` a value.
@@ -1857,6 +1978,13 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         let Some(dst) = slot else {
             return;
         };
+        if let (Some(name), MirValue::Place(tag), [value]) =
+            (file.mir.syntax.attributes.get(&site), callee, arguments)
+        {
+            let value = self.read(*value);
+            self.attribute(file.places[tag], name, value);
+            return;
+        }
         if let Some((module, dynamic)) = file.requested(self.lowering, self.at, callee, arguments) {
             let loaded = self.module(module, true);
             if dynamic {
@@ -1896,6 +2024,11 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             self.copy(dst, Operand::Slot(object));
         }
         let mut targets = self.targets(operation, external.is_some());
+        if let Some(either) = place.and_then(|place| self.either_callee(place)) {
+            targets.callees.extend(either.map(Callee::External));
+            targets.unresolved = false;
+            targets.exact = false;
+        }
         let method = place.and_then(|place| match place.projections.last() {
             Some(PlaceProjection::Property(name)) => Some(name.as_str()),
             _ => None,
@@ -1968,6 +2101,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             installs: false,
             settled,
             shares: model.as_deref().is_some_and(shares_arguments),
+            kept: false,
             error: None,
             given_to: None,
         };
@@ -1995,6 +2129,25 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         if by_name || spread.is_some() {
             self.out.unsure.may.insert(stmt);
         }
+    }
+
+    /// The outside functions `history[c ? "a" : "b"]` is one of, when both are known.
+    fn either_callee(&self, place: &PlaceFact) -> Option<[String; 2]> {
+        let Some((PlaceProjection::IndexUnknown { evidence }, before)) =
+            place.projections.split_last()
+        else {
+            return None;
+        };
+        let (first, second) = evidence.strip_prefix(EITHER)?.split_once(OR)?;
+        let named = |name: &str| {
+            let mut member = place.clone();
+            member.projections = before.to_vec();
+            let property = PlaceProjection::Property(name.to_string());
+            member.projections.push(property);
+            let external = self.file.external(self.at, &member)?;
+            external.certain.then_some(external.name)
+        };
+        Some([named(first)?, named(second)?])
     }
 
     /// The arguments by the positions a platform method numbers them with.
