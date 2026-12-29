@@ -326,7 +326,7 @@ model.
 
 `corrections/` reads `.polint/corrections/*.json`, matches each edge against the
 functions and calls of the run, and changes the finished rows of
-`polint.refined_calls`. It runs after the last engine step, so the solver, the
+`polint.refined_calls`. It runs after the last engine step, so the call-graph solver, the
 stitch and the stored package graphs never depend on a correction. The rows the
 engine had at a corrected call are kept beside the store, and
 `CallGraph::engine_edges` reads them. Names and content hashes of the files are

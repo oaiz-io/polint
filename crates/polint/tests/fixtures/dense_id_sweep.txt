@@ -2,7 +2,7 @@
 # Regenerate: POLINT_UPDATE_DENSE_ID_BASELINE=1 cargo test -p polint --test internal_architecture dense_id_sweep --locked
 # Entry: <sha256 of (repo-relative path, enclosing fn/impl item, whitespace-collapsed line)>  <command>  <scope>  <count>
 # dot0: 167 hits, 41 test-only, 126 non-test
-# debug: 952 hits, 580 test-only, 372 non-test
+# debug: 953 hits, 581 test-only, 372 non-test
 # raw: 0 hits, 0 test-only, 0 non-test
 # other-debug: 150 hits, 150 test-only, 0 non-test
 001f6331a4f29ba4560c242537e8ec0c0754a54185eac25e9e870f62ef673b0e  dot0  non-test  1
@@ -90,6 +90,7 @@
 0ddab6332bd9798cbc0fcc5a212ba1fec1f9012d7e8b5ef5fe1978b63d7b59b5  debug  non-test  1
 0e598bbc80714fa59f8d265cac73777a6250bda30804629d5879a4bab55b87e3  debug  non-test  1
 0e5e52ee18370acbfcf3f3f992d40c8dcf33574884a7fbe2940bde8c5a7fe201  debug  non-test  1
+0e6f09ca900d4913ece84c4236349cff5d98d11e1f574facb9c0fbd5ebf8ebe2  dot0  non-test  1
 0e7e204573e9a02db4e87ee668bf9feaf82f183ef1f9fa614dea1627274bba18  debug  test  1
 0e7eb840cfb973a4142bec219f7326949021148cdef74ba98bb4e2d169f1ea6b  debug  test  1
 0e91f61d5e55d22fc140e0c0aa28e84daa1835c85b57a1b4c21707fbdca6b136  debug  test  1
@@ -305,7 +306,6 @@
 40ce006ca82481d883c471ee7065a580e2dade12f50b41b19c6840e12949aae2  debug  non-test  1
 4150ab2966b571d82870ecff91597ee4e75a040ca190410c02f5243421d27051  other-debug  test  1
 41d4316cb6e3538959db11983b99bc8e12e87ae290ae69ac551f7354047116ff  debug  non-test  1
-422f7bdc10e7b2748f895b7a60fedb2a60f0347911a93657a198a684c2893e33  dot0  non-test  1
 42b075b2f8a7a670771b849d755ce7f798cb41a9944ee727d2d4a092b26ca514  debug  test  1
 42f391187e76c781e135e8d388dfbbfcf89cc7a77fb5ea80d679dac2ddd4826b  dot0  non-test  1
 430f80060e419c1d85c9873b1f7267b556ccbacb5d6a3c939734075b4f24f5b5  debug  test  1
@@ -1173,6 +1173,7 @@ fa5904a449281bebccdeb72bc5c944cfc5b185d13f2de91c0ead9e740e99a19b  debug  test  1
 fa6c1fc7b49699ad65d6562bd73752af5f47cd5a8361c2db20d500ce5abe4f8c  debug  test  1
 fa7fe203ec5adc3801cca9b8d363822afca096f8d72d14d0d5c5679e93f9495a  dot0  non-test  1
 fae30b0773cbe5599ee5d6558e035eee674917ca23e0494f83eaae0f0ab2a555  debug  non-test  1
+fae778f66e1459259139a3c99fb3f64b93f83e384053511ac26e1e92ccb10772  debug  test  1
 fb0b53847844d5c38b211a79f445348d90ba93d32dfc42f5e9073dc39da82f92  debug  test  1
 fb26830aee85758c59703c024c72199193a8f26dab537fc0d4429903410a18f8  debug  non-test  1
 fb5374295f1b6fa23da50649f343fdd11b115d287fcf58bf2a74959f415aa253  debug  non-test  1
