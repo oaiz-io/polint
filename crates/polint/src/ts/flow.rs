@@ -123,6 +123,10 @@ struct Lowering<'db> {
     /// Writes of an element to any position of a list, which count only when code the
     /// program does not show gets the list.
     anywhere: Vec<(FnId, Slot, u32)>,
+    /// Writes of an unknown value to a state, by the call that gives it, and the states
+    /// whose function is used other than to call it.
+    states: Vec<(FnId, CallSiteId, u32)>,
+    used_states: HashSet<CallSiteId>,
     /// Slots with text only, below which nothing can be written.
     plain: HashSet<(FnId, Slot)>,
     /// The functions given to hooks, each with the slot for what the hook gives if
@@ -405,6 +409,8 @@ impl<'db> Lowering<'db> {
             positions: Vec::new(),
             held: HashMap::new(),
             anywhere: Vec::new(),
+            states: Vec::new(),
+            used_states: HashSet::new(),
             plain: HashSet::new(),
             others: Vec::new(),
             tags: Vec::new(),
@@ -462,6 +468,24 @@ impl<'db> Lowering<'db> {
         }
     }
 
+    /// Takes the unknown value from the states that only calls polint follows set.
+    fn close_states(&mut self) {
+        for (id, call, stmt) in std::mem::take(&mut self.states) {
+            let function = &mut self.program.functions[id as usize];
+            let kind = &mut function.stmts[stmt as usize].kind;
+            if let StmtKind::Store {
+                value: Operand::Slot(unknown),
+                ..
+            } = *kind
+                && !self.used_states.contains(&call)
+            {
+                function.unsure.outside.remove(&unknown);
+                let (dst, src) = (unknown, Operand::Const(0));
+                *kind = StmtKind::Copy { dst, src };
+            }
+        }
+    }
+
     fn finish(mut self) -> TsFlowProgram {
         self.mark_unwritten();
         self.settle_variables();
@@ -469,6 +493,7 @@ impl<'db> Lowering<'db> {
         self.read_lengths();
         self.name_constructors();
         self.call_accessors();
+        self.close_states();
         self.state_facts();
         self.type_events();
         self.program.link();

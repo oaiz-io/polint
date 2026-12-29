@@ -329,15 +329,13 @@ impl Solve<'_> {
                 let flow = &self.files[file].calls[index];
                 let hidden = value.hidden();
                 if hidden {
-                    // The arguments of a bound function stand at other positions.
-                    if prefix != Prefix::Direct {
+                    // A call that is given the function, as `then(set)`, is no call of
+                    // it, and the arguments of a bound one stand at other positions.
+                    if flow.model.is_some() || prefix != Prefix::Direct {
                         continue;
                     }
                     let library = self.descriptions[file].library.entry(index).or_default();
                     library.insert((label.to_owned(), None));
-                    if flow.model.is_some() {
-                        continue;
-                    }
                 }
                 // Imported handlers at an event prop or an asynchronous
                 // platform call keep their label and scheduling role.

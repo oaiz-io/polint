@@ -555,7 +555,7 @@ returns the tag as it is written: a component can change its children, and
 | Followed | How |
 |---|---|
 | Props, `children` and `{...props}` of a component of the program | The component is called with the object of its attributes. `key` is not one of them, but one that comes in by a spread is taken for one |
-| `useState` | What is given to the function that sets the state, also inside of a function a custom hook gives (`go: () => setTo(x)`), and what an update function returns. Each state is a place of its own, whatever the order of the writes |
+| `useState` | What is given to the function that sets the state, also inside of a function a custom hook gives (`go: () => setTo(x)`), and what an update function returns. Each state is a place of its own, whatever the order of the writes. Unless the program only calls that function, and by its own name, the state also holds a value of unknown origin: who else has the function (`onChange={setTo}`, `load().then(setTo)`, a hook that returns it) can set anything |
 | `useMemo`, `useSyncExternalStore`, `useActionState` | What the function returns. `useCallback` gives the function itself |
 | `useQuery`, `useSuspenseQuery` | What `queryFn` gives is in `data`. Another query of the same key can also fill it, so `data` always has an unknown origin beside it |
 | Event handlers of a tag | The first parameter is an event, `react#Event`, unless its written type is another one than `ChangeEvent`, `FormEvent`, `InputEvent`, `KeyboardEvent`, `FocusEvent`, `SyntheticEvent`, `DragEvent` or `ClipboardEvent`. An alias of such a type is not recognised |

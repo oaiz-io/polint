@@ -228,13 +228,65 @@ export function A(){const [to,setTo]=useState("/x"); const [name,setName]=useSta
 function useTo(){const [to,setTo]=useState(""); return {to,go:()=>setTo(page())};} export function A(){const {to,go}=useTo(); return <><button onClick={go}/><a href={to}/></>;}
 === state, by an update a function makes for each call | flow | conservative, open
 function add(end:string){return (old:string)=>old+end;} export function A(){const [to,setTo]=useState("/x"); const last=add("/y"); return <><button onClick={()=>{setTo(add(page())); setTo(last);}}/><a href={to}/></>;}
+=== state: its function in a spread | no flow | none, open
+function Text(p:any){return <input {...p}/>;} export function A(){const [to,setTo]=useState<any>(""); page(); return <><Text onChange={setTo}/><a href={to?.target?.value}/></>;}
+=== state: its function in the rest of the attributes | no flow | none, open
+function Text({label,...rest}:any){return <input title={label} {...rest}/>;} export function A(){const [to,setTo]=useState<any>(""); page(); return <><Text label="a" onChange={setTo}/><a href={to?.target?.value}/></>;}
+=== state: its function through two components | no flow | none, open
+function In({put}:any){return <input onChange={put}/>;} function Text({onPut}:any){return <In put={onPut}/>;} export function A(){const [to,setTo]=useState<any>(""); page(); return <><Text onPut={setTo}/><a href={to?.target?.value}/></>;}
+=== state: its function gets a promise's value | no flow | none, open
+declare function load():Promise<any>; export function A(){const [to,setTo]=useState<any>(""); page(); return <><button onClick={()=>{load().then(setTo);}}/><a href={to}/></>;}
+=== state: its function in a timer | no flow | none, open
+export function A(){const [to,setTo]=useState<any>(""); page(); return <><button onClick={()=>{setTimeout(setTo,1,outside);}}/><a href={to}/></>;}
+=== state: its function in an object | no flow | none, open
+export function A(){const [to,setTo]=useState<any>(""); page(); const api={setTo}; return <><button onClick={()=>api.setTo(outside)}/><a href={to}/></>;}
+=== state: its function in a list | no flow | none, open
+export function A(){const [to,setTo]=useState<any>(""); page(); return <><button onClick={()=>[setTo].forEach((set)=>set(outside))}/><a href={to}/></>;}
+=== state: its function from a hook | no flow | none, open
+function useTo(){const [to,setTo]=useState<any>(""); return {to,setTo};} export function A(){const {to,setTo}=useTo(); page(); return <><button onClick={()=>setTo(outside)}/><a href={to}/></>;}
+=== state: the pair itself from a hook | no flow | none, open
+function useTo(){return useState<any>("");} export function A(){const [to,setTo]=useTo(); page(); return <><button onClick={()=>setTo(outside)}/><a href={to}/></>;}
+=== state: its function listens | no flow | none, open
+export function A(){const [to,setTo]=useState<any>(""); page(); outside.addEventListener("a",setTo); return <a href={to?.target?.value}/>;}
+=== state: its function in a subscription of an effect | no flow | none, open
+import { useEffect } from "react"; export function A(){const [to,setTo]=useState<any>(""); page(); useEffect(()=>outside.on(setTo),[]); return <a href={to?.target?.value}/>;}
+=== state: its function under another name, given on | no flow | none, open
+export function A(){const [to,setTo]=useState<any>(""); page(); const set=setTo; return <><input onChange={set}/><a href={to?.target?.value}/></>;}
+=== state: called with a value that is not known | no flow | none, open
+export function A(){const [to,setTo]=useState<any>(""); page(); return <><button onClick={()=>setTo(outside)}/><a href={to}/></>;}
+=== state: its function gets the address by a promise | flow | none, open
+export function A(){const [to,setTo]=useState<any>(""); return <><button onClick={()=>{Promise.resolve(page()).then(setTo);}}/><a href={to}/></>;}
+=== state: set in what a promise runs | flow | conservative
+export function A(){const [to,setTo]=useState<any>(""); return <><button onClick={()=>{Promise.resolve(page()).then((to)=>setTo(to));}}/><a href={to}/></>;}
+=== state: its function by way of Reflect | flow | none, open
+export function A(){const [to,setTo]=useState<any>(""); return <><button onClick={()=>Reflect.apply(setTo,null,[page()])}/><a href={to}/></>;}
+=== state: its function calls with other arguments | flow | none, open
+export function A(){const [to,setTo]=useState<any>(""); return <><button onClick={()=>setTo.call(null,page())}/><a href={to}/></>;}
+=== state: set with what a call gives | no flow | none, open
+declare function load():any; export function A(){const [to,setTo]=useState<any>(""); page(); return <><button onClick={()=>setTo(load())}/><a href={to}/></>;}
+=== state: called in a handler | no flow | none
+export function A(){const [to,setTo]=useState<any>(""); page(); return <><button onClick={()=>setTo("/y")}/><a href={to}/></>;}
+=== state: called in an effect | no flow | none
+import { useEffect } from "react"; export function A(){const [to,setTo]=useState<any>(""); page(); useEffect(()=>{setTo("/y");},[]); return <a href={to}/>;}
+=== state: called in a function of the component | no flow | none
+export function A(){const [to,setTo]=useState<any>(""); page(); const go=()=>setTo("/y"); return <><button onClick={go}/><a href={to}/></>;}
+=== state: called in a function a hook gives | no flow | none
+function useTo(){const [to,setTo]=useState<any>(""); return {to,go:()=>setTo("/y")};} export function A(){const {to,go}=useTo(); page(); return <><button onClick={go}/><a href={to}/></>;}
+=== state: never set | no flow | none
+export function A(){const [to]=useState("/x"); page(); return <a href={to}/>;}
+=== action of a state, given on | may flow | none, open
+function Go({run}:any){return <button onClick={()=>run(page())}/>;} export function A(){const [to,go]=useActionState((old:any,sent:any)=>sent,"/x"); return <><Go run={go}/><a href={to}/></>;}
+=== function that navigates, given to a promise | flow | none, open
+export function A(){const go=useNavigate(); return <button onClick={()=>{Promise.resolve(page()).then(go);}}/>;}
+=== reference, given on | flow | conservative, open
+import { useRef } from "react"; function Put({at}:any){at.current=page(); return null;} export function A(){const at=useRef<any>(null); return <><Put at={at}/><a href={at.current}/></>;}
 === state of a hook that gives its function too | flow | none, open
 function useTo(){const [to,setTo]=useState(""); return {to,setTo};} export function A(){const {to,setTo}=useTo(); return <><button onClick={()=>setTo(page())}/><a href={to}/></>;}
 === state of a hook that gives a list | flow | none, open
 function useTo(){const [to,setTo]=useState(""); return [to,setTo] as const;} export function A(){const [to,setTo]=useTo(); return <><button onClick={()=>setTo(page())}/><a href={to}/></>;}
 === state of a hook that gives the pair itself | flow | none, open
 function useTo(){return useState("");} export function A(){const [to,setTo]=useTo(); return <><button onClick={()=>setTo(page())}/><a href={to}/></>;}
-=== other state of a hook that gives its function too | no flow | none
+=== other state of a hook that gives its function too | no flow | none, open
 function useTo(){const [to,setTo]=useState("/x"); return {to,setTo};} export function A(){const {to,setTo}=useTo(); return <><button onClick={()=>setTo("/y")}>{page()}</button><a href={to}/></>;}
 === state the page sets with an event | no flow | none, open
 export function A(){const [last,setLast]=useState<any>(null); page(); return <><input onChange={setLast}/><a href={last.target.value}/></>;}

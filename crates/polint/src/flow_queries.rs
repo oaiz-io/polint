@@ -6,9 +6,7 @@ mod go_tests;
 #[cfg(all(test, feature = "lang-typescript"))]
 mod tests;
 
-use std::collections::BTreeMap;
-#[cfg(feature = "lang-typescript")]
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use crate::analysis_neutral::taint::ir::{FlowProgram, FnId, Pos, ValueKinds};

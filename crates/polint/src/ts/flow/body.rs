@@ -109,8 +109,9 @@ struct File<'a, 'db> {
     /// their only value.
     imports: HashMap<&'a str, Import<'db>>,
     required: HashMap<&'a str, (Module<'db>, &'a str)>,
-    /// The variables that hold the function a `useState` gives and nothing else.
-    setters: HashSet<(usize, &'a str)>,
+    /// The variables that hold the function a `useState` gives and nothing else, each
+    /// with that call.
+    setters: HashMap<(usize, &'a str), CallSiteId>,
     /// Each call's callee and arguments.
     calls: HashMap<CallSiteId, (&'a MirValue, &'a [PlaceId])>,
     /// Global names the file assigns, which then may not be the platform's.
@@ -219,7 +220,7 @@ impl<'a, 'db> File<'a, 'db> {
             shared: HashSet::new(),
             imports: HashMap::new(),
             required: HashMap::new(),
-            setters: HashSet::new(),
+            setters: HashMap::new(),
             calls: HashMap::new(),
             replaced: HashSet::new(),
             parameters: vec![BTreeMap::new(); bodies.len()],
@@ -382,8 +383,8 @@ impl<'a, 'db> File<'a, 'db> {
     }
 
     /// The variables of `const [value, set] = useState()` that hold `set`.
-    fn state_setters(&self) -> HashSet<(usize, &'a str)> {
-        let mut written: HashMap<(usize, &'a str), bool> = HashMap::new();
+    fn state_setters(&self) -> HashMap<(usize, &'a str), CallSiteId> {
+        let mut written: HashMap<(usize, &'a str), Option<CallSiteId>> = HashMap::new();
         let second = format!("{YIELDED}1");
         for operation in &self.mir.output.operations {
             let (MirOperationKind::Assign { place, value, .. }
@@ -400,34 +401,39 @@ impl<'a, 'db> File<'a, 'db> {
                 continue;
             }
             let body = operation.body.0 as usize;
-            let sets = matches!(value, MirValue::Place(value) if {
-                let value = self.places[value];
-                matches!(value.projections.as_slice(),
-                    [PlaceProjection::IndexUnknown { evidence }] if *evidence == second)
-                    && self.is_state(body, &value.root)
-            });
+            let state = match value {
+                MirValue::Place(value) => {
+                    let value = self.places[value];
+                    let gives = matches!(value.projections.as_slice(),
+                        [PlaceProjection::IndexUnknown { evidence }] if *evidence == second);
+                    self.state_call(body, &value.root).filter(|_| gives)
+                }
+                _ => None,
+            };
             let first = !written.contains_key(&(body, name));
-            written.insert((body, name), first && sets);
+            written.insert((body, name), state.filter(|_| first));
         }
-        written.retain(|(body, name), sets| {
-            *sets && !self.shared.contains(&(*body, name.to_string()))
-        });
-        written.into_keys().collect()
+        let only = written
+            .into_iter()
+            .filter_map(|(at, state)| Some((at, state?)));
+        only.filter(|((body, name), _)| !self.shared.contains(&(*body, name.to_string())))
+            .collect()
     }
 
-    /// Whether a place is what a call of `useState` gives.
-    fn is_state(&self, body: usize, root: &PlaceRoot) -> bool {
+    /// The call of `useState` that gives a place.
+    fn state_call(&self, body: usize, root: &PlaceRoot) -> Option<CallSiteId> {
         let PlaceRoot::CallReturn { call } = root else {
-            return false;
+            return None;
         };
-        let Some((MirValue::Place(callee), _)) = self.calls.get(call) else {
-            return false;
+        let (MirValue::Place(callee), _) = self.calls.get(call)? else {
+            return None;
         };
         let external = self.external(body, self.places[callee]);
         let model = external
             .filter(|it| it.certain)
             .and_then(|it| app_value(&it.name));
-        model.is_some_and(|model| matches!(model.operation, Some(Operation::State)))
+        let state = |model: &Method| matches!(model.operation, Some(Operation::State));
+        model.is_some_and(state).then_some(*call)
     }
 
     /// The module a `require` or `import()` call loads.
@@ -899,6 +905,10 @@ struct Body<'l, 'db, 'a> {
     lists: HashMap<Slot, usize>,
     /// Writes of an element to any position of a list, each with the list.
     anywhere: Vec<(Slot, u32)>,
+    /// The call that is translated, and the writes of an unknown value to the states
+    /// calls give.
+    site: Option<CallSiteId>,
+    states: Vec<(CallSiteId, u32)>,
     created: Vec<Created>,
     bindings: Vec<(Slot, Sym)>,
     /// Writes to the prototype every object of a class reads from.
@@ -975,6 +985,8 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             tags: Vec::new(),
             lists: HashMap::new(),
             anywhere: Vec::new(),
+            site: None,
+            states: Vec::new(),
             created: Vec::new(),
             bindings: Vec::new(),
             prototypes: BTreeSet::new(),
@@ -1215,6 +1227,9 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         let anywhere = self.anywhere.into_iter();
         let anywhere = anywhere.map(|(list, stmt)| (id, list, stmt));
         self.lowering.anywhere.extend(anywhere);
+        let states = self.states.into_iter();
+        let states = states.map(|(call, stmt)| (id, call, stmt));
+        self.lowering.states.extend(states);
         let others = self.others.into_iter();
         let others = others.map(|(function, other)| (id, function, other));
         self.lowering.others.extend(others);
@@ -1710,6 +1725,45 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
 
     /// What a place holds up to its first `count` projections.
     fn read_part(&mut self, place: &PlaceFact, count: usize) -> Operand {
+        self.use_setter(place, &place.projections[..count]);
+        self.part_of(place, count)
+    }
+
+    /// Whoever has the function that sets a state can call it with any value. So a
+    /// state is only what the program shows when each read of that function is to call
+    /// it, which goes by [`Self::part_of`]. Every other read comes here.
+    fn use_setter(&mut self, place: &PlaceFact, projections: &[PlaceProjection]) {
+        let setters = &self.file.setters;
+        let at = |at: &str| match projections.first() {
+            Some(PlaceProjection::IndexUnknown { evidence }) => {
+                evidence.strip_prefix(YIELDED) == Some(at)
+            }
+            Some(PlaceProjection::IndexKnown(known)) => known == at && at == "0",
+            _ => false,
+        };
+        let state = match &place.root {
+            PlaceRoot::CallReturn { call } => {
+                let kept = at("0") || (at("1") && setters.values().any(|state| state == call));
+                (!kept).then_some(*call)
+            }
+            root => {
+                let own = declared_name(root).map(|(_, name)| (self.at, name));
+                let owner = match root {
+                    PlaceRoot::Unknown { evidence: name } | PlaceRoot::Global { name, .. } => {
+                        match self.file.binding(self.at, name) {
+                            Binding::Declared(owner) => Some((owner, name.as_str())),
+                            _ => None,
+                        }
+                    }
+                    _ => own,
+                };
+                owner.and_then(|name| setters.get(&name).copied())
+            }
+        };
+        self.lowering.used_states.extend(state);
+    }
+
+    fn part_of(&mut self, place: &PlaceFact, count: usize) -> Operand {
         let mut projections = &place.projections[..count];
         if count > 0
             && let Some(member) = self.namespace_member(place)
@@ -2004,12 +2058,6 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         // The page calls a function it gets, and changes an object.
         if let Some(shape) = self.out.unsure.calls.get_mut(&stmt) {
             shape.kept = true;
-        }
-        if plain && name.starts_with("on") && !self.is_function(value) {
-            // `<input onChange={setText}/>`: the page gives the state an event.
-            let state = Step::Field(self.lowering.program.symbol(STATE));
-            let event = self.outside();
-            self.put(value, vec![Step::Deref, state], event);
         }
         if plain && name == "ref" {
             self.open_call(None, &format!("{}=", external.name), vec![NOTHING, value]);
@@ -2310,7 +2358,8 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             self.put(args[0], vec![Step::Deref, Step::Property], moved);
         }
         let numbered = self.platform_arguments(&args, spread);
-        let sets = place.is_some_and(|place| self.set_state(&mut targets, place, &args));
+        self.site = Some(site);
+        let sets = place.is_some_and(|place| self.set_state(&mut targets, place, &numbered));
         let (applied, translated) = if sets {
             targets.open |= std::mem::take(&mut targets.unresolved);
             (true, !targets.open)
@@ -2354,7 +2403,12 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             targets.open = true;
         }
         let called = if targets.open && external.is_none() {
-            place.and_then(|place| self.read_part(place, place.projections.len()).slot())
+            let count = place.map_or(0, |place| place.projections.len());
+            let called = place.map(|place| match sets {
+                true => self.part_of(place, count),
+                false => self.read_part(place, count),
+            });
+            called.and_then(|called| called.slot())
         } else {
             None
         };
@@ -2704,6 +2758,10 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
     fn state(&mut self, callbacks: &[&str], args: &[Operand], dst: Slot) {
         let value = Step::Field(self.lowering.program.symbol(STATE));
         let state = Operand::Slot(self.array());
+        let given = self.outside();
+        self.put(state, vec![Step::Deref, value], given);
+        let stmt = self.out.stmts.len() as u32 - 1;
+        self.states.extend(self.site.map(|call| (call, stmt)));
         let first = args.get(1).copied().unwrap_or(NOTHING);
         if callbacks.is_empty() || !self.is_function(first) {
             self.put(state, vec![Step::Deref, value], first);
@@ -2752,17 +2810,20 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         // Such a variable holds nothing else, whatever the call graph leaves open.
         if let Some(name) = called_as(place).filter(|_| place.projections.is_empty())
             && let Binding::Declared(owner) = self.file.binding(self.at, &name)
-            && self.file.setters.contains(&(owner, name.as_str()))
+            && self.file.setters.contains_key(&(owner, name.as_str()))
         {
             (targets.open, targets.unresolved) = (false, false);
         }
         let value = Step::Field(self.lowering.program.symbol(STATE));
-        let state = self.read_part(place, place.projections.len());
+        let state = self.part_of(place, place.projections.len());
         let given = args.get(1).copied().unwrap_or(NOTHING);
         if !self.is_function(given) {
             self.put(state, vec![Step::Deref, value], given);
         } else if targets.callbacks.is_empty() {
-            targets.open = true; // It is not known what the function makes.
+            // It is not known what the function makes.
+            targets.open = true;
+            let made = self.outside();
+            self.put(state, vec![Step::Deref, value], made);
         }
         for (update, _) in std::mem::take(&mut targets.callbacks) {
             let (before, after) = (self.held_state(state), self.slot());
