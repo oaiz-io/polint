@@ -678,8 +678,8 @@ pub(crate) fn write_repo_file_atomic(
     write_repo_file_atomic_impl(root, relative_path, contents, false, None).map(|_| ())
 }
 
-#[cfg(all(test, unix))]
-fn write_repo_file_atomic_noclobber(
+/// Writes a file only if there is none, on every platform.
+pub(crate) fn write_repo_file_atomic_noclobber(
     root: &Path,
     relative_path: impl AsRef<Path>,
     contents: impl AsRef<[u8]>,

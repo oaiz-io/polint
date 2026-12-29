@@ -25,6 +25,8 @@ const MAX_FILES: usize = 256;
 pub(crate) const CALL_TEXT_MAX_CHARS: usize = 200;
 const EVIDENCE_MAX_CHARS: usize = 2_000;
 const NAME_MAX_CHARS: usize = 1_024;
+/// The most characters of an input that a message about it repeats.
+const SHOWN: usize = 200;
 
 /// One corrections file: what one run or one review says about one version of
 /// one package.
@@ -183,14 +185,14 @@ impl CorrectionsFile {
             version: u64,
         }
         let Version { version } = crate::bounded_json::from_slice(bytes, FILE_MAX_BYTES)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| printable(&error.to_string(), 2 * SHOWN))?;
         if version > u64::from(FORMAT_VERSION) {
             return Err(format!(
                 "format version {version} was made by a newer polint; this one reads version {FORMAT_VERSION}"
             ));
         }
         let file: Self = crate::bounded_json::from_slice(bytes, FILE_MAX_BYTES)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| printable(&error.to_string(), 2 * SHOWN))?;
         file.check()?;
         Ok(file)
     }
@@ -243,7 +245,9 @@ impl CorrectionsFile {
         {
             return Err(format!(
                 "the edge at {}:{} to {} is both added and rejected",
-                edge.call.within.file, edge.call.line, edge.target.function
+                printable(&edge.call.within.file, SHOWN),
+                edge.call.line,
+                printable(&edge.target.function, SHOWN)
             ));
         }
         Ok(())
@@ -388,7 +392,10 @@ pub(crate) fn check_package_path(path: &str) -> Result<(), String> {
     if inside {
         Ok(())
     } else {
-        Err(format!("`{path}` is not a path inside the package"))
+        Err(format!(
+            "`{}` is not a path inside the package",
+            printable(path, SHOWN)
+        ))
     }
 }
 
@@ -412,7 +419,10 @@ pub(crate) fn check_package_name(name: &str) -> Result<(), String> {
     if valid {
         Ok(())
     } else {
-        Err(format!("`{name}` is not a package name"))
+        Err(format!(
+            "`{}` is not a package name",
+            printable(name, SHOWN)
+        ))
     }
 }
 
@@ -425,7 +435,10 @@ pub(crate) fn check_package_version(version: &str) -> Result<(), String> {
     if valid {
         Ok(())
     } else {
-        Err(format!("`{version}` is not a package version"))
+        Err(format!(
+            "`{}` is not a package version",
+            printable(version, SHOWN)
+        ))
     }
 }
 
@@ -437,7 +450,10 @@ fn check_sha256(hash: &str) -> Result<(), String> {
     if valid {
         Ok(())
     } else {
-        Err(format!("`{hash}` is not a SHA-256 hash"))
+        Err(format!(
+            "`{}` is not a SHA-256 hash",
+            printable(hash, SHOWN)
+        ))
     }
 }
 

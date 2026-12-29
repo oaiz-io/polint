@@ -51,6 +51,10 @@ image: the message gives the `docker pull` command to run once.
   limited to 64 MB.
 - When something fails, polint removes the container and writes no file.
 
+Recording was tried on Linux with a Docker daemon that runs as root. Windows,
+macOS and rootless Docker were not tried. If the container cannot read the
+inputs there, the run fails and writes nothing.
+
 polint trusts the Docker of your machine. It refuses a `docker` program that
 lies in the checked repository or in a `node_modules` directory, and a Docker
 that runs on another machine.

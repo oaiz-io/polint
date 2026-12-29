@@ -1,7 +1,7 @@
 //! Writes a corrections file for one installed package, from a recorded run or
 //! from a review that names calls and functions by position.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -24,6 +24,8 @@ use crate::core::Span;
 const INPUT_MAX_BYTES: u64 = 16 * 1_048_576;
 /// The most places one message lists.
 const LISTED: usize = 10;
+/// The longest line of a message.
+const LINE_MAX_CHARS: usize = 1_000;
 
 /// Why no file was written.
 #[derive(Debug)]
@@ -37,11 +39,19 @@ pub(crate) enum CreateError {
 type Result<T> = std::result::Result<T, CreateError>;
 
 fn refused(reason: impl Into<String>) -> CreateError {
-    CreateError::Refused(reason.into())
+    CreateError::Refused(safe(&reason.into()))
 }
 
 fn failed(reason: impl std::fmt::Display) -> CreateError {
-    CreateError::Failed(reason.to_string())
+    CreateError::Failed(safe(&reason.to_string()))
+}
+
+/// A message that is safe to print, whatever text of a verdict, a manifest, a
+/// package or a driver is in it. A line break in such a text is escaped where the
+/// text goes in, so those that are left separate the message's own lines.
+fn safe(message: &str) -> String {
+    let lines = message.lines().map(|line| printable(line, LINE_MAX_CHARS));
+    lines.collect::<Vec<_>>().join("\n")
 }
 
 /// One installed package, given by its directory on the command line.
@@ -219,7 +229,7 @@ pub(crate) fn from_recording(
         ));
     }
     file.added = placed.edges;
-    write(root, &file, force)?;
+    write(root, &output, &file, force)?;
     said.push_str(&format!("Created {output}\n"));
     Ok(said)
 }
@@ -256,8 +266,13 @@ pub(crate) fn from_verdicts(
 ) -> Result<String> {
     let package = Package::find(root, package)?;
     let bytes = read_input(root, verdicts, "list of verdicts")?;
-    let verdicts: Verdicts = crate::bounded_json::from_slice(&bytes, INPUT_MAX_BYTES)
-        .map_err(|error| refused(format!("the list of verdicts cannot be read: {error}")))?;
+    let verdicts: Verdicts =
+        crate::bounded_json::from_slice(&bytes, INPUT_MAX_BYTES).map_err(|error| {
+            refused(format!(
+                "the list of verdicts cannot be read: {}",
+                printable(&error.to_string(), 400)
+            ))
+        })?;
     if verdicts.package != package.label() {
         return Err(refused(format!(
             "the verdicts are for {}, but {} is installed",
@@ -285,13 +300,14 @@ pub(crate) fn from_verdicts(
         .flat_map(|(call, target)| [call.file.to_string(), target.file.to_string()])
         .collect();
     let anchors = package.anchors(&wanted)?;
+    let (calls, functions) = (Places::calls(&anchors), Places::functions(&anchors));
     let mut edges = Vec::with_capacity(positions.len());
     let mut problems = Vec::new();
     for ((call, target), verdict) in positions
         .iter()
         .zip(verdicts.added.iter().chain(&verdicts.rejected))
     {
-        match (call.call(&anchors), target.function(&anchors)) {
+        match (call.find(&calls), target.find(&functions)) {
             (Ok(call), Ok(target)) => edges.push(Edge {
                 call: anchors.describe_call(call),
                 target: anchors.describe_function(target),
@@ -302,6 +318,11 @@ pub(crate) fn from_verdicts(
         }
     }
     if !problems.is_empty() {
+        let more = problems.len().saturating_sub(LISTED);
+        problems.truncate(LISTED);
+        if more > 0 {
+            problems.push(format!("  … ({more} more)"));
+        }
         return Err(failed(format!(
             "nothing was written:\n{}",
             problems.join("\n")
@@ -315,7 +336,7 @@ pub(crate) fn from_verdicts(
         file.added.len(),
         file.rejected.len()
     );
-    write(root, &file, force)?;
+    write(root, &output, &file, force)?;
     Ok(said)
 }
 
@@ -358,64 +379,32 @@ impl<'a> Position<'a> {
         })
     }
 
-    fn call(&self, anchors: &Anchors) -> std::result::Result<usize, String> {
-        let calls = anchors.calls.iter().enumerate();
-        let in_file = calls
-            .filter(|(_, call)| anchors.path(call.caller) == self.file)
-            .map(|(at, call)| (at, &call.span));
-        self.one("call", in_file.collect())
-    }
-
-    fn function(&self, anchors: &Anchors) -> std::result::Result<usize, String> {
-        let functions = anchors.functions.iter().enumerate();
-        let in_file = functions
-            .filter(|(at, function)| {
-                function.name != TS_JS_MODULE_FUNCTION_NAME && anchors.path(*at) == self.file
-            })
-            .map(|(at, function)| (at, &function.span));
-        self.one("function", in_file.collect())
-    }
-
-    /// The one of `spans` at this position. Two calls of a chain start at the
+    /// The one of `places` at this position. Two calls of a chain start at the
     /// same column, and then only an end tells them apart.
-    fn one(&self, what: &str, spans: Vec<(usize, &Span)>) -> std::result::Result<usize, String> {
-        let points = |span: &Span| {
-            let range = span.diagnostic_range();
-            (
-                (range.start_line, range.start_col),
-                (range.end_line, range.end_col),
-            )
-        };
-        let matching = spans
+    fn find(&self, places: &Places<'_>) -> std::result::Result<usize, String> {
+        let what = places.what;
+        let starting = places.starting_at(self.file, self.start);
+        let mut matching = starting
             .iter()
-            .filter(|(_, span)| {
-                let (start, end) = points(span);
-                start == self.start && self.end.is_none_or(|wanted| wanted == end)
-            })
-            .collect::<Vec<_>>();
-        if let [(at, _)] = matching[..] {
-            return Ok(*at);
-        }
+            .filter(|(end, _)| self.end.is_none_or(|wanted| wanted == *end));
         let text = printable(self.text, 200);
-        let (problem, near) = if matching.is_empty() {
-            let line = spans
-                .iter()
-                .filter(|(_, span)| points(span).0.0 == self.start.0)
-                .collect::<Vec<_>>();
-            (format!("  {text}: no {what} starts here"), line)
-        } else {
-            (
+        let (problem, near) = match (matching.next(), matching.next()) {
+            (Some((_, at)), None) => return Ok(*at),
+            (None, _) => (
+                format!("  {text}: no {what} starts here"),
+                places.on_line(self.file, self.start.0),
+            ),
+            (Some(_), Some(_)) => (
                 format!("  {text}: more than one {what} starts here"),
-                matching,
-            )
+                starting.iter().map(|(end, _)| (self.start, *end)).collect(),
+            ),
         };
         if near.is_empty() {
             return Err(problem);
         }
         let near = near
             .iter()
-            .map(|(_, span)| {
-                let (start, end) = points(span);
+            .map(|(start, end)| {
                 format!("{}:{}:{}-{}:{}", self.file, start.0, start.1, end.0, end.1)
             })
             .collect::<Vec<_>>();
@@ -423,6 +412,71 @@ impl<'a> Position<'a> {
             "{problem}; there is {}",
             list(near.iter().map(String::as_str))
         ))
+    }
+}
+
+/// A line and a column, both from 1.
+type Point = (u32, u32);
+
+/// The calls or the functions of a package by file and by where they start.
+struct Places<'a> {
+    what: &'static str,
+    /// The end and the position in [`Anchors`] of all that start at one point.
+    by_file: HashMap<&'a str, BTreeMap<Point, Vec<(Point, usize)>>>,
+}
+
+impl<'a> Places<'a> {
+    fn calls(anchors: &'a Anchors) -> Self {
+        let calls = anchors.calls.iter().enumerate();
+        Self::new(
+            "call",
+            calls.map(|(at, call)| (at, anchors.path(call.caller), &call.span)),
+        )
+    }
+
+    fn functions(anchors: &'a Anchors) -> Self {
+        let functions = anchors.functions.iter().enumerate();
+        Self::new(
+            "function",
+            functions
+                .filter(|(_, function)| function.name != TS_JS_MODULE_FUNCTION_NAME)
+                .map(|(at, function)| (at, anchors.path(at), &function.span)),
+        )
+    }
+
+    fn new(what: &'static str, spans: impl Iterator<Item = (usize, &'a str, &'a Span)>) -> Self {
+        let mut by_file = HashMap::<_, BTreeMap<_, Vec<_>>>::new();
+        for (at, file, span) in spans {
+            let range = span.diagnostic_range();
+            by_file
+                .entry(file)
+                .or_default()
+                .entry((range.start_line, range.start_col))
+                .or_default()
+                .push(((range.end_line, range.end_col), at));
+        }
+        Self { what, by_file }
+    }
+
+    fn starting_at(&self, file: &str, start: Point) -> &[(Point, usize)] {
+        self.by_file
+            .get(file)
+            .and_then(|starts| starts.get(&start))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    /// The start and the end of what starts on one line. A minified file has
+    /// everything on one, so only a few more than a message lists are given.
+    fn on_line(&self, file: &str, line: u32) -> Vec<(Point, Point)> {
+        let Some(starts) = self.by_file.get(file) else {
+            return Vec::new();
+        };
+        starts
+            .range((line, 0)..=(line, u32::MAX))
+            .flat_map(|(start, ends)| ends.iter().map(|(end, _)| (*start, *end)))
+            .take(LISTED + 1)
+            .collect()
     }
 }
 
@@ -447,7 +501,7 @@ fn output_path(root: &Path, file: &CorrectionsFile, force: bool) -> Result<Strin
 }
 
 /// Writes the file only if polint can read it back.
-fn write(root: &Path, file: &CorrectionsFile, force: bool) -> Result<()> {
+fn write(root: &Path, path: &str, file: &CorrectionsFile, force: bool) -> Result<()> {
     let mut text = serde_json::to_string_pretty(file).map_err(failed)?;
     text.push('\n');
     if text.len() as u64 > FILE_MAX_BYTES {
@@ -458,9 +512,12 @@ fn write(root: &Path, file: &CorrectionsFile, force: bool) -> Result<()> {
     CorrectionsFile::parse(text.as_bytes())
         .map_err(|problem| failed(format!("nothing was written: {}", printable(&problem, 400))))?;
     // A run takes a while, and another one can have written the file since.
-    let path = output_path(root, file, force)?;
-    crate::repo_fs::write_repo_file_atomic(root, &path, text)
-        .map_err(|error| failed(format!("cannot write {path}: {error}")))
+    let written = if force {
+        crate::repo_fs::write_repo_file_atomic(root, path, text)
+    } else {
+        crate::repo_fs::write_repo_file_atomic_noclobber(root, path, text)
+    };
+    written.map_err(|error| failed(format!("cannot write {path}: {error}")))
 }
 
 fn sandbox_error(error: SandboxError) -> CreateError {

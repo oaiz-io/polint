@@ -189,3 +189,79 @@ fn a_link_to_a_workspace_package_is_refused() {
     let error = Package::find(repo.root(), Path::new("node_modules/own"));
     assert!(matches!(error, Err(CreateError::Refused(_))), "{error:?}");
 }
+
+#[test]
+fn a_message_about_bad_input_stays_on_its_line_and_is_cut() {
+    let repo = Repo::new();
+    let long = format!("../{}\n\u{1b}[31mname.js:1:1", "x".repeat(5_000));
+    let (_, problem) = reason(repo.review(&long, "index.js:2:1", false));
+    assert!(!problem.contains(['\n', '\u{1b}']), "{problem}");
+    assert!(problem.len() < 1_000, "{}", problem.len());
+
+    repo.write("verdicts.json", "{\"a\\nb\": 1}");
+    let read = from_verdicts(
+        repo.root(),
+        Path::new("node_modules/dep"),
+        Path::new("verdicts.json"),
+        false,
+    );
+    let (_, problem) = reason(read);
+    assert!(!problem.contains('\n'), "{problem}");
+}
+
+/// Another run can write the file between the first check and the write.
+#[test]
+fn a_file_that_appeared_meanwhile_is_kept() {
+    let repo = Repo::new();
+    let package = Package::find(repo.root(), Path::new("node_modules/dep")).expect("the package");
+    let file = package.file(MadeBy::Review {
+        who: "a reviewer".to_string(),
+    });
+    let path = output_path(repo.root(), &file, false).expect("no file yet");
+    repo.write(&path, "from another run");
+    assert!(write(repo.root(), &path, &file, false).is_err());
+    let kept = std::fs::read_to_string(repo.root().join(&path)).expect("the file");
+    assert_eq!(kept, "from another run");
+    write(repo.root(), &path, &file, true).expect("replaced with force");
+}
+
+#[test]
+fn a_manifest_cannot_print_control_characters() {
+    let repo = Repo::new();
+    for manifest in [
+        r#"{"name":"a\u001b[31m\nb","version":"1.0.0"}"#,
+        r#"{"name":"dep","version":"1\u001b]0;title\u0007\n"}"#,
+    ] {
+        repo.write("node_modules/dep/package.json", manifest);
+        let (refused, problem) = reason(repo.review("index.js:5:53", "index.js:2:1", false));
+        assert!(
+            refused && !problem.contains(char::is_control),
+            "{problem:?}"
+        );
+    }
+}
+
+#[test]
+fn many_bad_positions_are_counted_and_not_all_listed() {
+    let repo = Repo::new();
+    let bad = (0..25)
+        .map(|line| serde_json::json!({ "call": format!("index.js:{}:1", line + 100), "target": "index.js:2:1", "evidence": "Read it." }))
+        .collect::<Vec<_>>();
+    repo.write(
+        "verdicts.json",
+        &serde_json::json!({ "package": "dep@1.0.0", "who": "a reviewer", "added": bad })
+            .to_string(),
+    );
+    let (_, problem) = reason(from_verdicts(
+        repo.root(),
+        Path::new("node_modules/dep"),
+        Path::new("verdicts.json"),
+        false,
+    ));
+    assert_eq!(
+        problem.matches("no call starts here").count(),
+        10,
+        "{problem}"
+    );
+    assert!(problem.ends_with("(15 more)"), "{problem}");
+}
