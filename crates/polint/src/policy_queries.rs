@@ -457,7 +457,7 @@ fn forbidden_reachable_calls(
                     }
                 }
 
-                if traversable_status(edge.status)
+                if traversable(edge)
                     && let Some(target_function) = edge.target_function
                     && visited.insert(target_function)
                 {
@@ -3651,7 +3651,9 @@ fn call_edge_match_candidates(
         semantic.extend(typed_go_callee_names(db, function));
     }
     let mut syntax = Vec::new();
-    if let Some(site) = site_by_id.get(&edge.site) {
+    if let Some(site) = site_by_id.get(&edge.site)
+        && !edge.hides_written_name()
+    {
         syntax.push(call_site_label(site));
     }
     semantic.sort();
@@ -3807,14 +3809,19 @@ impl PolicyViolationExt for PolicyViolation {
     }
 }
 
-fn traversable_status(status: CallTargetStatus) -> bool {
-    matches!(status, CallTargetStatus::Resolved)
+/// Whether a walk goes on from the target of this edge. An edge a correction
+/// adds is one the call may take, so a walk that accepts its precision does.
+fn traversable(edge: &RefinedCallEdgeFact) -> bool {
+    match edge.status {
+        CallTargetStatus::Resolved => true,
+        CallTargetStatus::Ambiguous => edge.correction().is_some(),
+        _ => false,
+    }
 }
 
 fn edge_is_query_candidate(edge: &RefinedCallEdgeFact, query: &ReachQuery) -> bool {
     confidence_meets(edge.confidence, query.minimum_confidence)
-        && (precision_meets(edge.precision, query.minimum_precision)
-            || !traversable_status(edge.status))
+        && (precision_meets(edge.precision, query.minimum_precision) || !traversable(edge))
 }
 
 fn policy_status_from_call_status_and_precision(

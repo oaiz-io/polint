@@ -10,7 +10,7 @@ fs.mkdirSync("node_modules");
 for (const name of fs.readdirSync("/modules/node_modules")) {
   fs.symlinkSync(`/modules/node_modules/${name}`, `node_modules/${name}`);
 }
-await import("../recorder.mjs");
+await import("/recorder/recorder.mjs");
 
 const config = fs.existsSync("vitest.config.ts") ? "vitest.config.ts" : "vite.config.ts";
 fs.writeFileSync("bench.config.mjs", `
@@ -28,7 +28,7 @@ export default async (env) => {
 // the collector can reject missing workers, including suites with no calls.
 fs.writeFileSync("bench.setup.mjs", `
 import { afterAll } from "vitest";
-import { writeCalls } from "/bench/observed/recorder.mjs";
+import { writeCalls } from "/recorder/recorder.mjs";
 afterAll(() => writeCalls());
 `);
 execFileSync(process.execPath, [

@@ -84,10 +84,11 @@ def record_once(inputs: dict, app: dict, modules: Path) -> dict:
             "-e", f"BENCH_FILES={json.dumps(files)}",
             "-v", f"{bench.require_fetched(app)}:/input:ro",
             "-v", f"{modules}:/modules:ro", "-v", f"{bench.recorder_tool(inputs, 'parser')}:/parser:ro",
-            "-v", f"{bench.OBSERVED}:/bench/observed:ro", "-v", f"{scratch}:/out",
+            "-v", f"{bench.OBSERVED}:/bench/observed:ro", "-v", f"{bench.RECORDER}:/recorder:ro",
+            "-v", f"{scratch}:/out",
             inputs["sandbox"]["image"], "node", "/bench/observed/apps/vitest.mjs",
         ]
-        subprocess.run(argv, check=True, timeout=bench.RECORD_TIMEOUT_S)
+        bench.run_container(argv, bench.RECORD_TIMEOUT_S, check=True)
         observed = combine(Path(scratch), inputs["sandbox"]["node_version"])
         return {"source_sha256": app["sha256"], **observed}
 

@@ -1,0 +1,235 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/oaiz-io/polint/main/docs/schemas/polint-corrections-status-v1.json",
+  "title": "polint corrections status v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "schema",
+    "problem",
+    "files"
+  ],
+  "properties": {
+    "version": {
+      "type": "integer",
+      "const": 1
+    },
+    "schema": {
+      "type": "string",
+      "const": "https://raw.githubusercontent.com/oaiz-io/polint/main/docs/schemas/polint-corrections-status-v1.json"
+    },
+    "problem": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Why no correction is used at all."
+    },
+    "files": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "file",
+          "problem",
+          "made_by",
+          "package",
+          "installs"
+        ],
+        "properties": {
+          "file": {
+            "type": "string"
+          },
+          "problem": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why this file is not used."
+          },
+          "made_by": {
+            "enum": [
+              "recording",
+              "review",
+              null
+            ]
+          },
+          "package": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "name",
+                  "version"
+                ],
+                "properties": {
+                  "name": {
+                    "type": "string"
+                  },
+                  "version": {
+                    "type": "string"
+                  }
+                }
+              }
+            ]
+          },
+          "installs": {
+            "type": "array",
+            "description": "The installed copies this check analysed. Empty when the package is not in this check.",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "root",
+                "version",
+                "digest_matches",
+                "carried",
+                "added",
+                "rejected",
+                "not_in_this_check",
+                "edges"
+              ],
+              "properties": {
+                "root": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": "string"
+                },
+                "digest_matches": {
+                  "type": "boolean"
+                },
+                "carried": {
+                  "type": "boolean",
+                  "description": "The file was made for another version or for other sources."
+                },
+                "added": {
+                  "$ref": "#/$defs/counts"
+                },
+                "rejected": {
+                  "$ref": "#/$defs/counts"
+                },
+                "not_in_this_check": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Edges in files that the check did not analyse. They are not in `edges`."
+                },
+                "edges": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "kind",
+                      "index",
+                      "state",
+                      "reason",
+                      "engine_precision",
+                      "call",
+                      "target"
+                    ],
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "added",
+                          "rejected"
+                        ]
+                      },
+                      "index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Position in the file's list of that kind."
+                      },
+                      "state": {
+                        "enum": [
+                          "applied",
+                          "already_found",
+                          "out_of_date"
+                        ]
+                      },
+                      "reason": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      },
+                      "engine_precision": {
+                        "enum": [
+                          "exact",
+                          "setup_aware",
+                          "conservative",
+                          "heuristic",
+                          null
+                        ],
+                        "description": "What the engine claims for this edge by itself."
+                      },
+                      "call": {
+                        "$ref": "#/$defs/place"
+                      },
+                      "target": {
+                        "$ref": "#/$defs/place"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "applied",
+        "already_found",
+        "out_of_date"
+      ],
+      "properties": {
+        "applied": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "already_found": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "out_of_date": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    },
+    "place": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "file",
+        "line",
+        "text"
+      ],
+      "properties": {
+        "file": {
+          "type": "string"
+        },
+        "line": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "text": {
+          "type": "string",
+          "description": "The call expression, or the name of the target."
+        }
+      }
+    }
+  }
+}

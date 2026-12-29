@@ -23,7 +23,7 @@ use serde::de::{self, DeserializeOwned, Visitor};
 use super::SNAPSHOT_PROTOCOL_VERSION;
 
 /// The protocol version the pins below were taken at.
-const PINNED_PROTOCOL_VERSION: u32 = 4;
+const PINNED_PROTOCOL_VERSION: u32 = 5;
 
 const WIRE_FORMAT_CHANGED: &str =
     "the snapshot wire format changed; bump SNAPSHOT_PROTOCOL_VERSION and update this pin";
@@ -193,6 +193,7 @@ mod sections {
         GoSemanticParamFact, GoSemanticParamId, GoSemanticRouteFact, GoSemanticRouteId,
         GoSemanticRouteServeFact, GoSemanticRouteServeId,
     };
+    use crate::core::view_index::CallGraphCorrections;
     use crate::core::{
         AnalysisDb, BranchId, BranchObligation, CapabilityCompleteness,
         CapabilityCompletenessStatus, CapabilitySupport, CapabilitySupportStatus,
@@ -211,8 +212,9 @@ mod sections {
     use crate::path_context::PathContextIndex;
     use crate::sdk::facts::{CallEdgeAlgorithm, CallEdgePrecision};
     use crate::snapshot_protocol::{
-        SEC_CALL_GRAPH, SEC_IMPORTS, SEC_STABLE_KEYS, SnapshotCallEdge, SnapshotFactSelection,
-        SnapshotHeader, WireRuleOptions, WireTomlValue, snapshot_layout, write_snapshot_to_writer,
+        SEC_CALL_GRAPH, SEC_CALL_GRAPH_CORRECTIONS, SEC_IMPORTS, SEC_STABLE_KEYS, SnapshotCallEdge,
+        SnapshotFactSelection, SnapshotHeader, WireRuleOptions, WireTomlValue, snapshot_layout,
+        write_snapshot_to_writer,
     };
 
     /// The hash of each section's payload and of the header, by name.
@@ -243,7 +245,7 @@ mod sections {
         ("SEC_STRING_LITERALS", "759b67cbda1255dd9509f658edc67f6f"),
         ("SEC_JSX_ATTRIBUTES", "d3cb572afb0eab8e8d1989fe4438eaa6"),
         ("SEC_COVERAGE", "29a34daa837088c2f9c2c5e184fd8f44"),
-        ("SEC_CALL_GRAPH", "9641bac6dd1b286a12da0350190984f9"),
+        ("SEC_CALL_GRAPH", "10e88f34e7b6106d42a4e2207411c7a1"),
         ("SEC_GO_SEM_FUNCTIONS", "6a7cda26fad49e1ccc640bf0daf7c593"),
         ("SEC_GO_SEM_PARAMS", "0f3f0164cc21457756758810743e6713"),
         ("SEC_GO_SEM_FIELDS", "22a2219e7a389092a1c6b18ce3000b06"),
@@ -257,6 +259,10 @@ mod sections {
         (
             "SEC_GO_SEM_ROUTE_SERVES",
             "b2534d41f383fd7cddc4a945653a5de9",
+        ),
+        (
+            "SEC_CALL_GRAPH_CORRECTIONS",
+            "75fad2c59386c3f778e8ce8bef1310c9",
         ),
         ("SEC_SOURCE_BLOB", "bfe50ffb887ab5d0074c9a03ad750b0f"),
     ];
@@ -1238,6 +1244,8 @@ mod sections {
             CallEdgeAlgorithm::PointsTo,
             CallEdgeAlgorithm::Summary,
             CallEdgeAlgorithm::Model,
+            CallEdgeAlgorithm::Recorded,
+            CallEdgeAlgorithm::Reviewed,
         ]);
         let edges: Vec<SnapshotCallEdge> = (0..rows(&[precisions.len(), algorithms.len()]))
             .map(|i| SnapshotCallEdge {
@@ -1263,13 +1271,18 @@ mod sections {
         let written: BTreeSet<u8> = sections.iter().map(|(id, _)| *id).collect();
         let unwritten: Vec<&str> = declared
             .iter()
-            .filter(|(id, _)| !written.contains(id))
+            .filter(|(id, _)| !written.contains(id) && **id != SEC_CALL_GRAPH_CORRECTIONS)
             .map(|(_, name)| *name)
             .collect();
         assert!(
             unwritten.is_empty(),
             "the fixture writes no {unwritten:?} section: fill the facts it carries so its encoding is pinned"
         );
+        // Only a corrected call graph has this section, and the fixture has no
+        // call graph.
+        let corrections = CallGraphCorrections::for_test(call_edges());
+        let corrections = crate::bin_codec::fast_to_vec_with_capacity(&corrections, 1024)
+            .expect("encode corrections");
         sections
             .iter()
             .map(|(id, payload)| {
@@ -1299,6 +1312,7 @@ mod sections {
                 };
                 (format!("SEC_{name}"), payload)
             })
+            .chain([("SEC_CALL_GRAPH_CORRECTIONS".to_string(), corrections)])
             .collect()
     }
 
@@ -1395,8 +1409,8 @@ mod messages {
         ("engine/Violations", "f005e96d660282529bc762e98ae139ad"),
         ("engine/Outcomes", "fa410b286cfa15a308009623d2246a86"),
         ("engine/Flows", "d50734ea4bb15ca9acdabeeeaedec9b0"),
-        ("host-info/Embedded", "bcb381deea9f723f2c24c253a25830ea"),
-        ("host-info/ThinSdk", "56e51597f24e065fda763da12e40b626"),
+        ("host-info/Embedded", "1080226d00b8dd165784c9643ca96040"),
+        ("host-info/ThinSdk", "7486ba47a5741efefa873288ae31983a"),
     ];
 
     fn evidence() -> StructuredEvidenceV1 {

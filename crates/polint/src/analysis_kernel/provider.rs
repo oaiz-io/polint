@@ -1029,14 +1029,43 @@ impl Provider for RefinedCallsProvider {
                 ctx.dependency_digest("polint.extensions"),
                 ctx.dependency_digest("polint.solver"),
             );
-        ProviderRunResult {
+        let mut result = ProviderRunResult {
             counts: Default::default(),
             diagnostics: derivation.diagnostics,
             cache_stats: derivation.cache_stats,
             output_digest: derivation.output_digest,
             execution: derivation.execution,
+        };
+        if matches!(result.execution, ProviderExecution::Succeeded) {
+            apply_corrections(&mut ctx, &mut result);
         }
+        result
     }
+}
+
+/// Joins the repository's corrections to the engine's finished call rows.
+fn apply_corrections(ctx: &mut CtxHandle<'_>, result: &mut ProviderRunResult) {
+    if let Err(error) = crate::corrections::apply(ctx.db, &ctx.loaded.root) {
+        result.diagnostics.push(Diagnostic::error(
+            "polint/internal",
+            "<workspace>",
+            TextRange::point(1, 1),
+            format!("the corrected call rows are not valid: {error}"),
+        ));
+        return;
+    }
+    let Some(report) = ctx.db.corrections_report() else {
+        return;
+    };
+    result.diagnostics.extend(report.diagnostics());
+    let inputs = report.inputs();
+    let inputs = inputs.iter().map(String::as_str).collect::<Vec<_>>();
+    result.output_digest = result.output_digest.take().map(|digest| {
+        let engine = digest.to_string();
+        let mut parts = vec![engine.as_str()];
+        parts.extend(inputs);
+        Digest::from_parts(digest.kind, "call-corrections", &parts)
+    });
 }
 
 pub(crate) struct DataFlowProvider;
@@ -1500,7 +1529,9 @@ pub(crate) fn providers_enabled_by_demand(
 /// and capture pre-projection value flows, stopping before `polint.solver` and
 /// downstream refinement providers so export performs one standalone solve.
 #[cfg(feature = "lang-typescript")]
-pub(crate) fn providers_enabled_for_isolated_ts_package_build() -> BTreeSet<&'static str> {
+pub(crate) fn providers_enabled_for_isolated_ts_package_build(
+    last: &'static str,
+) -> BTreeSet<&'static str> {
     let call_graph_plan = AnalysisPlan::from_capability_names(&["call_graph"]);
     let call_graph_enabled = providers_enabled_by_demand(&call_graph_plan.active_demand());
     let mut enabled = BTreeSet::new();
@@ -1508,7 +1539,7 @@ pub(crate) fn providers_enabled_for_isolated_ts_package_build() -> BTreeSet<&'st
         if provider_id != "polint.ts.types" && call_graph_enabled.contains(provider_id) {
             enabled.insert(provider_id);
         }
-        if provider_id == "polint.semantic_graph" {
+        if provider_id == last {
             break;
         }
     }

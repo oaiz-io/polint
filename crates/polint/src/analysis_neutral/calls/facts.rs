@@ -144,6 +144,10 @@ pub enum CallAlgorithm {
     FrameworkModel,
     RepoModel,
     Unsupported,
+    /// A recorded run saw the call.
+    Recorded,
+    /// A review added the edge or rejected one.
+    Reviewed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -185,6 +189,9 @@ pub enum UnresolvedCallReason {
     Inflow(Inflow),
     UnknownCallee,
     Unknown,
+    /// A correction changed what the call reaches, so the engine's answer is
+    /// not the whole one.
+    Corrected,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

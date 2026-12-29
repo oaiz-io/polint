@@ -5,7 +5,6 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::view_index::IndexedCallEdge;
 use crate::core::{AnalysisDb, FileId, FunctionId, Span, SymbolId};
 
 /// Call-graph fact view. Requesting this view maps to the `call_graph`
@@ -99,6 +98,10 @@ pub enum CallEdgeAlgorithm {
     Summary,
     /// A package or framework model states the callee.
     Model,
+    /// A recorded run saw the call. The edge comes from a corrections file.
+    Recorded,
+    /// A review found the edge. It comes from a corrections file.
+    Reviewed,
 }
 
 /// One call edge.
@@ -117,6 +120,9 @@ pub struct CallGraphEdge<'a> {
     pub precision: CallEdgePrecision,
     /// How the edge was resolved.
     pub algorithm: CallEdgeAlgorithm,
+    /// The corrections file the edge comes from, relative to the repository
+    /// root, or none for an edge the engine found.
+    pub correction: Option<&'a str>,
 }
 
 /// Bounds and filters for a reachability or path query.
@@ -221,6 +227,30 @@ impl<'a> CallGraph<'a> {
             .map(move |edge| edge_at(db, u32::try_from(edge).expect("fewer than 2^32 call edges")))
     }
 
+    /// The engine's own call edges, in deterministic order: what
+    /// [`edges`](Self::edges) gives in a repository without corrections.
+    ///
+    /// Every other method gives the corrected call graph. An edge that is only
+    /// here was rejected, and one that is only there was added.
+    pub fn engine_edges(self) -> impl Iterator<Item = CallGraphEdge<'a>> + 'a {
+        let db = self.db;
+        let count = db.call_graph_index().len();
+        db.call_graph_corrections()
+            .engine_edges(count)
+            .map(move |edge| match edge {
+                Ok(position) => edge_at(db, position),
+                Err(edge) => CallGraphEdge {
+                    caller: edge.caller,
+                    callee: callee(edge.function, edge.symbol, &edge.label),
+                    file: edge.file,
+                    span: &edge.span,
+                    precision: edge.precision,
+                    algorithm: edge.algorithm,
+                    correction: None,
+                },
+            })
+    }
+
     /// The functions and external callees reachable from `root` within `walk`,
     /// breadth first, so every recorded path is a shortest one.
     pub fn reachable(self, root: FunctionId, walk: CallGraphWalk) -> CallGraphReach<'a> {
@@ -323,24 +353,29 @@ impl<'a> CallGraph<'a> {
     }
 }
 
-fn edge_at(db: &AnalysisDb, edge: u32) -> CallGraphEdge<'_> {
-    let edge = db.call_graph_index().edge(db, edge);
+fn edge_at(db: &AnalysisDb, position: u32) -> CallGraphEdge<'_> {
+    let edge = db.call_graph_index().edge(db, position);
     CallGraphEdge {
         caller: edge.caller,
-        callee: callee(&edge),
+        callee: callee(edge.function, edge.symbol, edge.label),
         file: edge.file,
         span: edge.span,
         precision: edge.sdk_precision(),
         algorithm: edge.sdk_algorithm(),
+        correction: db.call_graph_corrections().file(position),
     }
 }
 
-fn callee<'a>(edge: &IndexedCallEdge<'a>) -> CallGraphCallee<'a> {
-    if let Some(function) = edge.function {
+fn callee(
+    function: Option<FunctionId>,
+    symbol: Option<SymbolId>,
+    label: &str,
+) -> CallGraphCallee<'_> {
+    if let Some(function) = function {
         return CallGraphCallee::Function(function);
     }
-    if let Some(symbol) = edge.symbol {
+    if let Some(symbol) = symbol {
         return CallGraphCallee::Symbol(symbol);
     }
-    CallGraphCallee::External(edge.label)
+    CallGraphCallee::External(label)
 }

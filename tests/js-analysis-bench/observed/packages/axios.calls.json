@@ -6021,20 +6021,6 @@
     },
     {
       "kind": "implicit",
-      "site": "lib/core/Axios.js@2169",
-      "syntax": "implicit",
-      "callee": "lib/core/dispatchRequest.js@2009..4217",
-      "callee_name": "dispatchRequest"
-    },
-    {
-      "kind": "implicit",
-      "site": "lib/core/Axios.js@2169",
-      "syntax": "implicit",
-      "callee": "lib/core/dispatchRequest.js@2865..3515",
-      "callee_name": "onAdapterResolution"
-    },
-    {
-      "kind": "implicit",
       "site": "lib/core/AxiosHeaders.js@5802",
       "syntax": "implicit",
       "callee": "lib/core/AxiosHeaders.js@11035..11046",

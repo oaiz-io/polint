@@ -4,6 +4,9 @@
 #[path = "cli/app_models.rs"]
 mod app_models;
 mod common;
+#[cfg(feature = "lang-typescript")]
+#[path = "cli/corrections.rs"]
+mod corrections;
 
 #[cfg(feature = "lang-go")]
 #[path = "cli/go_flows.rs"]
@@ -237,6 +240,7 @@ fn top_level_help_only_lists_supported_public_commands() {
         "new-rule",
         "baseline",
         "cache",
+        "corrections",
         "inspect",
         "facts",
         "unknowns",

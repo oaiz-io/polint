@@ -292,6 +292,9 @@ answer names the places where the analysis saw that it lost one. There are
   ```
 
   For TypeScript it also reports `eval`, `with`, a prototype that is set, and code that was not read.
+
+  Every call that a [correction](../CORRECTIONS.md) changed is listed too, whether or
+  not a tracked value reaches it.
 - `UnknownOrigin` and `NoModel`: TypeScript and JavaScript only, see
   [below](#unknown-origins). Go sources are matched by types and names the compiler
   checked, so a Go question whose sources match nothing is complete.

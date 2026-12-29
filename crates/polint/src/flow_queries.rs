@@ -77,7 +77,10 @@ fn ts_flows(db: &AnalysisDb, spec: &FlowSpec, answer: &mut FlowAnswer) {
     let missing = missing.map(|kind| FlowUnknown::NoModel { kind });
     answer.unknowns.extend(missing);
     let external = models.map(Models::external).unwrap_or_default();
-    let query = query(spec, models, Instant::now() + DEADLINE);
+    let query = Query {
+        unnamed_calls: unnamed_calls(db),
+        ..query(spec, models, Instant::now() + DEADLINE)
+    };
     if query.sinks.is_empty() {
         return;
     }
@@ -135,11 +138,79 @@ fn ts_flows(db: &AnalysisDb, spec: &FlowSpec, answer: &mut FlowAnswer) {
                 construct: unread.construct.clone(),
             }),
     );
-    for unknown in unknowns {
-        if !answer.unknowns.contains(&unknown) {
-            answer.unknowns.push(unknown);
+    unknowns.extend(corrected_calls(db));
+    let said = answer.unknowns.iter().collect::<BTreeSet<_>>();
+    let new = unknowns
+        .into_iter()
+        .filter(|unknown| !said.contains(unknown))
+        .collect::<Vec<_>>();
+    answer.unknowns.extend(new);
+}
+
+/// The calls written with the name of a function that a correction rejected
+/// there, when no other target has that name.
+#[cfg(feature = "lang-typescript")]
+fn unnamed_calls(db: &AnalysisDb) -> BTreeMap<String, BTreeSet<(u32, u32)>> {
+    let mut calls = BTreeMap::<_, BTreeSet<_>>::new();
+    let Some(corrected) = db.corrected_calls() else {
+        return calls;
+    };
+    let rejected = db
+        .refined_call_edges()
+        .iter()
+        .filter(|row| corrected.sites.contains(&row.site) && row.rejects_written_name())
+        .map(|row| row.site)
+        .collect::<BTreeSet<_>>();
+    for site in db.call_sites() {
+        if rejected.contains(&site.id) {
+            calls
+                .entry(db.path_for(site.file))
+                .or_default()
+                .insert((site.span.start_byte, site.span.end_byte));
         }
     }
+    calls
+}
+
+/// The calls a correction changed. A correction says who is called, not what
+/// happens to the values, so a value can be lost at each of them.
+#[cfg(feature = "lang-typescript")]
+fn corrected_calls(db: &AnalysisDb) -> Vec<FlowUnknown> {
+    let Some(corrected) = db.corrected_calls() else {
+        return Vec::new();
+    };
+    let sites = db
+        .call_sites()
+        .iter()
+        .filter(|site| corrected.sites.contains(&site.id))
+        .collect::<Vec<_>>();
+    let callers = sites.iter().map(|site| site.caller);
+    let callers = callers.collect::<BTreeSet<_>>();
+    let names = db
+        .functions()
+        .iter()
+        .filter(|function| callers.contains(&function.id))
+        .map(|function| {
+            let name = match function.name.as_str() {
+                crate::analysis_api::TS_JS_MODULE_FUNCTION_NAME => "<module>",
+                name => name,
+            };
+            (
+                function.id,
+                format!("{}#{name}", db.path_for(function.file)),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    sites
+        .iter()
+        .filter_map(|site| {
+            Some(FlowUnknown::UntrackedValue {
+                function: names.get(&site.caller)?.clone(),
+                line: site.span.start_line,
+                construct: "a call changed by a correction".to_string(),
+            })
+        })
+        .collect()
 }
 
 /// The kinds a question names that the models have no source or sink of.

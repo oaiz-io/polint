@@ -342,7 +342,7 @@ pub(crate) fn compute_package_local_fingerprint(
     Ok(hasher.finalize_hex())
 }
 
-fn read_manifest_json(root: &Path) -> serde_json::Value {
+pub(crate) fn read_manifest_json(root: &Path) -> serde_json::Value {
     crate::repo_fs::read_file_with_limit(
         &root.join("package.json"),
         crate::repo_fs::TOPOLOGY_MANIFEST_MAX_BYTES,
@@ -400,6 +400,20 @@ impl EntryConfig {
             local_fingerprint,
         }
     }
+}
+
+/// The content of a set of files: the path and the content hash of each, in any
+/// order.
+pub(crate) fn content_digest<'a>(files: impl IntoIterator<Item = (&'a str, &'a str)>) -> String {
+    let mut files = files.into_iter().collect::<Vec<_>>();
+    files.sort_unstable();
+    let mut hasher = CanonicalHasher::new("polint-package-content-files-v1");
+    hasher.update_u64(files.len() as u64);
+    for (path, hash) in files {
+        hasher.update_str(path);
+        hasher.update_str(hash);
+    }
+    format!("files:{}", hasher.finalize_hex())
 }
 
 impl PackageIdentity {
@@ -486,17 +500,7 @@ impl PackageIdentity {
         let text = |field: &str| manifest.get(field).and_then(|value| value.as_str());
         let content = match integrity {
             Some(integrity) => format!("integrity:{integrity}"),
-            None => {
-                let mut files = files.into_iter().collect::<Vec<_>>();
-                files.sort_unstable();
-                let mut hasher = CanonicalHasher::new("polint-package-content-files-v1");
-                hasher.update_u64(files.len() as u64);
-                for (path, hash) in files {
-                    hasher.update_str(path);
-                    hasher.update_str(hash);
-                }
-                format!("files:{}", hasher.finalize_hex())
-            }
+            None => content_digest(files),
         };
         Self {
             producer: PACKAGE_GRAPH_PRODUCER.to_string(),
@@ -1052,5 +1056,13 @@ mod tests {
         assert!(one.content.starts_with("files:"));
         let pinned = PackageIdentity::read(root, [], Some("sha512-x"), &[], "");
         assert_eq!(pinned.content, "integrity:sha512-x");
+    }
+
+    #[test]
+    fn an_identity_with_byte_positions_is_not_read() {
+        let function = r#"{"path":"index.js","start":0,"end":26,"body":"abc"}"#;
+        assert!(serde_json::from_str::<FunctionIdentity>(function).is_err());
+        let site = r#"{"start":5,"end":10}"#;
+        assert!(serde_json::from_str::<CallsiteIdentity>(site).is_err());
     }
 }

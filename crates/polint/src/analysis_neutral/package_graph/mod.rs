@@ -6,7 +6,6 @@
 //! so the graph of the same package content, engine and model set is the same
 //! bytes on any machine and in any checkout.
 
-pub(crate) mod corrections;
 mod format;
 mod identity;
 mod layout;
@@ -21,7 +20,7 @@ pub(crate) use identity::{
     CallsiteIdentity, CanonicalHasher, EntryConfig, FileCallsiteSpec, FileFunctionSpec,
     FunctionIdentity, GraphKey, LocalRequestFingerprint, PACKAGE_GRAPH_ANALYSIS_REVISION,
     PACKAGE_GRAPH_PRODUCER, PackageIdentity, compute_file_callsite_identities,
-    compute_file_function_identities, compute_package_local_fingerprint,
-    engine_identity_for_budget, normalize_anchor_name,
+    compute_file_function_identities, compute_package_local_fingerprint, content_digest,
+    engine_identity_for_budget, normalize_anchor_name, read_manifest_json,
 };
 pub(crate) use layout::{install_of, is_loose_node_modules_file};

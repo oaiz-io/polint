@@ -136,19 +136,20 @@ same test. Option A is the reference that option B must match.
 
 A correction is a record beside the engine output:
 
-- the package graph identity it applies to;
-- its anchor: the stable identity of a function or call site, with the body
+- the package version it was made for, with a digest of its sources;
+- its anchor: the stable identity of a call and of its target, with the body
   hash;
-- the operation: add an edge, reject an edge, mark a site complete, add a
-  boundary fact;
-- the evidence: a recorded execution (which run, which input), a test (where
-  it is, how to run it), or a review (who, what was read);
-- the stage that wrote it and the engine version at that time.
+- the operation: add an edge or reject one;
+- the evidence: a recorded execution (which driver) or a review (who, and what
+  they found).
+
+The format and the commands are in [`docs/CORRECTIONS.md`](../../docs/CORRECTIONS.md).
 
 Rules:
 
 1. The engine never writes into this layer and never reads it during
-   analysis. It is applied after the engine output and before stitching.
+   analysis. It is joined to the finished call rows of a run, after the stitch
+   and the solve, because those rows are what every view reads.
 2. A re-scan with a newer engine replaces the engine output and keeps the
    layer. Each correction is then one of: still needed, now derived by the
    engine (retire it and keep it as a fixture), or stale (its anchor is gone).
@@ -157,9 +158,8 @@ Rules:
 4. A recorded execution proves that an edge exists. It never proves that an
    edge is absent: a run sees only the paths it took.
 
-The bench recorder under `tests/js-analysis-bench/observed/` already produces
-edges of exactly this kind. Loading them as corrections is the smallest
-end-to-end proof of the layer.
+`polint corrections create` and the benchmark use the same recorder and the same
+sandbox, in `crates/polint/src/recorder/`.
 
 ## Package models
 
