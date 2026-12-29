@@ -552,7 +552,7 @@ returns the tag as it is written: a component can change its children, and
 | Followed | How |
 |---|---|
 | Props, `children` and `{...props}` of a component of the program | The component is called with the object of its attributes. `key` is not one of them, but one that comes in by a spread is taken for one |
-| `useState` | What is given to the function that sets the state, also as a prop or inside of a function a custom hook gives (`go: () => setTo(x)`), and what an update function returns. Each state is a place of its own, whatever the order of the writes |
+| `useState` | What is given to the function that sets the state, also inside of a function a custom hook gives (`go: () => setTo(x)`), and what an update function returns. Each state is a place of its own, whatever the order of the writes |
 | `useMemo`, `useSyncExternalStore`, `useActionState` | What the function returns. `useCallback` gives the function itself |
 | `useQuery`, `useSuspenseQuery` | What `queryFn` gives is in `data`. Another query of the same key can also fill it, so `data` always has an unknown origin beside it |
 | Event handlers of a tag | The first parameter is an event, `react#Event`, unless its written type is another one than `ChangeEvent`, `FormEvent`, `InputEvent`, `KeyboardEvent`, `FocusEvent`, `SyntheticEvent`, `DragEvent` or `ClipboardEvent`. An alias of such a type is not recognised |
@@ -565,7 +565,7 @@ These are not followed, and named by an unknown value where something is lost:
 - Attributes a tag gets from an object, `<a {...rest}>`: `LeavesProgram` into
   `<a {...}>`. The same for `ref`, which the page fills.
 - A function given to a component as a prop, when the component calls it with a value
-  (`onPick(value)`, `children(value)`). One that sets a state is followed.
+  (`onPick(value)`, `children(value)`), also one that sets a state (`onPick={setTo}`).
 - A state that is set with a function a hook of the program returned as it is
   (`const { to, setTo } = useTo(); setTo(x)`, also from a list or the pair of
   `useState`): `UntrackedValue`.
@@ -763,7 +763,7 @@ on a source or a sink says whether its result holds nothing of its arguments. In
 shows: what `useParams` gives need not be the address of the page. A flow from such a source is
 at most `Conservative` when the question asks for the kind, and as certain as its path when it
 asks for the call by name. `fields`, for TypeScript only, are the properties of a source with a
-`parameter_type` that are sources. Without them all of it is. `receivers = ["?"]` names
+`parameter_type`, or of a call's result, that are sources. Without them all of it is. `receivers = ["?"]` names
 methods on an object whose type the TypeScript program does not show. An invalid table is a
 `polint/flow-model` warning and is left out; the other models still apply. The
 models take part in the run's analysis digests.

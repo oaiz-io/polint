@@ -587,6 +587,7 @@ impl SemanticGraphBuilder {
 
     pub fn into_output(self) -> SemanticGraphOutput {
         SemanticGraphOutput {
+            library_calls: Vec::new(),
             nodes: self.nodes,
             edges: self.edges,
             constraints: self.constraints,

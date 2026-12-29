@@ -167,8 +167,8 @@ fn read_table(
             }
             if model.parameter_type.is_none() {
                 check_target(&model.target)?;
-                if !model.fields.is_empty() {
-                    return Err("`fields` needs a `parameter_type`".to_string());
+                if !model.fields.is_empty() && model.output.as_deref() == Some("argument") {
+                    return Err("`fields` needs a `parameter_type` or a result".to_string());
                 }
             }
             models.sources.push(model);

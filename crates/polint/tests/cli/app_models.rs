@@ -62,6 +62,8 @@ fn an_app_can_ask_where_its_data_comes_from_and_goes() {
         .split_once("Three questions a rule of an app can ask:\n\n```rust\n")
         .unwrap();
     let (rules, _) = rules.split_once("```").unwrap();
+    let (_, edge_rule) = EDGE_RULE.split_once("\n\n").unwrap();
+    let rules = format!("{rules}\n{edge_rule}");
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     write_file(
@@ -119,10 +121,11 @@ export function Add() {
 fn main() -> std::process::ExitCode {
     polint::runner::run_cli(vec![
         rule::outside_data_in_page(), rule::data_leaves(), rule::outside_data_written(),
+        rule::boundary(),
     ])
 }
 "#,
-        rules,
+        &rules,
     );
     let json = stdout_json(
         polint_cmd()
@@ -157,6 +160,14 @@ fn main() -> std::process::ExitCode {
             r#"await client.from("visits").insert({ from: params.get("from") });"#
         ]
     );
+    // The call graph is the one a pack without these rules gets.
+    let mut beside: Vec<_> = diagnostics_for_rule(&json, "local/boundary")
+        .iter()
+        .map(|found| found["message"].as_str().unwrap().to_owned())
+        .collect();
+    beside.sort();
+    assert_eq!(beside, edges(app, &[]));
+    assert!(!beside.iter().any(|edge| edge.contains("#query")));
 }
 
 fn check_rule(source: &str, extra: &[(&str, &str)], rule: &str) -> Vec<String> {

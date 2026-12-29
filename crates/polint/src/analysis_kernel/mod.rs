@@ -1562,6 +1562,8 @@ impl AnalysisKernel {
         #[cfg(feature = "lang-typescript")]
         let prepared_ts_package_projection = if use_package_graphs
             && enabled_providers.contains("polint.semantic_graph")
+            // A stored graph does not have the names of library calls flows read.
+            && !provider::graph_data_flow_requested(input.plan, &db)
             && let Some(selected) = selected_ts.as_ref()
         {
             let solver_budget = provider::solver_budget_from_loaded(input.loaded);

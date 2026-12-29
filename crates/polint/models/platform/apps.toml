@@ -12,7 +12,7 @@ jsx_runtime = ["react#createElement", "react#default.createElement"]
 
 # @oaiz/sdk 0.1.4649, createClient overloads and OaizAuth
 [[app.factories]]
-name = "@oaiz/sdk#createClient"
+names = ["@oaiz/sdk#createClient"]
 result = "@oaiz/sdk#client"
 methods = ["from", "rpc", "auth.signIn", "auth.signOut", "auth.getUser", "auth.getSession", "auth.onSignOut", "events.publish"]
 
@@ -30,12 +30,14 @@ calls = [{ param = 0 }]
 returns = ["$call0"]
 
 [[app.callbacks]]
+flow = true
 names = ["react#useState", "react#default.useState", "react#default.default.useState"]
 paths = [""]
 value = { operation = "state" }
 
 # The action gets the state before it and what was submitted.
 [[app.callbacks]]
+flow = true
 names = ["react#useActionState", "react#default.useActionState", "react#default.default.useActionState"]
 paths = [""]
 [app.callbacks.value]
@@ -55,6 +57,7 @@ stores = [
 ]
 
 [[app.callbacks]]
+flow = true
 names = ["react#useSyncExternalStore", "react#default.useSyncExternalStore", "react#default.default.useSyncExternalStore"]
 paths = [""]
 param = 1
@@ -101,17 +104,16 @@ descend = "$elements.children"
 names = ["react-router-dom#Route", "react-router#Route"]
 paths = ["loader", "Component"]
 
-# Only the data flow follows the objects from here on: a rule that asks no flow
-# question does not pay for them, and the call graph does not name their methods.
+# Rows with `flow` are for the data flow only. They are read when a rule asks for
+# flows, and the call graph does not show what they add.
 
 # @oaiz/sdk 0.1.5030, OaizAppClient and OaizClient
-[[app.objects]]
-names = ["@oaiz/sdk#createClient", "@oaiz/sdk#client.database"]
+[[app.factories]]
+flow = true
+names = ["@oaiz/sdk#client.database"]
 result = "@oaiz/sdk#client"
 methods = [
-    "from", "rpc", "bucket", "database", "listUsers",
-    "auth.signIn", "auth.signOut", "auth.getUser", "auth.getSession", "auth.onSignOut",
-    "events.publish", "files.upload", "files.get", "files.download",
+    "bucket", "database", "listUsers", "files.upload", "files.get", "files.download",
     "eventFiles.upload", "eventFiles.blob", "eventFiles.download",
     "runs.start", "runs.follow", "runs.get", "runs.list", "tools.run", "llm.call",
     "chat.send", "chat.approve", "chat.decline", "chat.sessions.get", "chat.sessions.list",
@@ -119,13 +121,15 @@ methods = [
 ]
 
 # OaizBucket
-[[app.objects]]
+[[app.factories]]
+flow = true
 names = ["@oaiz/sdk#client.bucket"]
 result = "@oaiz/sdk#client.bucket"
 methods = ["upload", "list", "get", "download", "remove", "search", "text"]
 
 # OaizQueryBuilder and the builders its methods give: each gives a builder again.
-[[app.objects]]
+[[app.factories]]
+flow = true
 names = [
     "@oaiz/sdk#client.from", "@oaiz/sdk#query.select", "@oaiz/sdk#query.insert",
     "@oaiz/sdk#query.upsert", "@oaiz/sdk#query.update", "@oaiz/sdk#query.delete",
@@ -143,19 +147,21 @@ methods = [
 
 # A pair: the state, and what sets it, to a value or to what a function makes of the
 # state before.
-[[app.objects]]
-names = ["react#useState"]
+[[app.factories]]
+flow = true
+names = ["react#useState", "react#default.useState", "react#default.default.useState"]
 result = "react#state"
 methods = ["1"]
-sets = true
+
+[[app.callbacks]]
+flow = true
+names = ["react#state.1"]
+paths = [""]
+value = { operation = "set_state" }
 
 # react-router 6.30.6, NavigateFunction
-[[app.objects]]
+[[app.factories]]
+flow = true
 names = ["react-router-dom#useNavigate", "react-router#useNavigate"]
 result = "react-router#navigate"
-
-# react-router 6.30.6, Location. Its `state` and `key` are not parts of the address.
-[[app.objects]]
-names = ["react-router-dom#useLocation", "react-router#useLocation"]
-result = "react-router#location"
-values = ["pathname", "search", "hash"]
+methods = []

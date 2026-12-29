@@ -10,7 +10,6 @@ mod body;
 mod definitions;
 mod exposure;
 mod names;
-mod objects;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -22,6 +21,7 @@ use crate::analysis_neutral::entrypoints::facts::{EntrypointKind, EntrypointPrec
 use crate::analysis_neutral::ids::CallSiteId;
 use crate::analysis_neutral::lowering_index::LoweringIndex;
 use crate::analysis_neutral::refined_calls::facts::RefinedCallEdgeFact;
+use crate::analysis_neutral::semantic_graph::store::LibraryCall;
 use crate::analysis_neutral::taint::index::ProgramIndex;
 use crate::analysis_neutral::taint::ir::{
     Algorithm, CallMode, Callee, FlowFunction, FlowProgram, FnId, Operand, Pos, Slot, Step, Stmt,
@@ -96,6 +96,8 @@ struct Lowering<'db> {
     by_span: HashMap<(FileId, Bytes), FunctionId>,
     /// The call graph's rows for each call, by where the call is written.
     edges: HashMap<(FileId, Bytes, FunctionId), Vec<&'db RefinedCallEdgeFact>>,
+    /// The library functions a call can be that the call graph does not show.
+    library: HashMap<(FileId, Bytes), Vec<&'db LibraryCall>>,
     /// The modules a file requests, by where the specifier is written.
     requests: HashMap<(FileId, u32), Module<'db>>,
     /// The names a file imports.
@@ -121,8 +123,6 @@ struct Lowering<'db> {
     /// Writes of an element to any position of a list, which count only when code the
     /// program does not show gets the list.
     anywhere: Vec<(FnId, Slot, u32)>,
-    /// Slots with the function of a shared variable that holds nothing else.
-    functions: HashSet<(FnId, Slot)>,
     /// Slots with text only, below which nothing can be written.
     plain: HashSet<(FnId, Slot)>,
     /// The functions given to hooks, each with the slot for what the hook gives if
@@ -281,6 +281,13 @@ impl<'db> Lowering<'db> {
                 edges.entry(*site).or_default().push(edge);
             }
         }
+        let mut library: HashMap<_, Vec<_>> = HashMap::new();
+        for call in db.library_calls() {
+            library
+                .entry((call.file, call.span))
+                .or_default()
+                .push(call);
+        }
         let scripts: HashMap<_, _> = db
             .module_nodes()
             .iter()
@@ -382,6 +389,7 @@ impl<'db> Lowering<'db> {
             bindings: Vec::new(),
             by_span,
             edges,
+            library,
             requests,
             imports,
             declared,
@@ -397,7 +405,6 @@ impl<'db> Lowering<'db> {
             positions: Vec::new(),
             held: HashMap::new(),
             anywhere: Vec::new(),
-            functions: HashSet::new(),
             plain: HashSet::new(),
             others: Vec::new(),
             tags: Vec::new(),
@@ -465,7 +472,6 @@ impl<'db> Lowering<'db> {
         self.state_facts();
         self.type_events();
         self.program.link();
-        objects::settle(&mut self);
         let mut index = ProgramIndex::new(&self.program);
         names::settle(&mut self, &index);
         exposure::settle(&mut self, &mut index);
@@ -534,6 +540,12 @@ impl<'db> Lowering<'db> {
                 }
             }
         }
+        let others = std::mem::take(&mut self.others);
+        let tags = std::mem::take(&mut self.tags);
+        // The functions of hooks and tags that a shared variable holds.
+        let mut asked: HashMap<(FnId, Slot), bool> = HashMap::new();
+        asked.extend(others.iter().map(|(id, given, _)| ((*id, *given), false)));
+        asked.extend(tags.iter().map(|(id, given, _)| ((*id, *given), false)));
         for (id, function) in self.program.functions.iter_mut().enumerate() {
             for stmt in &function.stmts {
                 let StmtKind::Load {
@@ -551,20 +563,22 @@ impl<'db> Lowering<'db> {
                         self.plain.insert((id as FnId, dst));
                     }
                     Some(Held::Function) => {
-                        self.functions.insert((id as FnId, dst));
+                        if let Some(known) = asked.get_mut(&(id as FnId, dst)) {
+                            *known = true;
+                        }
                     }
                     None => {}
                 }
             }
         }
-        for (id, given, other) in std::mem::take(&mut self.others) {
-            if self.functions.contains(&(id, given)) {
+        for (id, given, other) in others {
+            if asked[&(id, given)] {
                 let function = &mut self.program.functions[id as usize];
                 function.unsure.outside.remove(&other);
             }
         }
-        for (id, component, other) in std::mem::take(&mut self.tags) {
-            if self.functions.contains(&(id, component)) {
+        for (id, component, other) in tags {
+            if asked[&(id, component)] {
                 let function = &mut self.program.functions[id as usize];
                 function.unsure.open.remove(&other);
                 let (dst, src) = (component, Operand::Const(0));

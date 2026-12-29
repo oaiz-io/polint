@@ -9,9 +9,21 @@ use crate::analysis_neutral::semantic_graph::constraints::{ConstraintFact, Const
 use crate::analysis_neutral::semantic_graph::facts::{
     EdgeKind, NodeKind, SemanticEdgeFact, SemanticNodeFact,
 };
-use crate::internal_core::StableKeyInterner;
+use crate::internal_core::{FileId, FunctionId, StableKeyInterner};
 
 pub const SEMANTIC_GRAPH_PROVIDER_ID: &str = "polint.semantic_graph";
+
+/// What a call can be by the rows of a platform model only the data flow reads. It is
+/// no edge of the graph, and says nothing about what else the call can reach.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LibraryCall {
+    pub(crate) file: FileId,
+    pub(crate) span: (u32, u32),
+    /// A function of a library.
+    pub(crate) name: String,
+    /// The function of the program that one runs, and not a call of it.
+    pub(crate) run: Option<FunctionId>,
+}
 
 /// Provider output for `polint.semantic_graph` — the normalized node, edge, and
 /// constraint sets.
@@ -21,6 +33,8 @@ pub const SEMANTIC_GRAPH_PROVIDER_ID: &str = "polint.semantic_graph";
 /// unified solver folds over.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SemanticGraphOutput {
+    /// Empty unless a rule asks for flows.
+    pub(crate) library_calls: Vec<LibraryCall>,
     pub nodes: Vec<SemanticNodeFact>,
     pub edges: Vec<SemanticEdgeFact>,
     pub constraints: Vec<ConstraintFact>,
@@ -160,6 +174,7 @@ impl SemanticGraphOutput {
 /// build them from the stored rows on first use.
 #[derive(Debug, Clone, Default)]
 pub struct SemanticGraphStore {
+    library_calls: Vec<LibraryCall>,
     nodes: Vec<SemanticNodeFact>,
     edges: Vec<SemanticEdgeFact>,
     constraints: Vec<ConstraintFact>,
@@ -192,6 +207,7 @@ impl SemanticGraphStore {
     ) -> Result<Self, AnalysisError> {
         output.validate_normalized_references(interner)?;
         Ok(Self {
+            library_calls: output.library_calls,
             nodes: output.nodes,
             edges: output.edges,
             constraints: output.constraints,
@@ -277,6 +293,10 @@ impl SemanticGraphStore {
             .map_or(&[], Vec::as_slice)
     }
 
+    pub(crate) fn library_calls(&self) -> &[LibraryCall] {
+        &self.library_calls
+    }
+
     pub fn constraints(&self) -> &[ConstraintFact] {
         &self.constraints
     }
@@ -339,6 +359,7 @@ mod tests {
         // Two nodes and one edge from node-A (source) to node-B (target), plus one
         // CallConstraint anchored at node-B.
         SemanticGraphOutput {
+            library_calls: Vec::new(),
             nodes: vec![
                 node(
                     0,
@@ -359,6 +380,7 @@ mod tests {
     #[test]
     fn normalized_assigns_dense_ids_after_stable_key_sort() {
         let normalized = SemanticGraphOutput {
+            library_calls: Vec::new(),
             nodes: vec![
                 node(99, NodeKind::Callsite(CallSiteId(2)), "node|callsite|z"),
                 node(
@@ -478,6 +500,7 @@ mod tests {
     #[test]
     fn from_output_rejects_dangling_edge_endpoint() {
         let output = SemanticGraphOutput {
+            library_calls: Vec::new(),
             nodes: vec![node(
                 0,
                 NodeKind::Function(FunctionId::from_raw(1)),
@@ -540,6 +563,7 @@ mod tests {
         // Two constraints with distinct stable keys; shuffling input order must yield
         // byte-identical normalized output and identical dense IDs.
         let base = SemanticGraphOutput {
+            library_calls: Vec::new(),
             nodes: vec![
                 node(
                     0,
@@ -586,6 +610,7 @@ mod tests {
     #[test]
     fn from_output_rejects_dangling_constraint_node_ref() {
         let output = SemanticGraphOutput {
+            library_calls: Vec::new(),
             nodes: vec![node(
                 0,
                 NodeKind::Function(FunctionId::from_raw(1)),

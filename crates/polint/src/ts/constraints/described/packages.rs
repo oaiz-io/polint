@@ -11,8 +11,9 @@ pub(super) enum Boundary {
     CommonJs(Rc<str>),
     Export(Rc<str>),
     Member(Rc<str>),
-    Client(Rc<str>, usize),
-    Method(Rc<str>),
+    /// The last field of these two: only the data flow knows the name.
+    Client(Rc<str>, usize, bool),
+    Method(Rc<str>, bool),
     Global(Rc<str>),
 }
 
@@ -40,7 +41,7 @@ impl Boundary {
         })
     }
 
-    fn member(&self, field: &str, app: &App) -> Option<Self> {
+    fn member(&self, field: &str, app: &App, flow: bool) -> Option<Self> {
         let name = field.strip_prefix("exact:").filter(|p| valid_part(p))?;
         // Dots in quoted exports belong to a single segment. A literal
         // percent sign is outside valid_part, so this escape is injective.
@@ -71,9 +72,10 @@ impl Boundary {
             // punctuation in the label. A CommonJS default property is an
             // export even though its label already contains a dot.
             Self::Export(path) => Some(Self::Member(format!("{path}.{name}").into())),
-            Self::Client(base, instance) => {
+            Self::Client(base, instance, hidden) => {
                 let full = format!("{base}.{name}");
-                for factory in &app.factories {
+                for factory in app.factories.iter().filter(|it| flow || !it.flow) {
+                    let hidden = *hidden || factory.flow;
                     let Some(path) = full
                         .strip_prefix(&factory.result)
                         .and_then(|s| s.strip_prefix('.'))
@@ -81,14 +83,14 @@ impl Boundary {
                         continue;
                     };
                     if factory.methods.iter().any(|m| m == path) {
-                        return Some(Self::Method(full.into()));
+                        return Some(Self::Method(full.into(), hidden));
                     }
                     if factory
                         .methods
                         .iter()
                         .any(|m| m.strip_prefix(path).is_some_and(|s| s.starts_with('.')))
                     {
-                        return Some(Self::Client(full.into(), *instance));
+                        return Some(Self::Client(full.into(), *instance, hidden));
                     }
                 }
                 None
@@ -102,9 +104,14 @@ impl Boundary {
             Self::CommonJs(name) | Self::Export(name) | Self::Member(name) => {
                 Some((name, ExternalOrigin::Import))
             }
-            Self::Method(name) | Self::Global(name) => Some((name, ExternalOrigin::Model)),
+            Self::Method(name, _) | Self::Global(name) => Some((name, ExternalOrigin::Model)),
             _ => None,
         }
+    }
+
+    /// Whether the call graph must not show the name, nor anything that comes from it.
+    fn hidden(&self) -> bool {
+        matches!(self, Self::Client(_, _, true) | Self::Method(_, true))
     }
 }
 
@@ -307,8 +314,10 @@ impl Solve<'_> {
                 let FlowRow::Load { field, .. } = &self.files[load.file].rows[load.row] else {
                     continue;
                 };
-                if let Some(member) = value.member(field, app) {
-                    reads.push(((value.clone(), load.field), load.dst));
+                if let Some(member) = value.member(field, app, self.flow_names) {
+                    if !member.hidden() {
+                        reads.push(((value.clone(), load.field), load.dst));
+                    }
                     pending.push((load.dst, names.number(&member, Prefix::Direct)));
                 }
             }
@@ -318,6 +327,18 @@ impl Solve<'_> {
                 };
                 let (file, index) = call.origin;
                 let flow = &self.files[file].calls[index];
+                let hidden = value.hidden();
+                if hidden {
+                    // The arguments of a bound function stand at other positions.
+                    if prefix != Prefix::Direct {
+                        continue;
+                    }
+                    let library = self.descriptions[file].library.entry(index).or_default();
+                    library.insert((label.to_owned(), None));
+                    if flow.model.is_some() {
+                        continue;
+                    }
+                }
                 // Imported handlers at an event prop or an asynchronous
                 // platform call keep their label and scheduling role.
                 if flow
@@ -343,24 +364,43 @@ impl Solve<'_> {
                     }
                     continue;
                 }
-                let description = &mut self.descriptions[file];
-                let paths = description
-                    .external
-                    .entry(index)
-                    .or_default()
-                    .entry((label.to_owned(), origin))
-                    .or_default();
-                let bound = prefix != Prefix::Direct;
-                paths.bound |= bound;
-                paths.direct |= !bound;
-                for factory in &app.factories {
-                    if factory.name == label {
-                        let client = Boundary::Client(factory.result.as_str().into(), call.result);
+                if !hidden {
+                    let description = &mut self.descriptions[file];
+                    let paths = description
+                        .external
+                        .entry(index)
+                        .or_default()
+                        .entry((label.to_owned(), origin))
+                        .or_default();
+                    let bound = prefix != Prefix::Direct;
+                    paths.bound |= bound;
+                    paths.direct |= !bound;
+                }
+                for factory in app
+                    .factories
+                    .iter()
+                    .filter(|it| self.flow_names || !it.flow)
+                {
+                    if factory.names.iter().any(|name| name == label) {
+                        let result = factory.result.as_str().into();
+                        let client = if factory.methods.is_empty() {
+                            Boundary::Method(result, factory.flow)
+                        } else {
+                            // Nothing asks which object a hidden name is of.
+                            let own = if factory.flow {
+                                usize::MAX
+                            } else {
+                                call.result
+                            };
+                            Boundary::Client(result, own, factory.flow)
+                        };
                         pending.push((call.result, names.number(&client, Prefix::Direct)));
                     }
                 }
                 for callback in &app.callbacks {
-                    if !callback.names.iter().any(|n| n == label) {
+                    if !callback.names.iter().any(|n| n == label)
+                        || (callback.flow && !self.flow_names)
+                    {
                         continue;
                     }
                     let (inputs, path) = match &prefix {
@@ -384,6 +424,15 @@ impl Solve<'_> {
                     let candidates = slots.as_ref();
                     for &arg in candidates {
                         for slot in self.callback_slots(arg, callback) {
+                            if callback.flow {
+                                let run = self.sets[slot].iter();
+                                let run = run.map(|token| self.tokens[token as usize]);
+                                let run = run.filter(|it| matches!(it, Token::Function(..)));
+                                let run = run.map(|it| (label.to_owned(), Some(it)));
+                                let library = &mut self.descriptions[file].library;
+                                library.entry(index).or_default().extend(run);
+                                continue;
+                            }
                             scheduled.entry(slot).or_default().push(call.origin);
                             if !self.bound_links.is_empty() {
                                 self.callback_uses.entry(slot).or_default().insert((
@@ -436,7 +485,7 @@ impl Solve<'_> {
         // get the same scheduling tier as callbacks defined in the app.
         if !scheduled.is_empty() {
             for (reached, (value, _)) in names.reached.iter().zip(&names.list) {
-                let Some((label, _)) = value.label() else {
+                let Some((label, _)) = value.label().filter(|_| !value.hidden()) else {
                     continue;
                 };
                 for sites in reached

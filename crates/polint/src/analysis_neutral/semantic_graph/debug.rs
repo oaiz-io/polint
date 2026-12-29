@@ -169,6 +169,7 @@ mod tests {
         let mut db = LocalAnalysisDb::new();
         let interner = db.stable_key_interner();
         let output = SemanticGraphOutput {
+            library_calls: Vec::new(),
             nodes: vec![
                 node(
                     &interner,

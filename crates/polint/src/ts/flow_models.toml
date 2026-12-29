@@ -75,9 +75,15 @@ kind = "page_url"
 certain = false
 functions = [
     "react-router-dom#useSearchParams", "react-router-dom#useParams",
-    "react-router#useSearchParams", "react-router#useParams", "react-router#location.pathname",
-    "react-router#location.search", "react-router#location.hash",
+    "react-router#useSearchParams", "react-router#useParams",
 ]
+
+# Its `state` and `key` are not parts of the address.
+[[source]]
+kind = "page_url"
+certain = false
+functions = ["react-router-dom#useLocation", "react-router#useLocation"]
+fields = ["pathname", "search", "hash"]
 
 # What a member types, picks or drops: the event of a handler of a tag, or one whose
 # type is written, and the fields of a form. The program can make such a value too. @types/react 19.3.4.

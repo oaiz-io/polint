@@ -48,7 +48,7 @@ const PROTOTYPE: &str = "__proto__";
 
 /// The property of a state that holds its value. The function that sets the state
 /// stands for the object, so who has the function can write the value.
-pub(super) const STATE: &str = "$state";
+const STATE: &str = "$state";
 
 /// The globals that are the window, whose members are the page's own.
 const WINDOW: &[&str] = &["window", "self", "globalThis", "document"];
@@ -109,6 +109,8 @@ struct File<'a, 'db> {
     /// their only value.
     imports: HashMap<&'a str, Import<'db>>,
     required: HashMap<&'a str, (Module<'db>, &'a str)>,
+    /// The variables that hold the function a `useState` gives and nothing else.
+    setters: HashSet<(usize, &'a str)>,
     /// Each call's callee and arguments.
     calls: HashMap<CallSiteId, (&'a MirValue, &'a [PlaceId])>,
     /// Global names the file assigns, which then may not be the platform's.
@@ -217,6 +219,7 @@ impl<'a, 'db> File<'a, 'db> {
             shared: HashSet::new(),
             imports: HashMap::new(),
             required: HashMap::new(),
+            setters: HashSet::new(),
             calls: HashMap::new(),
             replaced: HashSet::new(),
             parameters: vec![BTreeMap::new(); bodies.len()],
@@ -256,6 +259,7 @@ impl<'a, 'db> File<'a, 'db> {
         }
         file.declare(bodies);
         file.capture(lowering);
+        file.setters = file.state_setters();
         file
     }
 
@@ -375,6 +379,55 @@ impl<'a, 'db> File<'a, 'db> {
         captured.extend(shared.iter().cloned());
         self.captured = captured;
         self.shared = shared;
+    }
+
+    /// The variables of `const [value, set] = useState()` that hold `set`.
+    fn state_setters(&self) -> HashSet<(usize, &'a str)> {
+        let mut written: HashMap<(usize, &'a str), bool> = HashMap::new();
+        let second = format!("{YIELDED}1");
+        for operation in &self.mir.output.operations {
+            let (MirOperationKind::Assign { place, value, .. }
+            | MirOperationKind::Bind { place, value }
+            | MirOperationKind::Write { place, value }) = &operation.kind
+            else {
+                continue;
+            };
+            let place = self.places[place];
+            let Some((_, name)) = declared_name(&place.root) else {
+                continue;
+            };
+            if !place.projections.is_empty() {
+                continue;
+            }
+            let body = operation.body.0 as usize;
+            let sets = matches!(value, MirValue::Place(value) if {
+                let value = self.places[value];
+                matches!(value.projections.as_slice(),
+                    [PlaceProjection::IndexUnknown { evidence }] if *evidence == second)
+                    && self.is_state(body, &value.root)
+            });
+            let first = !written.contains_key(&(body, name));
+            written.insert((body, name), first && sets);
+        }
+        written.retain(|(body, name), sets| {
+            *sets && !self.shared.contains(&(*body, name.to_string()))
+        });
+        written.into_keys().collect()
+    }
+
+    /// Whether a place is what a call of `useState` gives.
+    fn is_state(&self, body: usize, root: &PlaceRoot) -> bool {
+        let PlaceRoot::CallReturn { call } = root else {
+            return false;
+        };
+        let Some((MirValue::Place(callee), _)) = self.calls.get(call) else {
+            return false;
+        };
+        let external = self.external(body, self.places[callee]);
+        let model = external
+            .filter(|it| it.certain)
+            .and_then(|it| app_value(&it.name));
+        model.is_some_and(|model| matches!(model.operation, Some(Operation::State)))
     }
 
     /// The module a `require` or `import()` call loads.
@@ -1952,6 +2005,12 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         if let Some(shape) = self.out.unsure.calls.get_mut(&stmt) {
             shape.kept = true;
         }
+        if plain && name.starts_with("on") && !self.is_function(value) {
+            // `<input onChange={setText}/>`: the page gives the state an event.
+            let state = Step::Field(self.lowering.program.symbol(STATE));
+            let event = self.outside();
+            self.put(value, vec![Step::Deref, state], event);
+        }
         if plain && name == "ref" {
             self.open_call(None, &format!("{}=", external.name), vec![NOTHING, value]);
         }
@@ -2251,14 +2310,20 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             self.put(args[0], vec![Step::Deref, Step::Property], moved);
         }
         let numbered = self.platform_arguments(&args, spread);
-        let (applied, translated) = self.platform_call(
-            &mut targets,
-            model.as_deref(),
-            external.as_ref(),
-            &numbered,
-            dst,
-            method != Some("map"),
-        );
+        let sets = place.is_some_and(|place| self.set_state(&mut targets, place, &args));
+        let (applied, translated) = if sets {
+            targets.open |= std::mem::take(&mut targets.unresolved);
+            (true, !targets.open)
+        } else {
+            self.platform_call(
+                &mut targets,
+                model.as_deref(),
+                external.as_ref(),
+                &numbered,
+                dst,
+                method != Some("map"),
+            )
+        };
         let (receiver, guessed) = self.receiver_type(place);
         let label = |method: &str| format!("({receiver}).{method}");
         let name = match (&external, method, callee) {
@@ -2479,6 +2544,24 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 targets.callees.push(callee);
             }
         }
+        for call in self
+            .lowering
+            .library
+            .get(&(self.file.id, span))
+            .into_iter()
+            .flatten()
+        {
+            let name = call.name.replacen("#default.", "#", 1);
+            if let Some(function) = call.run {
+                let run = self.lowering.names.get(&function);
+                targets.callbacks.extend(run.map(|run| (run.clone(), name)));
+                continue;
+            }
+            let callee = Callee::External(name);
+            if !targets.callees.contains(&callee) {
+                targets.callees.push(callee);
+            }
+        }
         targets.exact &= targets.callees.len() == 1;
         targets
     }
@@ -2651,6 +2734,43 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         let value = Step::Field(self.lowering.program.symbol(STATE));
         let object = self.load(state, Step::Deref);
         self.load(object, value)
+    }
+
+    /// Writes a state if the call is one of the function that sets it, and says
+    /// whether it is.
+    fn set_state(&mut self, targets: &mut Targets, place: &PlaceFact, args: &[Operand]) -> bool {
+        let sets = |callee: &Callee| {
+            let Callee::External(name) = callee else {
+                return false;
+            };
+            let model = app_value(name).and_then(|model| model.operation.as_ref());
+            matches!(model, Some(Operation::SetState))
+        };
+        if targets.callees.is_empty() || !targets.callees.iter().all(sets) {
+            return false;
+        }
+        // Such a variable holds nothing else, whatever the call graph leaves open.
+        if let Some(name) = called_as(place).filter(|_| place.projections.is_empty())
+            && let Binding::Declared(owner) = self.file.binding(self.at, &name)
+            && self.file.setters.contains(&(owner, name.as_str()))
+        {
+            (targets.open, targets.unresolved) = (false, false);
+        }
+        let value = Step::Field(self.lowering.program.symbol(STATE));
+        let state = self.read_part(place, place.projections.len());
+        let given = args.get(1).copied().unwrap_or(NOTHING);
+        if !self.is_function(given) {
+            self.put(state, vec![Step::Deref, value], given);
+        } else if targets.callbacks.is_empty() {
+            targets.open = true; // It is not known what the function makes.
+        }
+        for (update, _) in std::mem::take(&mut targets.callbacks) {
+            let (before, after) = (self.held_state(state), self.slot());
+            let callee = vec![Callee::External(update)];
+            self.call(Some(after), callee, Algorithm::Cha, vec![NOTHING, before]);
+            self.put(state, vec![Step::Deref, value], Operand::Slot(after));
+        }
+        true
     }
 
     /// Runs one platform method: its callbacks, stores and result.
@@ -2826,8 +2946,8 @@ fn is_client_method(callee: &Callee) -> bool {
     };
     let app = platform::embedded().and_then(|platform| platform.app.as_ref());
     app.is_some_and(|app| {
-        app.objects.iter().any(|object| {
-            let method = name.strip_prefix(&object.result);
+        app.factories.iter().any(|factory| {
+            let method = name.strip_prefix(&factory.result);
             method.is_some_and(|method| method.starts_with('.'))
         })
     })

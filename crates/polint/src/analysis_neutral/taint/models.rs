@@ -101,7 +101,8 @@ pub(crate) struct SourceModel {
     /// A parameter of this type is a source.
     #[serde(default)]
     pub(crate) parameter_type: Option<String>,
-    /// The properties of such a parameter that are sources; none means all of it.
+    /// The properties of such a parameter, or of a result, that are sources; none
+    /// means all of it.
     #[serde(default)]
     pub(crate) fields: Vec<String>,
     /// The result of the call holds nothing of its arguments.
@@ -255,8 +256,8 @@ impl Models {
 
     /// The sources of one kind (`http_request`, `message_payload`), as the
     /// solver's sources.
-    /// Each with whether what it names is certainly one of the kind.
-    pub(crate) fn sources_of_kind(&self, kind: &str) -> Vec<(SourceSpec, bool)> {
+    /// Each with its model.
+    pub(crate) fn sources_of_kind(&self, kind: &str) -> Vec<(SourceSpec, &SourceModel)> {
         self.sources
             .iter()
             .filter(|model| model.kind == kind)
@@ -279,7 +280,7 @@ impl Models {
                         result: None,
                     }
                 };
-                (source, model.certain != Some(false))
+                (source, model)
             })
             .collect()
     }

@@ -42,17 +42,20 @@ The direct resolver continues to abstain from resolving builtin receivers to
 same-named user functions.
 
 `models/platform/apps.toml` has the same kind of data for application libraries, under
-`[app]`. `[[app.factories]]` lists a call (`name`) whose result has methods that go by
-the name in `result` in the call graph. `[[app.objects]]` lists more of them for the data
-flow only: they are followed inside the first `flows()` call, so a rule that asks no flow
-question does not pay for them. Without `methods` the result is a function itself, and
-`sets` marks the method that writes a state.
+`[app]`. `[[app.factories]]` lists the calls (`names`) whose result has methods that go
+by the name in `result`; without `methods` the result is a function of that name.
 `[[app.callbacks]]` lists the calls that run a function: `param` is the argument that is
 the function, or with `paths` the object that has it. `value` says what the function
 gets and what the call gives back, in the vocabulary of `[[methods]]`, and may store
 into properties by name. The call graph uses the paths; `value` is read only by
-`DataFlow::flows`. The first of its `calls` gives the result. Its operation `state` describes a value and the
-function that replaces it.
+`DataFlow::flows`. The first of its `calls` gives the result. Its operations `state` and
+`set_state` describe a value and the function that replaces it.
+
+A row with `flow = true` is for the data flow only. It is read when a rule of the run asks
+for flows over TypeScript or JavaScript. The names it adds go to `DataFlow::flows` beside
+the call graph: a `CallGraph` shows no edge from them, and what it says of a call that is
+open does not change. So a rule that reads the call graph gets the same answer whatever
+other rules run with it, and pays nothing for these rows without one that asks for flows.
 
 The model is an over-approximation. Member selectors do not prove receiver brands;
 results remain open when a behavior may be overridden. Bind forwarding follows local binding copies and carries possible targets and

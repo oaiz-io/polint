@@ -275,6 +275,8 @@ pub(crate) struct Query {
     pub(crate) sources: Vec<SourceSpec>,
     /// The sources that need not be what the question means by them.
     pub(crate) uncertain: BTreeSet<usize>,
+    /// The properties of a call's result that are the source, where not all of it is.
+    pub(crate) parts: BTreeMap<usize, Vec<String>>,
     pub(crate) sinks: Vec<SinkSpec>,
     /// Callees whose result is clean whatever goes in (query barriers).
     pub(crate) sanitizers: Vec<Matcher>,
@@ -295,6 +297,7 @@ impl Default for Query {
         Query {
             sources: Vec::new(),
             uncertain: BTreeSet::new(),
+            parts: BTreeMap::new(),
             sinks: Vec::new(),
             sanitizers: Vec::new(),
             k: 2,
@@ -1640,7 +1643,13 @@ impl<'p> Solver<'p> {
                         Some(position) => Path::limited([Step::Result(*position)], k),
                         None => Path::EMPTY,
                     };
-                    out.push((function_id, Fact::new(*dst, path)));
+                    match self.query.parts.get(&source) {
+                        None => out.push((function_id, Fact::new(*dst, path))),
+                        Some(fields) => {
+                            let facts = self.field_facts(*dst, fields);
+                            out.extend(facts.map(|fact| (function_id, fact)));
+                        }
+                    }
                 }
             }
             SourceSpec::CallArgumentPointee { argument, .. } => {
@@ -1788,6 +1797,17 @@ impl<'p> Solver<'p> {
         hidden
     }
 
+    /// The facts for these properties of the object in a slot.
+    fn field_facts(&self, slot: Slot, fields: &[String]) -> impl Iterator<Item = Fact> {
+        fields.iter().map(move |field| {
+            let field = self.program.known_symbol(field).unwrap_or(UNUSED_NAME);
+            Fact::new(
+                slot,
+                Path::limited([Step::Deref, Step::Field(field)], self.query.k),
+            )
+        })
+    }
+
     /// The facts a parameter or named source seeds in one body.
     fn body_source_facts(
         &self,
@@ -1832,11 +1852,7 @@ impl<'p> Solver<'p> {
                         }
                         // What takes the parameter as a whole, or a field by a
                         // computed name, gets those no path names too.
-                        for field in fields {
-                            let field = self.program.known_symbol(field).unwrap_or(UNUSED_NAME);
-                            let path = Path::limited([Step::Deref, Step::Field(field)], k);
-                            out.push(Fact::new(*slot, path));
-                        }
+                        out.extend(self.field_facts(*slot, fields));
                     }
                 }
             }

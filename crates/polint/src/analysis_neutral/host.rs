@@ -82,7 +82,9 @@ use crate::analysis_neutral::refined_calls::facts::{
 use crate::analysis_neutral::refined_calls::store::{RefinedCallOutput, RefinedCallStore};
 use crate::analysis_neutral::semantic_graph::constraints::ConstraintFact;
 use crate::analysis_neutral::semantic_graph::facts::{SemanticEdgeFact, SemanticNodeFact};
-use crate::analysis_neutral::semantic_graph::store::{SemanticGraphOutput, SemanticGraphStore};
+use crate::analysis_neutral::semantic_graph::store::{
+    LibraryCall, SemanticGraphOutput, SemanticGraphStore,
+};
 use crate::analysis_neutral::solver::budget::BudgetStatus;
 use crate::analysis_neutral::solver::facts::DerivedEdgeFact;
 use crate::analysis_neutral::solver::store::{SolverOutput, SolverStore};
@@ -556,6 +558,17 @@ pub trait AnalysisHost: FactDatabase {
 
     fn metadata_for(&self, fact_ref: FactRef) -> Option<&FactMeta> {
         self.fact_meta().get(fact_ref)
+    }
+
+    /// The library calls the call graph does not show; empty unless a rule asks for flows.
+    fn library_calls(&self) -> &[LibraryCall] {
+        &[]
+    }
+
+    /// Whether a rule asks for flows, which read more names of library calls than the
+    /// call graph shows.
+    fn reads_flow_names(&self) -> bool {
+        false
     }
 
     /// Whether in-memory derived providers may skip hashing their full output

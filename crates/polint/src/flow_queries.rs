@@ -89,6 +89,7 @@ fn ts_flows(db: &AnalysisDb, spec: &FlowSpec, answer: &mut FlowAnswer) {
     let origins = Query {
         sources: vec![SourceSpec::UnknownOrigin],
         uncertain: BTreeSet::new(),
+        parts: BTreeMap::new(),
         // What the question calls a returned value is one its source's own
         // body returns, so it has no sink without a source.
         sinks: query
@@ -218,13 +219,17 @@ fn solve(
 fn query(spec: &FlowSpec, models: Option<&Models>, deadline: Instant) -> Query {
     let mut sources = Vec::new();
     let mut uncertain = BTreeSet::new();
+    let mut parts = BTreeMap::new();
     for source in &spec.sources {
         match &source.kind {
             FlowSourceKind::Model(kind) => {
                 let found = models.map(|models| models.sources_of_kind(kind));
-                for (source, certain) in found.into_iter().flatten() {
-                    if !certain {
+                for (source, model) in found.into_iter().flatten() {
+                    if model.certain == Some(false) {
                         uncertain.insert(sources.len());
+                    }
+                    if !model.fields.is_empty() {
+                        parts.insert(sources.len(), model.fields.clone());
                     }
                     sources.push(source);
                 }
@@ -288,6 +293,7 @@ fn query(spec: &FlowSpec, models: Option<&Models>, deadline: Instant) -> Query {
     Query {
         sources,
         uncertain,
+        parts,
         sinks,
         sanitizers: spec
             .sanitizers

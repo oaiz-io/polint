@@ -3575,6 +3575,7 @@ mod tests {
             let described = describe_program(
                 &refs,
                 &[],
+                false,
                 |_, _| true,
                 |file, request| match files[file].requests[request as usize].specifier.as_ref() {
                     "./lib" => Some(0),

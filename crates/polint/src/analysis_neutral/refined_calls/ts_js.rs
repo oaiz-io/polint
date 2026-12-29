@@ -377,6 +377,7 @@ mod tests {
             stable_key: interner.intern(key),
         };
         db.replace_semantic_graph_facts(SemanticGraphOutput {
+            library_calls: Vec::new(),
             nodes: vec![
                 node(
                     0,

@@ -724,6 +724,7 @@ mod tests {
             db.functions().iter().find(|f| f.id == function_id).unwrap(),
         );
         db.replace_semantic_graph_facts(SemanticGraphOutput {
+            library_calls: Vec::new(),
             nodes: vec![SemanticNodeFact {
                 id: SemanticNodeId(0),
                 kind: NodeKind::Function(function_id),
@@ -860,6 +861,7 @@ mod tests {
             db.functions().iter().find(|f| f.id == function_id).unwrap(),
         );
         db.replace_semantic_graph_facts(SemanticGraphOutput {
+            library_calls: Vec::new(),
             nodes: vec![SemanticNodeFact {
                 id: SemanticNodeId(0),
                 kind: NodeKind::Function(function_id),
@@ -1352,6 +1354,7 @@ mod tests {
         let key_a = function_node_key(&db, db.functions().iter().find(|f| f.id == fn_a).unwrap());
         let key_b = function_node_key(&db, db.functions().iter().find(|f| f.id == fn_b).unwrap());
         db.replace_semantic_graph_facts(SemanticGraphOutput {
+            library_calls: Vec::new(),
             nodes: vec![
                 SemanticNodeFact {
                     id: SemanticNodeId(0),
@@ -1471,6 +1474,7 @@ mod tests {
             db.functions().iter().find(|f| f.id == free_id).unwrap(),
         );
         db.replace_semantic_graph_facts(SemanticGraphOutput {
+            library_calls: Vec::new(),
             nodes: vec![
                 SemanticNodeFact {
                     id: SemanticNodeId(0),

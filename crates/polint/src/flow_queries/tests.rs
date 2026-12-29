@@ -1,9 +1,11 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
 use rayon::prelude::*;
 
 use crate::analysis_kernel::{AnalysisKernel, KernelInput};
+use crate::analysis_neutral::AnalysisHost;
 use crate::analysis_neutral::taint::ir::{FlowFunction, FlowProgram, Pos};
 use crate::analysis_neutral::taint::models::Place;
 use crate::analysis_neutral::taint::solver::{self, SinkSpec, SourceSpec};
@@ -95,16 +97,27 @@ fn programs(table: &'static str, first_file: &'static str, head: &'static str) -
 }
 
 fn analyze(root: &Path, files: &[(String, String)]) -> AnalysisDb {
+    analyze_with(root, files, &Cache::new("", false), &["dataflow"])
+}
+
+fn analyze_with(
+    root: &Path,
+    files: &[(String, String)],
+    cache: &Cache,
+    capabilities: &[&str],
+) -> AnalysisDb {
     for (path, text) in files {
-        std::fs::write(root.join(path), text).expect("write a file");
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().expect("a folder")).expect("make a folder");
+        std::fs::write(path, text).expect("write a file");
     }
     let loaded = load_config(root).expect("config");
     AnalysisKernel::run(KernelInput {
         loaded: &loaded,
-        cache: &Cache::new("", false),
+        cache,
         config_digest: "config",
         rule_digest: "rules",
-        plan: &AnalysisPlan::from_capability_names_for_test(&["dataflow"]),
+        plan: &AnalysisPlan::from_capability_names_for_test(capabilities),
         parallel: false,
     })
     .expect("the kernel runs")
@@ -291,6 +304,148 @@ fn a_hook_is_certain_by_its_name_and_only_possible_by_its_kind() {
     }
 }
 
+/// A rule that reads the call graph gets the same answer whether or not another rule
+/// asks for flows, also from a cache the other run wrote, and the other way round.
+#[test]
+fn flow_names_do_not_change_the_call_graph() {
+    let text = format!(
+        "{PAGE_HEAD}export function A() {{
+            const [row, setRow] = useState<any>(() => first());
+            const go = useNavigate();
+            const load = async () => {{
+                setRow((old: any) => next(old));
+                const found = await client.from(\"t\").select(\"a\").eq(\"a\", 1).single();
+                await client.files.upload(\"a\", found.data);
+                (client.files as any).mine = first; (client.files as any).mine();
+                go(page()); setRow(found.data);
+            }};
+            return <><input onChange={{setRow}} onClick={{load}}/><a href={{row.site}}/></>;
+        }}
+        function first() {{ return {{}}; }} function next(old: any) {{ return old; }}\n"
+    );
+    let calls = |db: &AnalysisDb| {
+        let key = |id| db.resolve_stable_key(id).to_string();
+        let sites = db.call_sites().iter();
+        let sites: BTreeMap<_, _> = sites.map(|site| (site.id, key(site.stable_key))).collect();
+        let functions = db.functions().iter();
+        let names: BTreeMap<_, _> = functions.map(|it| (it.id, it.name.clone())).collect();
+        let mut rows: Vec<_> = db
+            .refined_call_edges()
+            .iter()
+            .map(|edge| {
+                let function = edge.target_function.map(|id| names[&id].clone());
+                let target = function.or(edge.synthetic_target.clone());
+                let target = target.unwrap_or_default();
+                let site = sites[&edge.site].clone();
+                let why = (edge.reason, edge.precision, edge.status);
+                (site, target, edge.evidence.clone(), why)
+            })
+            .collect();
+        rows.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+        rows.dedup();
+        rows
+    };
+    let flows = |db: &AnalysisDb| {
+        let ask = |source, sink| {
+            let spec = FlowSpec::new().source(FlowSource::model(source));
+            let spec = spec.sink(FlowSink::model(sink));
+            crate::flow_queries::flows(db, &spec).flows.len()
+        };
+        [ask("oaiz_read", "link"), ask("page_url", "navigation")]
+    };
+    let mut seen = Vec::new();
+    for (stored, order) in [
+        (false, [false, true, false, true]),
+        (false, [true, false, true, false]),
+        (true, [false, true, false, true]),
+    ] {
+        let config = format!("[languages.ts]\npackage_graphs = {stored}\n");
+        let files = [
+            (".polint.toml".to_string(), config),
+            ("app.tsx".to_string(), text.clone()),
+        ];
+        let root = tempfile::tempdir().expect("a directory");
+        let cache = Cache::new(root.path().join("cache"), true);
+        for asks in order {
+            let plan: &[&str] = if asks {
+                &["call_graph", "dataflow"]
+            } else {
+                &["call_graph"]
+            };
+            let db = analyze_with(root.path(), &files, &cache, plan);
+            assert_eq!(!db.library_calls().is_empty(), asks);
+            if asks {
+                assert_eq!(flows(&db), [1, 1]);
+            }
+            seen.push(calls(&db));
+        }
+    }
+    assert!(seen[0].iter().any(|row| row.1.ends_with("client.from")));
+    assert!(!seen[0].iter().any(|row| row.1.starts_with("react#state")));
+    for other in &seen[1..] {
+        assert_eq!(&seen[0], other);
+    }
+}
+
+/// The same where the run may use stored graphs of packages, which do not have the
+/// names. Whether a call-graph rule runs too decides which files are read then, but no
+/// flow may be missing from an answer that calls itself complete.
+#[test]
+fn stored_package_graphs_lose_no_flow_in_silence() {
+    let text = format!(
+        "{PAGE_HEAD}export function A() {{
+            const [row, setRow] = useState<any>(null);
+            const load = async () => {{
+                const found = await client.from(\"t\").select(\"a\").eq(\"a\", 1).single();
+                setRow(found.data);
+            }};
+            page();
+            return <button onClick={{load}}><a href={{row.site}}/></button>;
+        }}\n"
+    );
+    let client = "class Query { select() { return this; } eq() { return this; }
+        async single() { return { data: (await fetch('/q')).json() }; } }
+        export function createClient() { return { from: () => new Query() }; }\n";
+    let manifest =
+        r#"{"name":"@oaiz/sdk","version":"1.0.0","type":"module","exports":"./index.js"}"#;
+    let installed = [
+        (
+            "node_modules/@oaiz/sdk/package.json".to_string(),
+            manifest.to_string(),
+        ),
+        (
+            "node_modules/@oaiz/sdk/index.js".to_string(),
+            client.to_string(),
+        ),
+    ];
+    for (has_client, stored) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut files = vec![
+            (
+                ".polint.toml".to_string(),
+                format!("[languages.ts]\npackage_graphs = {stored}\n"),
+            ),
+            ("app.tsx".to_string(), text.clone()),
+        ];
+        if has_client {
+            files.extend(installed.clone());
+        }
+        let mut answers = Vec::new();
+        for plan in [&["dataflow"][..], &["dataflow", "call_graph"]] {
+            let root = tempfile::tempdir().expect("a directory");
+            let cache = Cache::new(root.path().join("cache"), true);
+            let db = analyze_with(root.path(), &files, &cache, plan);
+            let spec = FlowSpec::new().source(FlowSource::model("oaiz_read"));
+            let spec = spec.sink(FlowSink::model("link"));
+            answers.push(summary(&crate::flow_queries::flows(&db, &spec)));
+        }
+        assert!(
+            !answers.contains(&"none".to_string()),
+            "{has_client} {stored}"
+        );
+        assert_eq!(answers[0], answers[1], "{has_client} {stored}");
+    }
+}
+
 /// How a program calls a function a model names, and the import it needs.
 fn written(name: &str, at: usize) -> (String, String) {
     match name.split_once('#') {
@@ -457,12 +612,10 @@ fn every_built_in_source_is_recognised() {
             ));
         };
         let typed = |ty: &str| format!("q: {}", ty.replace('#', "."));
-        for field in &source.fields {
-            let ty = source
-                .parameter_type
-                .as_deref()
-                .expect("fields have a type");
-            add(&typed(ty), format!("q.{field}"));
+        if let Some(ty) = &source.parameter_type {
+            for field in &source.fields {
+                add(&typed(ty), format!("q.{field}"));
+            }
         }
         for ty in &source.target.receivers {
             for method in &source.target.methods {
@@ -473,12 +626,16 @@ fn every_built_in_source_is_recognised() {
             let name = name.replace("process#", "process_.");
             let name = name.replace("@oaiz/sdk#", "sdk.");
             let name = name.replace("react-router-dom#", "router.");
-            let name = name.replace("react-router#location", "router_.useLocation()");
             let name = name.replace("react-router#", "router_.");
             // A value that is read, or what a call gives.
             let called = name.starts_with("sdk.") || name == "FormData";
             let call = if called { "()" } else { "" };
-            add("", format!("{name}{call}.x"));
+            if source.fields.is_empty() {
+                add("", format!("{name}{call}.x"));
+            }
+            for field in &source.fields {
+                add("", format!("{name}().{field}"));
+            }
         }
     }
     let every: Vec<u32> = (2..=lines.len() as u32).collect();
