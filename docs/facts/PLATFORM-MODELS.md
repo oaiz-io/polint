@@ -43,12 +43,13 @@ same-named user functions.
 
 `models/platform/apps.toml` has the same kind of data for application libraries, under
 `[app]`. `[[app.factories]]` lists the calls (`names`) whose result has methods that
-go by the name in `result`; without `methods` the result is a function of that name.
+go by the name in `result`; without `methods` the result is a function of that name, and `shared` says that no
+program writes a method of it, so one name stands for all of them.
 `[[app.callbacks]]` lists the calls that run a function: `param` is the argument that is
 the function, or with `paths` the object that has it. `value` says what the function
 gets and what the call gives back, in the vocabulary of `[[methods]]`, and may store
 into properties by name. The call graph uses the paths; `value` is read only by
-`DataFlow::flows`. Its operations `state` and `set_state` describe a value and the
+`DataFlow::flows`. The first of its `calls` gives the result. Its operations `state` and `set_state` describe a value and the
 function that replaces it.
 
 The model is an over-approximation. Member selectors do not prove receiver brands;

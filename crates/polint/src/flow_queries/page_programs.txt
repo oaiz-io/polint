@@ -1,14 +1,14 @@
-=== attribute | flow | exact, open
+=== attribute | flow | exact
 export function A(){return <a href={page()}/>;}
 === attribute of a component of a package | flow | conservative, open
 export function A(){return <Link to={page()}/>;}
-=== attribute that shows text | no flow | none, open
+=== attribute that shows text | no flow | none
 export function A(){return <a title={page()}/>;}
-=== text of a tag | no flow | none, open
+=== text of a tag | no flow | none
 export function A(){return <p>{page()}</p>;}
-=== html of a tag | flow | conservative, open
+=== html of a tag | flow | conservative
 export function A(){return <p dangerouslySetInnerHTML={{__html:page()}}/>;}
-=== attribute in a condition | flow | exact, open
+=== attribute in a condition | flow | exact
 export function A(p:any){return <p>{p.on && <img src={"/x/"+page()}/>}</p>;}
 === attribute of a tag the file's own factory makes | flow | conservative, open
 /** @jsx h */ function h(...parts:any[]){return parts;} export function A(){return <a href={page()}/>;}
@@ -130,7 +130,7 @@ function pick(db:any){return db.from("t").select("u").eq("id",page());} export f
 export async function a(){const {data}=await client.from("t").select("u").eq("id","1").limit(1); open(data[0].u);}
 === read: row that a write gives back | flow | conservative, open
 export async function a(){const {data}=await client.from("t").insert({u:"/x"}).select().single(); open(data.u);}
-=== read: row in a link | flow | conservative, open
+=== read: row in a link | flow | conservative
 export async function a(){const {data}=await client.from("t").select("u"); return data.map((row:any)=><a href={row.u}/>);}
 === read: answer of a database function | flow | conservative
 export async function a(){const {data}=await client.rpc("f",{}); open(data);}
@@ -138,9 +138,9 @@ export async function a(){const {data}=await client.rpc("f",{}); open(data);}
 export async function a(){const {data}=await client.bucket("b").text("x",[1]); open(data!.units[0].text);}
 === read: member | flow | conservative
 export async function a(){const {data}=await client.auth.getUser(); localStorage.setItem("me",data!.user.email);}
-=== query of a page, in a link | flow | conservative, open
+=== query of a page, in a link | flow | conservative
 async function load(){return {rows:[page()]};} export function A(){const q=useQuery({queryKey:["k"],queryFn:load}); return <a href={q.data!.rows[0]}/>;}
-=== query with its function in place | flow | conservative, open
+=== query with its function in place | flow | conservative
 export function A(){const {data}=useQuery({queryKey:["k"],queryFn:async()=>page()}); return <a href={data}/>;}
 === other property of a query's data | no flow | none, open
 async function load(){return {back:page(),next:"/x"};} export function A(){const {data}=useQuery({queryKey:["k"],queryFn:load}); return <a href={data!.next}/>;}
@@ -148,13 +148,13 @@ async function load(){return {back:page(),next:"/x"};} export function A(){const
 export function A(){const q=useQuery({queryKey:["k"],queryFn:async()=>page()}); return <p>{q.data}</p>;} export function B(){const q=useQuery({queryKey:["k"],queryFn:async()=>"/x"}); return <a href={q.data}/>;}
 === query that picks from its data | may flow | none, open
 export function A(){const q=useQuery({queryKey:["k"],queryFn:async()=>"/x",select:()=>page()}); return <a href={q.data}/>;}
-=== query that reads its own key | flow | conservative, open
+=== query that reads its own key | flow | conservative
 export function A(){const q=useQuery({queryKey:["k",page()],queryFn:async({queryKey})=>queryKey[1]}); return <a href={q.data}/>;}
 === key that only names the query | no flow | none, open
 export function A(){const q=useQuery({queryKey:["k",page()],queryFn:async()=>"/x"}); return <a href={q.data}/>;}
-=== kept value | flow | conservative, open
+=== kept value | flow | conservative
 export function A(){const to=useMemo(()=>page()+"/x",[]); return <a href={to}/>;}
-=== kept value of a function with a name | flow | conservative, open
+=== kept value of a function with a name | flow | conservative
 function where(){return page();} export function A(){const to=useMemo(where,[]); return <a href={to}/>;}
 === what a kept value depends on | no flow | none
 export function a(){const q=page(); const to=useMemo(()=>"/x",[q]); open(to);}
@@ -162,7 +162,7 @@ export function a(){const q=page(); const to=useMemo(()=>"/x",[q]); open(to);}
 export function a(p:any){const to=useMemo(p.on?()=>"/x":outside.where,[]); page(); open(to);}
 === outside store | flow | conservative
 function read(){return page();} export function a(subscribe:any){const to=useSyncExternalStore(subscribe,read); open(to);}
-=== state of an action | flow | conservative, open
+=== state of an action | flow | conservative
 async function act(){return {to:page()};} export function a(){const [state]=useActionState(act,{to:""}); open(state.to);}
 === variable of the environment next to a value | no flow | none, open
 const place=(import.meta as any).env.PLACE||""; const list=(name:string,...more:any[])=>["k",place,name,...more]; export function a(){return list("a",{back:page()});} export function b(){const l:any=list("b"); open(l[1].back);}
@@ -182,7 +182,7 @@ function To({to,name}:any){return <a href={to}>{name}</a>;} export function A(){
 function To(props:any){return <a href={props.key}/>;} export function A(){return <To key={page()}/>;}
 === child of a component | flow | conservative
 function To({children}:any){return <a href={children}/>;} export function A(){return <To>{page()}</To>;}
-=== one of the children of a component | flow | conservative, open
+=== one of the children of a component | flow | conservative
 function To({children}:any){return <a href={children[1]}/>;} export function A(){return <To><b/>{page()}</To>;}
 === attributes from an object | flow | conservative
 function To(props:any){return <a href={props.to}/>;} export function A(){const all={to:page(),name:"n"}; return <To {...all}/>;}
@@ -205,7 +205,7 @@ import { createContext, useContext } from "react"; const At=createContext(""); f
 === component made by a call | may flow | none, open
 import { createElement } from "react"; function To({to}:any){return <a href={to}/>;} export function A(){return createElement(To,{to:page()});}
 === element whose attributes are read | may flow | none, open
-import { cloneElement } from "react"; function In({children}:any){open(children.props.href); return cloneElement(children,{});} export function A(){return <In><a href={page()}/></In>;}
+import { cloneElement } from "react"; function In({children}:any){open(children.props.title); return cloneElement(children,{});} export function A(){return <In><a title={page()}/></In>;}
 === component of the file's own factory | may flow | conservative, open
 /** @jsx h */ function h(tag:any,props:any){return tag(props);} function To({to}:any){return <a href={to}/>;} export function A(){return <To to={page()}/>;}
 === rows, one component each | flow | conservative
@@ -244,7 +244,11 @@ export function A(){const [text,setText]=useState(""); const save=()=>client.fro
 import type { ChangeEvent } from "react"; function pick(event:ChangeEvent<HTMLInputElement>){open(event.target.value);} export function A(){return <input onChange={pick}/>;}
 === typed: value a component gives | no flow | none, open
 function Pick({onPick}:any){return <button onClick={()=>onPick("/x")}/>;} export function A(){return <Pick onPick={(to:any)=>open(to.target)}/>;}
-=== typed: fields of a form | flow | conservative
+=== typed: fields of a form | flow | conservative, open
 export function A(){return <form onSubmit={(event)=>{const all=new FormData(event.currentTarget); open(all.get("to") as string);}}/>;}
-=== typed: handler that the program calls too | may flow | conservative, open
+=== typed: handler that the program calls too | may flow | conservative
 function go(event:any){open(event.target.value);} export function a(){go({target:{value:"/x"}}); return <button onClick={go}/>;}
+=== state of a hook that a component gives to its child function | may flow | none, open
+import { Image } from "pictures"; function useGuest(){const [guest,setGuest]=useState<any>(null); return {guest,load:()=>setGuest({site:page()})};} function Gate({children}:any){const {guest,load}=useGuest(); load(); return children({guest});} function Bar({guest}:any){return <><Image src={guest.site}/><a href={guest.site}/></>;} export function A(){return <Gate>{({guest}:any)=><Bar guest={guest}/>}</Gate>;}
+=== the same, with only a component of a package at the end | may flow | none, open
+import { Image } from "pictures"; function Gate({children}:any){return children({guest:{site:page()}});} function Bar({guest}:any){return <Image src={guest.site}/>;} export function A(){return <Gate>{({guest}:any)=><Bar guest={guest}/>}</Gate>;}

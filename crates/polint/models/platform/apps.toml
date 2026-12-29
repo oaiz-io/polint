@@ -28,6 +28,7 @@ methods = [
 [[app.factories]]
 names = ["@oaiz/sdk#client.bucket"]
 result = "@oaiz/sdk#client.bucket"
+shared = true
 methods = ["upload", "list", "get", "download", "remove", "search", "text"]
 
 # OaizQueryBuilder and the builders its methods give: each gives a builder again.
@@ -42,6 +43,7 @@ names = [
     "@oaiz/sdk#query.single",
 ]
 result = "@oaiz/sdk#query"
+shared = true
 methods = [
     "select", "insert", "upsert", "update", "delete", "eq", "neq", "gt", "gte", "lt", "lte",
     "like", "ilike", "in", "is", "not", "or", "order", "limit", "range", "single",
@@ -65,6 +67,7 @@ returns = ["$call0"]
 [[app.factories]]
 names = ["react#useState", "react#default.useState", "react#default.default.useState"]
 result = "react#state"
+shared = true
 methods = ["1"]
 
 [[app.callbacks]]
@@ -108,7 +111,7 @@ names = ["react#useSyncExternalStore", "react#default.useSyncExternalStore", "re
 paths = [""]
 param = 1
 [app.callbacks.value]
-calls = [{ param = 1 }, { param = 0, args = ["$open"] }]
+calls = [{ param = 1 }]
 returns = ["$call0"]
 
 [[app.callbacks]]

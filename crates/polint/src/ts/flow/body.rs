@@ -108,6 +108,8 @@ struct File<'a, 'db> {
     /// their only value.
     imports: HashMap<&'a str, Import<'db>>,
     required: HashMap<&'a str, (Module<'db>, &'a str)>,
+    /// The variables that hold the function a `useState` gives and nothing else.
+    setters: HashSet<(usize, &'a str)>,
     /// Each call's callee and arguments.
     calls: HashMap<CallSiteId, (&'a MirValue, &'a [PlaceId])>,
     /// Global names the file assigns, which then may not be the platform's.
@@ -216,6 +218,7 @@ impl<'a, 'db> File<'a, 'db> {
             shared: HashSet::new(),
             imports: HashMap::new(),
             required: HashMap::new(),
+            setters: HashSet::new(),
             calls: HashMap::new(),
             replaced: HashSet::new(),
             parameters: vec![BTreeMap::new(); bodies.len()],
@@ -255,6 +258,7 @@ impl<'a, 'db> File<'a, 'db> {
         }
         file.declare(bodies);
         file.capture(lowering);
+        file.setters = file.state_setters();
         file
     }
 
@@ -374,6 +378,55 @@ impl<'a, 'db> File<'a, 'db> {
         captured.extend(shared.iter().cloned());
         self.captured = captured;
         self.shared = shared;
+    }
+
+    /// The variables of `const [value, set] = useState()` that hold `set`.
+    fn state_setters(&self) -> HashSet<(usize, &'a str)> {
+        let mut written: HashMap<(usize, &'a str), bool> = HashMap::new();
+        let second = format!("{YIELDED}1");
+        for operation in &self.mir.output.operations {
+            let (MirOperationKind::Assign { place, value, .. }
+            | MirOperationKind::Bind { place, value }
+            | MirOperationKind::Write { place, value }) = &operation.kind
+            else {
+                continue;
+            };
+            let place = self.places[place];
+            let Some((_, name)) = declared_name(&place.root) else {
+                continue;
+            };
+            if !place.projections.is_empty() {
+                continue;
+            }
+            let body = operation.body.0 as usize;
+            let sets = matches!(value, MirValue::Place(value) if {
+                let value = self.places[value];
+                matches!(value.projections.as_slice(),
+                    [PlaceProjection::IndexUnknown { evidence }] if *evidence == second)
+                    && self.is_state(body, &value.root)
+            });
+            let first = !written.contains_key(&(body, name));
+            written.insert((body, name), first && sets);
+        }
+        written.retain(|(body, name), sets| {
+            *sets && !self.shared.contains(&(*body, name.to_string()))
+        });
+        written.into_keys().collect()
+    }
+
+    /// Whether a place is what a call of `useState` gives.
+    fn is_state(&self, body: usize, root: &PlaceRoot) -> bool {
+        let PlaceRoot::CallReturn { call } = root else {
+            return false;
+        };
+        let Some((MirValue::Place(callee), _)) = self.calls.get(call) else {
+            return false;
+        };
+        let external = self.external(body, self.places[callee]);
+        let model = external
+            .filter(|it| it.certain)
+            .and_then(|it| app_value(&it.name));
+        model.is_some_and(|model| matches!(model.operation, Some(Operation::State)))
     }
 
     /// The module a `require` or `import()` call loads.
@@ -835,9 +888,8 @@ struct Body<'l, 'db, 'a> {
     writes: Vec<PropertyWrite>,
     lengths: Vec<Length>,
     positions: Vec<(Operand, Slot, Pos)>,
-    constants: Vec<Slot>,
-    /// Reads of the environment.
-    texts: Vec<Slot>,
+    /// Constants written out, and reads of the environment.
+    plain: Vec<Slot>,
     /// Functions given to hooks, with the slot for what another one gives.
     others: Vec<(Slot, Slot)>,
     /// The components of tags, with the call for what the tag can be beside them.
@@ -915,8 +967,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             writes: Vec::new(),
             lengths: Vec::new(),
             positions: Vec::new(),
-            constants: Vec::new(),
-            texts: Vec::new(),
+            plain: Vec::new(),
             others: Vec::new(),
             tags: Vec::new(),
             lists: HashMap::new(),
@@ -1152,12 +1203,10 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         self.lowering
             .positions
             .extend(self.positions.into_iter().map(|read| (id, read)));
-        let constants = self.constants.into_iter();
+        let plain = self.plain.into_iter();
         let functions = self.closures.into_iter();
-        let texts = self.texts.into_iter();
         let held = &mut self.lowering.held;
-        held.extend(texts.map(|slot| ((id, slot), Held::Text)));
-        held.extend(constants.map(|slot| ((id, slot), Held::Constant)));
+        held.extend(plain.map(|slot| ((id, slot), Held::Plain)));
         held.extend(functions.map(|slot| ((id, slot), Held::Function)));
         let others = self.others.into_iter();
         let others = others.map(|(function, other)| (id, function, other));
@@ -1675,7 +1724,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             && count == place.projections.len()
             && self.is_environment(place)
         {
-            self.texts.push(slot);
+            self.plain.push(slot);
         }
         base
     }
@@ -1977,7 +2026,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 });
             }
             MirValue::Literal { .. } => {
-                self.constants.push(dst);
+                self.plain.push(dst);
                 self.out.unsure.text.insert(dst);
             }
             MirValue::Unknown { evidence } if EMPTY_VALUES.contains(&evidence.as_str()) => {}
@@ -2214,7 +2263,8 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 format!("{kind}:{}", external.name)
             })
             .or_else(|| method.map(|method| format!("member:{method}")));
-        if method.is_some_and(|method| MOVES_ELEMENTS.contains(&method)) && external.is_none() {
+        let own = external.is_some() || !targets.callees.is_empty();
+        if !own && method.is_some_and(|method| MOVES_ELEMENTS.contains(&method)) {
             // Each element can come to any position.
             let moved = self.element(args[0]);
             self.put(args[0], vec![Step::Deref, Step::Property], moved);
@@ -2592,7 +2642,9 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         let value = Step::Field(self.lowering.program.symbol(STATE));
         let state = Operand::Slot(self.array());
         let first = args.get(1).copied().unwrap_or(NOTHING);
-        self.put(state, vec![Step::Deref, value], first);
+        if callbacks.is_empty() || !self.is_function(first) {
+            self.put(state, vec![Step::Deref, value], first);
+        }
         for callback in callbacks {
             let first = self.slot();
             let callee = vec![Callee::External((*callback).to_string())];
@@ -2605,6 +2657,13 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             let at = self.key(at);
             self.put(Operand::Slot(dst), vec![Step::Deref, at], part);
         }
+    }
+
+    /// Whether a value is a function written in the body.
+    fn is_function(&self, value: Operand) -> bool {
+        value
+            .slot()
+            .is_some_and(|slot| self.closures.contains(&slot))
     }
 
     /// The value of a state.
@@ -2627,15 +2686,19 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         if targets.callees.is_empty() || !targets.callees.iter().all(sets) {
             return false;
         }
+        // Such a variable holds nothing else, whatever the call graph leaves open.
+        if let Some(name) = called_as(place).filter(|_| place.projections.is_empty())
+            && let Binding::Declared(owner) = self.file.binding(self.at, &name)
+            && self.file.setters.contains(&(owner, name.as_str()))
+        {
+            (targets.open, targets.unresolved) = (false, false);
+        }
         let value = Step::Field(self.lowering.program.symbol(STATE));
         let state = self.read_part(place, place.projections.len());
         let given = args.get(1).copied().unwrap_or(NOTHING);
-        self.put(state, vec![Step::Deref, value], given);
-        if targets.callbacks.is_empty()
-            && given
-                .slot()
-                .is_some_and(|slot| self.closures.contains(&slot))
-        {
+        if !self.is_function(given) {
+            self.put(state, vec![Step::Deref, value], given);
+        } else if targets.callbacks.is_empty() {
             targets.open = true; // It is not known what the function makes.
         }
         for (update, _) in std::mem::take(&mut targets.callbacks) {

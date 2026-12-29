@@ -547,8 +547,8 @@ page can render something else.
 | Followed | How |
 |---|---|
 | Props, `children` and `{...props}` of a component of the program | The component is called with the object of its attributes. `key` is not one of them |
-| `useState` | What is given to the function that sets the state, also through a custom hook or a prop, and what an update function returns. Each state is a place of its own, whatever the order of the writes |
-| `useMemo`, `useCallback`, `useSyncExternalStore`, `useActionState` | What the function returns |
+| `useState` | What is given to the function that sets the state, also through a custom hook, and what an update function returns. Each state is a place of its own, whatever the order of the writes |
+| `useMemo`, `useSyncExternalStore`, `useActionState` | What the function returns. `useCallback` gives the function itself |
 | `useQuery`, `useSuspenseQuery` | What `queryFn` gives is in `data`. Another query of the same key can also fill it, so `data` always has an unknown origin beside it |
 | Event handlers of a tag | The first parameter is an event, `react#Event` |
 
@@ -559,10 +559,12 @@ These are not followed, and named by an unknown value where something is lost:
   too): `LeavesProgram` into `<Tag>`.
 - Attributes a tag gets from an object, `<a {...rest}>`: `LeavesProgram` into
   `<a {...}>`. The same for `ref`, which the page fills.
-- A function given to a component as a prop, when the component calls it with a value
-  (`onPick(value)`, `children(value)`).
+- A function given to a component as a prop, also one that sets a state, when the
+  component calls it with a value (`onPick(value)`, `children(value)`).
 - `useReducer`, context, `useMutation`, `useInfiniteQuery`, and the `select` and
   `initialData` of a query.
+- Which of several results a value is: when one query gives the rows of different pages
+  and a component picks by a `kind`, the rows of each page can reach every page.
 - An element as a value: what `child.props` or `cloneElement` gives is of unknown origin.
 - A tag in a file that makes its elements with a function of the program (`@jsx`).
 

@@ -332,12 +332,12 @@ async function g(){return {c:input()};} export async function a(){exec((await g(
 async function g(){return {c:input()};} export async function a(){const {c}=await g(); exec(c);}
 === promise returned | flow | exact
 async function g(){return input();} function h(){return g();} async function k(){return h();} export async function a(){exec(await k());}
-=== jsx property | may flow | none, open
+=== jsx property | flow | conservative
 --- app.tsx
 import { exec } from "child_process";
 export function input(){return process.argv[2];}
 function C({cmd}:any){exec(cmd); return null;} export function a(){return <C cmd={input()}/>;}
-=== jsx child | may flow | none, open
+=== jsx child | flow | conservative
 --- app.tsx
 import { exec } from "child_process";
 export function input(){return process.argv[2];}

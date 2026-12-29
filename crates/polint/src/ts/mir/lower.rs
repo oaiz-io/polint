@@ -5074,7 +5074,9 @@ impl<'source> FunctionLowering<'source> {
         places: &mut PlaceTableBuilder,
         operations: &mut Vec<OperationDraft>,
     ) {
-        let held = self.temporary_shape(places, span);
+        // The element has the place where the tag starts.
+        let name = oxc_span::Span::new(span.start + 1, span.end);
+        let held = self.temporary_shape(places, name);
         let value = ValueDraft::Aggregate {
             kind: MirAggregateKind::Object,
             fields: props,

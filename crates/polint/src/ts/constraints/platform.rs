@@ -37,6 +37,9 @@ pub(crate) struct Factory {
     pub(crate) names: Vec<String>,
     pub(crate) result: String,
     pub(crate) methods: Vec<String>,
+    /// No program writes a method of the object, so all of them can be one.
+    #[serde(default)]
+    pub(crate) shared: bool,
 }
 
 #[derive(Debug, Deserialize)]

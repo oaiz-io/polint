@@ -74,21 +74,9 @@ impl TsFlowProgram {
 /// What a slot holds, where it is written there.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Held {
-    Constant,
-    /// Text that is not written there: a variable of the environment.
-    Text,
+    /// A constant that is written out, or a variable of the environment.
+    Plain,
     Function,
-}
-
-impl Held {
-    /// What a place holds that can have either.
-    fn or(self, other: Option<Held>) -> Option<Held> {
-        match (self, other?) {
-            (one, other) if one == other => Some(one),
-            (Held::Constant, Held::Text) | (Held::Text, Held::Constant) => Some(Held::Text),
-            _ => None,
-        }
-    }
 }
 
 /// What every body's translation reads, and what it leaves for the end.
@@ -508,8 +496,9 @@ impl<'db> Lowering<'db> {
     }
 
     /// A variable every body only gives constants holds one too: nothing can be
-    /// written below it, or read there. One they only give functions of the program
-    /// holds no other.
+    /// written below it. Its value is still followed, since a question can ask for it
+    /// by the variable's name. One they only give functions of the program holds no
+    /// other.
     fn settle_variables(&mut self) {
         let held = std::mem::take(&mut self.held);
         let mut cells: HashMap<String, Option<Held>> = HashMap::new();
@@ -530,15 +519,20 @@ impl<'db> Lowering<'db> {
                     let known = |slot| held.get(&(id as FnId, slot)).copied();
                     let now = slot.and_then(|slot| held_by(slot, copies, &known, 0));
                     let before = cells.entry(cell.clone()).or_insert(now);
-                    *before = before.and_then(|before| before.or(now));
+                    if *before != now {
+                        *before = None;
+                    }
                 }
             }
         }
-        let holds = |cell: Option<&String>, what| {
-            cell.is_some_and(|cell| cells.get(cell) == Some(&Some(what)))
-        };
+        let others = std::mem::take(&mut self.others);
+        let tags = std::mem::take(&mut self.tags);
+        // The functions of hooks and tags that a shared variable holds.
+        let mut asked: HashMap<(FnId, Slot), bool> = HashMap::new();
+        asked.extend(others.iter().map(|(id, given, _)| ((*id, *given), false)));
+        asked.extend(tags.iter().map(|(id, given, _)| ((*id, *given), false)));
         for (id, function) in self.program.functions.iter_mut().enumerate() {
-            for stmt in &mut function.stmts {
+            for stmt in &function.stmts {
                 let StmtKind::Load {
                     dst,
                     base: Operand::Slot(base),
@@ -548,35 +542,29 @@ impl<'db> Lowering<'db> {
                     continue;
                 };
                 let cell = function.globals.get(&base);
-                if holds(cell, Held::Constant) {
-                    function.unsure.text.insert(dst);
-                    let src = Operand::Const(0);
-                    stmt.kind = StmtKind::Copy { dst, src };
-                } else if holds(cell, Held::Text) {
-                    function.unsure.text.insert(dst);
-                    self.plain.insert((id as FnId, dst));
+                match cell.and_then(|cell| cells.get(cell)).copied().flatten() {
+                    Some(Held::Plain) => {
+                        function.unsure.text.insert(dst);
+                        self.plain.insert((id as FnId, dst));
+                    }
+                    Some(Held::Function) => {
+                        if let Some(known) = asked.get_mut(&(id as FnId, dst)) {
+                            *known = true;
+                        }
+                    }
+                    None => {}
                 }
             }
         }
-        let is_function = |function: &FlowFunction, given: Slot| {
-            function.stmts.iter().any(|stmt| match &stmt.kind {
-                StmtKind::Load {
-                    dst,
-                    base: Operand::Slot(base),
-                    step: Step::Deref,
-                } if *dst == given => holds(function.globals.get(base), Held::Function),
-                _ => false,
-            })
-        };
-        for (id, given, other) in std::mem::take(&mut self.others) {
-            let function = &mut self.program.functions[id as usize];
-            if is_function(function, given) {
+        for (id, given, other) in others {
+            if asked[&(id, given)] {
+                let function = &mut self.program.functions[id as usize];
                 function.unsure.outside.remove(&other);
             }
         }
-        for (id, component, other) in std::mem::take(&mut self.tags) {
-            let function = &mut self.program.functions[id as usize];
-            if is_function(function, component) {
+        for (id, component, other) in tags {
+            if asked[&(id, component)] {
+                let function = &mut self.program.functions[id as usize];
                 function.unsure.open.remove(&other);
                 let (dst, src) = (component, Operand::Const(0));
                 function.stmts[other as usize].kind = StmtKind::Copy { dst, src };
@@ -810,7 +798,7 @@ fn held_by(
         .iter()
         .map(|source| held_by(*source, copies, known, depth + 1));
     let first = held.next()??;
-    held.try_fold(first, |all, next| all.or(next))
+    held.all(|next| next == Some(first)).then_some(first)
 }
 
 /// The shared bodies for the accessors of one kind.

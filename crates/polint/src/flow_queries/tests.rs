@@ -198,11 +198,10 @@ fn differs(program: &Program, answer: &FlowAnswer) -> Option<String> {
     let expected = program.detail.is_none_or(|expected| expected == detail);
     (summary != program.answer || !honest || !expected).then(|| {
         format!(
-            "{}: expected {} {}, got {summary} {detail} {:?}",
+            "{}: expected {} {}, got {summary} {detail}",
             program.name,
             program.answer,
-            program.detail.unwrap_or_default(),
-            answer.unknowns
+            program.detail.unwrap_or_default()
         )
     })
 }
@@ -384,7 +383,8 @@ fn every_built_in_source_is_recognised() {
         "import { exec } from \"child_process\"; import * as express from \"express\"; \
          import * as http from \"node:http\"; import * as process_ from \"node:process\"; \
          import * as router from \"react-router-dom\"; import * as router_ from \"react-router\"; \
-         import * as sdk from \"@oaiz/sdk\";"
+         import * as sdk from \"@oaiz/sdk\"; \
+         import * as react from \"react\";"
             .to_string(),
     ];
     for source in &models.sources {
@@ -412,7 +412,9 @@ fn every_built_in_source_is_recognised() {
             let name = name.replace("@oaiz/sdk#", "sdk.");
             let name = name.replace("react-router-dom#", "router.");
             let name = name.replace("react-router#", "router_.");
-            let call = if name.starts_with("sdk.") { "()" } else { "" };
+            // A value that is read, or what a call gives.
+            let called = name.starts_with("sdk.") || name == "FormData";
+            let call = if called { "()" } else { "" };
             add("", format!("{name}{call}.x"));
         }
     }
@@ -427,6 +429,7 @@ fn every_built_in_source_is_recognised() {
                 .source(FlowSource::model("process_input"))
                 .source(FlowSource::model("page_url"))
                 .source(FlowSource::model("oaiz_read"))
+                .source(FlowSource::model("form_input"))
                 .sink(FlowSink::model("exec")),
         )
     };
@@ -470,6 +473,25 @@ export function byGlobal() { new Store().find(process.argv[2]); }
         [3]
     );
     assert!(lines(FlowSource::named(["text"]), FlowSink::returned()).contains(&2));
+}
+
+/// A secret that is written out is one wherever its variable is read.
+#[test]
+fn a_constant_is_found_by_the_name_of_its_variable() {
+    for text in [
+        "const password = \"x\"; export function a() { exec(password); }",
+        "let password = \"x\"; export function a() { exec(\"y\" + password); }",
+        "export function a() { const password = \"x\"; return () => exec(password); }",
+        "const password = process.env.WORD || \"x\"; export function a() { exec(password); }",
+    ] {
+        let files = [("app.ts".to_string(), format!("{HEAD}{text}\n"))];
+        let answer = ask(
+            &files,
+            FlowSource::named(["password"]),
+            FlowSink::model("exec"),
+        );
+        assert_eq!(answer.flows.len(), 1, "{text}");
+    }
 }
 
 /// Functions that call each other in one cycle, each writing a module variable
@@ -610,8 +632,8 @@ fn work_grows_no_faster_than_the_tags() {
         ));
         vec![("app.tsx".to_string(), text)]
     };
-    let shapes: [(&str, &dyn Fn(usize) -> Vec<(String, String)>); 2] =
-        [("one component", &row), ("a chain of components", &chain)];
+    type Files = dyn Fn(usize) -> Vec<(String, String)>;
+    let shapes: [(&str, &Files); 2] = [("one component", &row), ("a chain of components", &chain)];
     for (shape, files) in shapes {
         let ((small, _), (large, found)) = (work(&files(25)), work(&files(100)));
         assert_eq!(found, 1, "{shape}");

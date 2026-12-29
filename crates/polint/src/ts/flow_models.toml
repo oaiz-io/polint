@@ -103,6 +103,10 @@ fields = ["clipboardData"]
 kind = "form_input"
 parameter_type = "FormData"
 
+[[source]]
+kind = "form_input"
+functions = ["FormData"]
+
 # What a call of @oaiz/sdk 0.1.5030 reads: records other people wrote, files, and
 # answers of a model or a tool.
 

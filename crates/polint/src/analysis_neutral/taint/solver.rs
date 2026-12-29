@@ -2729,7 +2729,7 @@ impl<'p> Solver<'p> {
             self.share_with_arguments(id, fact, &mut derived);
             let unseen = derived
                 .drain(..)
-                .any(|(fact, _)| !text.contains(&fact.slot) && !self.holds(frame, fact));
+                .any(|(fact, _)| !text.contains(&fact.slot) && !self.may_hold(frame, fact));
             if unseen {
                 first = Some(first.map_or(line, |first| first.min(line)));
             }
@@ -3751,6 +3751,18 @@ impl<'p> Solver<'p> {
             (0..=path.len()).any(|len| facts.contains(&Fact::new(fact.slot, path.prefix(len))))
         };
         covered(fact.path) || self.unnamed(fact).is_some_and(covered)
+    }
+
+    /// Whether a frame holds a fact, or one on a property that a step of any name can
+    /// mean: the value was read from there.
+    fn may_hold(&self, frame: usize, fact: Fact) -> bool {
+        self.holds(frame, fact)
+            || fact.path.steps().contains(&Step::Property)
+                && self.frames[frame].facts.iter().any(|held| {
+                    held.slot == fact.slot
+                        && held.path.len() <= fact.path.len()
+                        && same_steps(held.path.steps(), fact.path.steps())
+                })
     }
 
     /// The path of a fact without the names of its properties, in a program where a

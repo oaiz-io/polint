@@ -360,7 +360,13 @@ impl Solve<'_> {
                         let client = if factory.methods.is_empty() {
                             Boundary::Method(result)
                         } else {
-                            Boundary::Client(result, call.result)
+                            // One name for each object follows it everywhere.
+                            let own = if factory.shared {
+                                usize::MAX
+                            } else {
+                                call.result
+                            };
+                            Boundary::Client(result, own)
                         };
                         pending.push((call.result, names.number(&client, Prefix::Direct)));
                     }
