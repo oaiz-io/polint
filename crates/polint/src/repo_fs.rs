@@ -679,6 +679,7 @@ pub(crate) fn write_repo_file_atomic(
 }
 
 /// Writes a file only if there is none, on every platform.
+#[cfg_attr(not(feature = "lang-typescript"), allow(dead_code))]
 pub(crate) fn write_repo_file_atomic_noclobber(
     root: &Path,
     relative_path: impl AsRef<Path>,

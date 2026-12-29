@@ -417,12 +417,13 @@ impl<'a> Position<'a> {
 
 /// A line and a column, both from 1.
 type Point = (u32, u32);
+/// The end and the position in [`Anchors`] of all that start at one point.
+type Starts = BTreeMap<Point, Vec<(Point, usize)>>;
 
 /// The calls or the functions of a package by file and by where they start.
 struct Places<'a> {
     what: &'static str,
-    /// The end and the position in [`Anchors`] of all that start at one point.
-    by_file: HashMap<&'a str, BTreeMap<Point, Vec<(Point, usize)>>>,
+    by_file: HashMap<&'a str, Starts>,
 }
 
 impl<'a> Places<'a> {
@@ -445,7 +446,7 @@ impl<'a> Places<'a> {
     }
 
     fn new(what: &'static str, spans: impl Iterator<Item = (usize, &'a str, &'a Span)>) -> Self {
-        let mut by_file = HashMap::<_, BTreeMap<_, Vec<_>>>::new();
+        let mut by_file = HashMap::<_, Starts>::new();
         for (at, file, span) in spans {
             let range = span.diagnostic_range();
             by_file
