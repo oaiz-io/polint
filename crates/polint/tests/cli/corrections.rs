@@ -223,7 +223,7 @@ fn a_rule_sees_the_corrected_calls_of_an_installed_package() {
     let edges = &repo.status()["files"][0]["installs"][0]["edges"];
     assert_eq!(edges[0]["reason"], "call: function changed", "{edges:#}");
     assert_eq!(
-        edges[1]["reason"], "the engine now proves this call",
+        edges[1]["reason"], "the engine proves this call",
         "{edges:#}"
     );
 }
@@ -458,6 +458,47 @@ if (got.length) throw new Error(`got out: ${{got.join(", ")}}`);
             );
             assert_eq!(containers(), "", "{driver}");
         }
+    }
+
+    /// The engine of Node lists a function that waits for a promise as if it had
+    /// called what runs next.
+    #[test]
+    #[ignore = "runs package code in Docker"]
+    fn a_function_that_waits_is_not_a_caller() {
+        let _turn = turn();
+        let repo = Repo::new();
+        repo.install(
+            "1.0.0",
+            "\
+function reply(value) { return { items: [value] }; }
+function each(value) { return value; }
+function now() { return 1; }
+async function run(promise) { now(); return (await promise.then(reply)).items.map(each); }
+module.exports = { run };
+",
+        );
+        record(
+            &repo,
+            "import dep from 'dep';\nawait dep.run(Promise.resolve(1));\n",
+        )
+        .success();
+        let path = repo
+            .root
+            .path()
+            .join(".polint/corrections/dep@1.0.0.recorded.json");
+        let file: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let mut edges = file["added"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|edge| {
+                let kind = edge["kind"].as_str().unwrap_or("call");
+                format!("{kind} {}", edge["target"]["function"].as_str().unwrap())
+            })
+            .collect::<Vec<_>>();
+        edges.sort();
+        assert_eq!(edges, ["call now", "callback each"], "{file:#}");
     }
 
     #[test]

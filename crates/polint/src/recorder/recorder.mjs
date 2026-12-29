@@ -32,7 +32,8 @@
 // (a builtin such as Array.prototype.map, or node internals) and the next
 // in-tree frame is a call site, the call is a callback invoked by the runtime
 // on behalf of that site. Calls whose stack reaches no in-tree frame (driver
-// calls, promise reactions, timers) are entries, not edges.
+// calls, promise reactions, timers) are entries, not edges. So is a call below
+// which V8 only lists async functions that wait for it.
 
 import { SourceMap, createRequire, isBuiltin, registerHooks, stripTypeScriptTypes } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -602,6 +603,9 @@ globalThis[PROBE] = function enter(id) {
     let runtimeBetween = false;
     for (let i = 1; i < frames.length; i += 1) {
       const frame = frames[i];
+      // V8 adds the functions that wait for this one, placed at their `await`.
+      // They did not call it, so the run loop is where this call came from.
+      if (frame.isAsync()) break;
       const info = inTreeFrame(frame);
       if (info === null) {
         if (isDriverFrame(frame)) break;
