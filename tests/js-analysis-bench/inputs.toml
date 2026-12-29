@@ -11,12 +11,6 @@
 # apart from every other table, for one comparison with earlier reports.
 schema_version = "polint-js-analysis-bench-inputs-1"
 
-# Every package tree and construct case runs only inside this image, with no
-# network, no credentials, a read-only root and all capabilities dropped.
-[sandbox]
-image = "node@sha256:dc26ae92c9fb15cf6b1d63e20f0944b2efe0f115b20e00be48fb23fceb061c54"
-node_version = "v24.22.3"
-
 # Fetched only for recording TSX sources under Docker.
 [recorder.parser]
 origin = "https://registry.npmjs.org/@babel/parser/-/parser-7.29.8.tgz"

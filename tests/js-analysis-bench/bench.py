@@ -57,6 +57,7 @@ import tarfile
 import tempfile
 import tomllib
 import urllib.request
+import uuid
 from pathlib import Path
 
 BENCH_DIR = Path(__file__).resolve().parent
@@ -64,12 +65,13 @@ REPO_ROOT = BENCH_DIR.parent.parent
 INPUTS = BENCH_DIR / "inputs.toml"
 CONSTRUCTS = BENCH_DIR / "constructs"
 OBSERVED = BENCH_DIR / "observed"
+# The recorder and the sandbox of `polint corrections create`.
+RECORDER = REPO_ROOT / "crates" / "polint" / "src" / "recorder"
 RULE_PACK = BENCH_DIR / "rule-pack"
 BASELINE = BENCH_DIR / "baseline"
 PACKAGES_DIR = REPO_ROOT / "research" / "evaluation-harness" / "repos" / "js-analysis-bench"
 SOURCE_SUFFIXES = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx")
 FETCH_MARKER = ".polint-js-bench-fetched"
-SANDBOX_MEMORY = "4g"
 JELLY_IMAGE = "polint-js-bench-jelly"
 JELLY_TIMEOUT_S = 900
 # A package's own test suite runs instrumented; node-forge's takes minutes.
@@ -81,7 +83,13 @@ def load_inputs() -> dict:
         data = tomllib.load(handle)
     if data.get("schema_version") != "polint-js-analysis-bench-inputs-1":
         raise SystemExit(f"unsupported schema in {INPUTS}")
+    data["sandbox"] = load_sandbox()
     return data
+
+
+def load_sandbox() -> dict:
+    """The image, fixed flags and blanked variables every container runs with."""
+    return json.loads((RECORDER / "sandbox.json").read_text())
 
 
 def select_packages(inputs: dict, only: str) -> list[dict]:
@@ -387,7 +395,7 @@ def npm_in_container(inputs: dict, directory: Path, npm_args: list[str]) -> None
         inputs["sandbox"]["image"],
         "npm", "--ignore-scripts", *npm_args,
     ]
-    completed = subprocess.run(argv, capture_output=True, text=True, timeout=900)
+    completed = run_container(argv, 900, capture_output=True, text=True)
     if completed.returncode != 0:
         raise SystemExit(f"npm {' '.join(npm_args)} failed in {directory}:\n{completed.stderr[-4000:]}")
 
@@ -448,18 +456,30 @@ def sandbox_flags(*, tmp_size: str, network: str = "none") -> list[str]:
     """The `docker run` flags every container of the bench runs third-party code with.
 
     Only npm, which installs modules and runs none of their code, gets a network."""
-    return [
-        "docker", "run", "--rm",
+    sandbox = load_sandbox()
+    flags = [
+        "docker", "run", *sandbox["flags"],
         "--user", f"{os.getuid()}:{os.getgid()}",
         "--network", network,
-        "--read-only",
         "--tmpfs", f"/tmp:rw,size={tmp_size}",
-        "--cap-drop", "ALL",
-        "--security-opt", "no-new-privileges",
-        "--pids-limit", "256",
-        "--memory", SANDBOX_MEMORY,
-        "-e", "HOME=/tmp",
     ]
+    if network == "none":
+        # Docker passes the proxy settings of the host's own configuration, a
+        # password included, into every container.
+        for name in sandbox["blank_environment"]:
+            flags += ["--env", f"{name}="]
+    return flags
+
+
+def run_container(argv: list[str], timeout: int, **options) -> subprocess.CompletedProcess:
+    """Run a `docker run` command, and on a timeout stop the container, not only the client."""
+    assert argv[:2] == ["docker", "run"]
+    name = f"polint-js-bench-{uuid.uuid4().hex}"
+    try:
+        return subprocess.run(["docker", "run", "--name", name, *argv[2:]], timeout=timeout, **options)
+    except BaseException:
+        subprocess.run(["docker", "rm", "--force", name], capture_output=True, check=False)
+        raise
 
 
 def sandbox_run(
@@ -489,6 +509,7 @@ def sandbox_run(
             "-e", f"BENCH_FILES={json.dumps(files)}",
             "-v", f"{tree}:/bench/pkg:ro",
             "-v", f"{OBSERVED}:/bench/observed:ro",
+            "-v", f"{RECORDER}:/recorder:ro",
             "-v", f"{scratch}:/out",
         ]
         if any(rel.endswith(".tsx") for rel in files):
@@ -510,9 +531,9 @@ def sandbox_run(
         argv += [
             "-w", "/bench/pkg",
             inputs["sandbox"]["image"],
-            "node", "--expose-internals", "--import", "/bench/observed/recorder.mjs", "-e", "0",
+            "node", "--expose-internals", "--import", "/recorder/recorder.mjs", "-e", "0",
         ]
-        completed = subprocess.run(argv, capture_output=True, text=True, timeout=RECORD_TIMEOUT_S)
+        completed = run_container(argv, RECORD_TIMEOUT_S, capture_output=True, text=True)
         if completed.returncode != 0:
             # The recorder catches driver errors and records them as failures,
             # so a non-zero exit is the container or node itself failing; a
@@ -687,7 +708,8 @@ def run_jelly(tree: Path, files: list[str], flags: list[str], out: Path) -> dict
     # graph it has.
     tool_argv = ["-j", "/out/cg.json", "-b", "/bench/pkg", "-i", str(JELLY_TIMEOUT_S - 60), "--ignore-unresolved",
                  "--no-print-progress", "--no-tty", *flags]
-    heap_mb = int(SANDBOX_MEMORY.rstrip("g")) * 1024 - 512
+    flags = load_sandbox()["flags"]
+    heap_mb = int(flags[flags.index("--memory") + 1].rstrip("g")) * 1024 - 512
     out.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="polint-js-bench-outside-") as scratch:
         os.chmod(scratch, 0o777)
@@ -700,7 +722,7 @@ def run_jelly(tree: Path, files: list[str], flags: list[str], out: Path) -> dict
             JELLY_IMAGE, *tool_argv, *files,
         ]
         started = time.monotonic()
-        completed = subprocess.run(argv, capture_output=True, text=True, timeout=JELLY_TIMEOUT_S)
+        completed = run_container(argv, JELLY_TIMEOUT_S, capture_output=True, text=True)
         wall_s = round(time.monotonic() - started, 1)
         result = Path(scratch) / "cg.json"
         if completed.returncode != 0 or not result.exists():

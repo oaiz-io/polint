@@ -1,8 +1,8 @@
-// Runtime call recorder for the JS/TS analysis benchmark.
+// Runtime call recorder of `polint corrections create` and of the JS/TS
+// analysis benchmark.
 //
-// Loaded with `node --expose-internals --import <this file>` inside the
-// benchmark sandbox (no network, no credentials, read-only package tree). It
-// never runs as part of `cargo test`; `bench.py record-observed` drives it.
+// Loaded with `node --expose-internals --import <this file>`, only ever inside
+// a sandbox container: no network, no credentials, read-only inputs.
 //
 // Modes (BENCH_MODE):
 //   calls    instrument every function in BENCH_FILES, run BENCH_DRIVER, and
@@ -13,7 +13,12 @@
 //   exports  load every file in BENCH_FILES without instrumentation and record
 //            the names it exports.
 //
-// BENCH_FILES is a JSON list of paths relative to BENCH_ROOT.
+// BENCH_FILES is a JSON list of paths relative to BENCH_ROOT. Without it, every
+// source file under BENCH_ROOT outside a nested `node_modules` is selected.
+//
+// With BENCH_DRIVER_AS_PACKAGE, BENCH_ROOT is an installed package and the
+// driver is outside it. The driver then imports that package, and what the
+// package can import, as if it were installed next to it.
 //
 // Output is one JSON document at exit or one per Vitest worker after its suite.
 //
@@ -45,7 +50,10 @@ const MODE = process.env.BENCH_MODE;
 const OUT = process.env.BENCH_OUT;
 const SOURCE_EXTENSIONS = new Set([".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"]);
 const PROBE = "__polintBenchEnter";
-const SELECTED = new Set(JSON.parse(process.env.BENCH_FILES));
+const SELECTED = process.env.BENCH_FILES
+  ? new Set(JSON.parse(process.env.BENCH_FILES))
+  : { has: (rel) => !rel.split("/").includes("node_modules") };
+const DRIVER = process.env.BENCH_DRIVER && path.resolve(process.env.BENCH_DRIVER);
 
 /** @type {Map<string, FileInfo>} instrumented file path -> mapping info */
 const files = new Map();
@@ -210,8 +218,20 @@ function loadFormat(url, context, nextLoad) {
   }
 }
 
+// Where the driver's imports resolve from. The package itself is looked up from
+// the directory it is installed in, so a copy of it nested inside it, or a
+// hoisted one further up, is never taken instead.
+function driverContext(specifier, context) {
+  if (!process.env.BENCH_DRIVER_AS_PACKAGE || context.parentURL !== pathToFileURL(DRIVER).href) return context;
+  const modules = ROOT.lastIndexOf(`${path.sep}node_modules${path.sep}`);
+  const name = ROOT.slice(modules + "/node_modules/".length).split(path.sep).join("/");
+  const itself = specifier === name || specifier.startsWith(`${name}/`);
+  return { ...context, parentURL: pathToFileURL(path.join(itself ? ROOT.slice(0, modules) : ROOT, "driver.mjs")).href };
+}
+
 if (!VITEST) registerHooks({
-  resolve(specifier, context, nextResolve) {
+  resolve(specifier, original, nextResolve) {
+    const context = driverContext(specifier, original);
     try {
       return nextResolve(specifier, context);
     } catch (error) {
@@ -683,14 +703,18 @@ if (VITEST) {
   }
 } else if (MODE === "calls") {
   process.on("exit", writeCalls);
-  const driver = path.resolve(process.env.BENCH_DRIVER);
-  process.on("uncaughtException", (error) => {
-    failures.push({ file: relative(driver), stage: "driver", error: String(error.message) });
-  });
+  const failed = (error) => {
+    const file = relative(DRIVER);
+    // The driver's own line, which the message does not name.
+    const place = String(error?.stack).split(pathToFileURL(DRIVER).href)[1];
+    const line = Number(/^:(\d+)/.exec(place ?? "")?.[1]) || undefined;
+    failures.push({ file, stage: "driver", error: String(error?.message ?? error), line });
+  };
+  process.on("uncaughtException", failed);
   try {
-    await import(pathToFileURL(driver).href);
+    await import(pathToFileURL(DRIVER).href);
   } catch (error) {
-    failures.push({ file: relative(driver), stage: "driver", error: String(error.message) });
+    failed(error);
   }
 } else if (MODE === "exports") {
   const result = {};
