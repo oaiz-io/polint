@@ -329,6 +329,14 @@ jobs:
           POLINT_REQUIRE_TS_TYPESCRIPT: "1"
         run: cargo test ${{ matrix.test-args }}
 
+      # These run package code, so they need the pinned image, which polint
+      # itself never downloads.
+      - name: recorder sandbox tests (Docker)
+        if: matrix.cache-key == 'integration-tests'
+        run: |
+          docker pull --quiet "$(jq -r .image crates/polint/src/recorder/sandbox.json)"
+          cargo test -p polint --test cli --all-features --locked -- --ignored corrections::docker
+
 
   test-platform:
     name: "${{ matrix.os }} — lib tests"

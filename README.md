@@ -167,6 +167,7 @@ polint check --timings                             # per-rule execution timings 
 polint check --jobs 50%                            # cap parallel work; default is 80% of CPUs
 polint baseline create                             # adopt in an existing repo
 polint ignores --stat                              # find suppressions to fix
+polint corrections status                          # corrections to the call graph of packages
 polint cache status                                # inspect checkout, sidecar, and shared caches
 polint inspect rule --format json                  # versioned JSON surfaces
 ```
@@ -182,6 +183,7 @@ it with `jq` rather than pasting the whole file into a prompt.
 - [Review rules](docs/REVIEW-RULES.md)
 - [Baselines](docs/BASELINES.md)
 - [Comment ignores](docs/IGNORE-COMMENTS.md)
+- [Corrections](docs/CORRECTIONS.md)
 - [Cache](docs/CACHE.md)
 - [GitHub Action](docs/GITHUB-ACTION.md)
 - [Agent playbook](docs/AGENT-PLAYBOOK.md)
