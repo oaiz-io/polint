@@ -8,10 +8,9 @@ use oxc_ast::ast::{
     ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, CallExpression, Class,
     ClassElement, ExportDefaultDeclaration, ExportDefaultDeclarationKind, Expression,
     FormalParameters, Function, IdentifierReference, ImportExpression, JSXAttribute,
-    JSXAttributeName, MethodDefinitionKind,
-    NewExpression, ObjectProperty, Program, PropertyKey, PropertyKind, Statement, TSType,
-    TSTypeName, TaggedTemplateExpression, UpdateExpression, VariableDeclaration,
-    VariableDeclarator,
+    JSXAttributeName, MethodDefinitionKind, NewExpression, ObjectProperty, Program, PropertyKey,
+    PropertyKind, Statement, StaticMemberExpression, TSType, TSTypeName, TaggedTemplateExpression,
+    UpdateExpression, VariableDeclaration, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
 use oxc_semantic::ScopeFlags;
@@ -35,6 +34,9 @@ pub(crate) const SPREAD_ARGUMENT: &str = "spread argument";
 pub(crate) const NAMES: &str = "property name";
 /// The projection of an iterable that stands for each value it yields.
 pub(crate) const ITERATED: &str = "iterator element";
+/// What the projection of an iterable starts with that stands for the value it
+/// yields at one position, which follows.
+pub(crate) const YIELDED: &str = "iterator element ";
 /// The projection of a class that stands for what it inherits from its parent.
 pub(crate) const INHERITED: &str = "inherited properties";
 
@@ -117,6 +119,9 @@ pub(crate) struct FileSyntax {
     pub(crate) attributes: BTreeMap<CallSiteId, String>,
     /// The functions the file's tags can call to make an element.
     pub(crate) factories: Vec<String>,
+    /// The file names `Symbol.iterator`: an object of the program can say itself
+    /// what iterating it gives.
+    pub(crate) iterates: bool,
     /// Every call and callable written in the file, to find what was not lowered.
     pub(crate) calls: BTreeMap<CallSiteId, Span>,
 }
@@ -422,6 +427,12 @@ impl<'a> Visit<'a> for Reader<'_> {
     fn visit_tagged_template_expression(&mut self, tagged: &TaggedTemplateExpression<'a>) {
         self.call(normalized_tagged_template_span(tagged));
         walk::walk_tagged_template_expression(self, tagged);
+    }
+
+    fn visit_static_member_expression(&mut self, member: &StaticMemberExpression<'a>) {
+        let name = member.property.name.as_str();
+        self.out.iterates |= matches!(name, "iterator" | "asyncIterator");
+        walk::walk_static_member_expression(self, member);
     }
 
     fn visit_jsx_attribute(&mut self, attribute: &JSXAttribute<'a>) {

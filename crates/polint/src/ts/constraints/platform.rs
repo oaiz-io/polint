@@ -33,7 +33,8 @@ pub(crate) struct App {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Factory {
-    pub(crate) name: String,
+    /// The calls that give the object, and the name its methods go by.
+    pub(crate) names: Vec<String>,
     pub(crate) result: String,
     pub(crate) methods: Vec<String>,
 }
@@ -171,7 +172,8 @@ fn parse(source: &str) -> Result<Platform, String> {
             || !app.jsx_event.contains('#')
             || app.globals.iter().any(String::is_empty)
             || app.factories.iter().any(|f| {
-                !f.name.contains('#')
+                f.names.is_empty()
+                    || f.names.iter().any(|name| !name.contains('#'))
                     || !f.result.contains('#')
                     || f.methods.iter().any(String::is_empty)
             })

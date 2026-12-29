@@ -71,6 +71,24 @@ functions = [
     "react-router#useLocation",
 ]
 
+# What a call of @oaiz/sdk 0.1.5030 reads: records other people wrote, files, and
+# answers of a model or a tool.
+
+[[source]]
+kind = "oaiz_read"
+functions = [
+    "@oaiz/sdk#query.select", "@oaiz/sdk#client.rpc", "@oaiz/sdk#client.listUsers",
+    "@oaiz/sdk#client.auth.getUser", "@oaiz/sdk#client.auth.getSession",
+    "@oaiz/sdk#client.bucket.list", "@oaiz/sdk#client.bucket.get",
+    "@oaiz/sdk#client.bucket.download", "@oaiz/sdk#client.bucket.search",
+    "@oaiz/sdk#client.bucket.text", "@oaiz/sdk#client.files.get",
+    "@oaiz/sdk#client.eventFiles.blob", "@oaiz/sdk#client.runs.start",
+    "@oaiz/sdk#client.runs.follow", "@oaiz/sdk#client.runs.get", "@oaiz/sdk#client.runs.list",
+    "@oaiz/sdk#client.tools.run", "@oaiz/sdk#client.llm.call", "@oaiz/sdk#client.chat.send",
+    "@oaiz/sdk#client.chat.sessions.get", "@oaiz/sdk#client.conversations.history",
+    "@oaiz/sdk#client.conversations.follow",
+]
+
 # Runs a command.
 
 [[sink]]
@@ -222,6 +240,51 @@ functions = [
 ]
 own_result = true
 
+# Written to OAIZ: rows, the arguments of a database function, and files.
+
+[[sink]]
+kind = "oaiz_write"
+functions = ["@oaiz/sdk#query.insert", "@oaiz/sdk#query.upsert", "@oaiz/sdk#query.update"]
+arguments = [0]
+
+[[sink]]
+kind = "oaiz_write"
+functions = ["@oaiz/sdk#client.rpc"]
+arguments = [1]
+
+[[sink]]
+kind = "oaiz_write"
+functions = [
+    "@oaiz/sdk#client.bucket.upload", "@oaiz/sdk#client.files.upload",
+    "@oaiz/sdk#client.eventFiles.upload",
+]
+arguments = [0, 1]
+
+[[sink]]
+kind = "oaiz_event"
+functions = ["@oaiz/sdk#client.events.publish"]
+arguments = [0]
+
+# Starts work: a workflow, a tool, a model or a chat turn.
+
+[[sink]]
+kind = "oaiz_action"
+functions = [
+    "@oaiz/sdk#client.runs.start", "@oaiz/sdk#client.llm.call", "@oaiz/sdk#client.chat.send",
+    "@oaiz/sdk#client.chat.approve", "@oaiz/sdk#client.chat.decline",
+]
+arguments = [0]
+
+[[sink]]
+kind = "oaiz_action"
+functions = ["@oaiz/sdk#client.tools.run"]
+arguments = [0, 1]
+
+[[sink]]
+kind = "oaiz_action"
+functions = ["@oaiz/sdk#client.conversations.send"]
+arguments = [2]
+
 # The result is a number or a boolean, never text.
 
 [[sanitizer]]
@@ -234,6 +297,14 @@ functions = [
     "isNaN", "isFinite", "Array.isArray", "Number.isInteger", "Number.isNaN", "Number.isFinite",
     "Number.isSafeInteger", "Math.abs", "Math.ceil", "Math.floor", "Math.max", "Math.min",
     "Math.random", "Math.round", "Math.trunc", "Date.now", "clearTimeout", "clearInterval",
+]
+
+# The name of a table, a bucket or an app is not in what is read there.
+
+[[opaque]]
+functions = [
+    "@oaiz/sdk#createClient", "@oaiz/sdk#client.from", "@oaiz/sdk#client.bucket",
+    "@oaiz/sdk#client.database",
 ]
 
 [[opaque]]
@@ -264,6 +335,20 @@ functions = [
     "Error", "TypeError", "RangeError", "path#join", "path#resolve", "path#relative", "util#format",
 ]
 from = "any"
+to = "result"
+
+# A filter or an order picks rows: its arguments are not in them.
+
+[[propagator]]
+functions = [
+    "@oaiz/sdk#query.delete", "@oaiz/sdk#query.eq", "@oaiz/sdk#query.neq",
+    "@oaiz/sdk#query.gt", "@oaiz/sdk#query.gte", "@oaiz/sdk#query.lt", "@oaiz/sdk#query.lte",
+    "@oaiz/sdk#query.like", "@oaiz/sdk#query.ilike", "@oaiz/sdk#query.in",
+    "@oaiz/sdk#query.is", "@oaiz/sdk#query.not", "@oaiz/sdk#query.or",
+    "@oaiz/sdk#query.order", "@oaiz/sdk#query.limit", "@oaiz/sdk#query.range",
+    "@oaiz/sdk#query.single",
+]
+from = "receiver"
 to = "result"
 
 # The third argument is the text the output is indented with.

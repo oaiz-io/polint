@@ -21,7 +21,7 @@ use crate::internal_core::{FileId, Span};
 use crate::ts::constraints::platform::{self, Invocation, Method, Operation};
 use crate::ts::mir::{
     BodyShape, Bytes, ClassShape, EITHER, INHERITED, ITERATED, NAMES, OR, Role, SPREAD,
-    SPREAD_ARGUMENT, TAG, ValueMir,
+    SPREAD_ARGUMENT, TAG, ValueMir, YIELDED,
 };
 
 /// Written values that carry nothing a source could have put there.
@@ -48,6 +48,19 @@ const PROTOTYPE: &str = "__proto__";
 
 /// The globals that are the window, whose members are the page's own.
 const WINDOW: &[&str] = &["window", "self", "globalThis", "document", "location"];
+
+/// Methods that move the elements of the array they are called on.
+const MOVES_ELEMENTS: &[&str] = &[
+    "sort",
+    "reverse",
+    "splice",
+    "shift",
+    "unshift",
+    "copyWithin",
+];
+
+/// The most elements of an array whose positions are told apart.
+const POSITIONS: usize = 16;
 
 /// The most arguments of a platform method, whose model numbers them. A spread
 /// argument can be any of them.
@@ -104,6 +117,7 @@ struct File<'a, 'db> {
 
 pub(super) fn lower_file(lowering: &mut Lowering<'_>, source: &SourceFile, mir: &ValueMir) {
     let file = File::new(lowering, source, mir);
+    lowering.iterates |= mir.syntax.iterates;
     for (class, shape) in &mir.syntax.classes {
         file.class(lowering, *class, shape, source);
     }
@@ -812,6 +826,10 @@ struct Body<'l, 'db, 'a> {
     reads: Vec<PropertyRead>,
     writes: Vec<PropertyWrite>,
     lengths: Vec<Length>,
+    positions: Vec<(Operand, Slot, Pos)>,
+    constants: Vec<Slot>,
+    /// Arrays written out where they are used, by their number of elements.
+    lists: HashMap<Slot, usize>,
     created: Vec<Created>,
     bindings: Vec<(Slot, Sym)>,
     /// Writes to the prototype every object of a class reads from.
@@ -880,6 +898,9 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             reads: Vec::new(),
             writes: Vec::new(),
             lengths: Vec::new(),
+            positions: Vec::new(),
+            constants: Vec::new(),
+            lists: HashMap::new(),
             created: Vec::new(),
             bindings: Vec::new(),
             prototypes: BTreeSet::new(),
@@ -1094,6 +1115,10 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             !matches!(construct.as_str(), JSX | PROTOTYPE | "prototype")
         };
         let opaque = self.out.unsure.untracked.iter().any(opaque);
+        if opaque {
+            let file = self.file.path.to_string();
+            self.lowering.unseen_writers.insert(file);
+        }
         if opaque || self.file.shapes[self.at].generator {
             self.out.unsure.may = (0..self.out.stmts.len() as u32).collect();
         }
@@ -1104,6 +1129,12 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         self.lowering
             .lengths
             .extend(self.lengths.into_iter().map(|length| (id, length)));
+        self.lowering
+            .positions
+            .extend(self.positions.into_iter().map(|read| (id, read)));
+        self.lowering
+            .constants
+            .extend(self.constants.into_iter().map(|slot| (id, slot)));
         self.lowering.bindings.extend(
             self.bindings
                 .into_iter()
@@ -1496,16 +1527,20 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             PlaceProjection::IndexUnknown { evidence } => match evidence.as_str() {
                 NAMES => (Step::Names, true),
                 ITERATED | SPREAD | SPREAD_ARGUMENT => (Step::Property, true),
-                _ => (Step::Property, false),
+                position => match position.strip_prefix(YIELDED) {
+                    Some(position) => (self.key(position), true),
+                    None => (Step::Property, false),
+                },
             },
             PlaceProjection::Deref | PlaceProjection::CallReturn(_) => (Step::Property, false),
         }
     }
 
-    /// A property by name. Numbered ones are elements: `a[0]` and `a[i]` can be
-    /// the same.
+    /// A property by name. A number can be written in several ways, and only the
+    /// plain one is a name: `a[1.0]` is `a[1]`.
     fn key(&mut self, name: &str) -> Step {
-        if name.starts_with(|first: char| first.is_ascii_digit()) {
+        let number = name.starts_with(|first: char| first.is_ascii_digit());
+        if number && !name.parse().is_ok_and(|at: u32| at.to_string() == name) {
             Step::Property
         } else {
             Step::Field(self.lowering.program.symbol(name))
@@ -1532,7 +1567,8 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             let dst = self.slot();
             self.push(StmtKind::Load { dst, base, step });
             // Awaiting anything but a promise gives the thing itself.
-            self.copy(dst, base);
+            let stmt = self.push(StmtKind::Copy { dst, src: base });
+            self.out.unsure.awaited.insert(stmt);
             return Operand::Slot(dst);
         }
         let object = self.load(base, Step::Deref);
@@ -1547,6 +1583,10 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         } else {
             self.maybe(load)
         };
+        if matches!(projection, PlaceProjection::IndexUnknown { evidence } if evidence.starts_with(YIELDED))
+        {
+            self.positions.push((object, dst, self.pos));
+        }
         self.reads.push(PropertyRead {
             function: 0,
             stmt,
@@ -1768,7 +1808,8 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
     /// An attribute of a tag. A plain tag is named `jsx#a`, and a component of a
     /// package as the package exports it. A component of the program has no name.
     fn attribute(&mut self, tag: &PlaceFact, name: &str, value: Operand) {
-        let plain = matches!(&tag.root, PlaceRoot::Unknown { evidence } if evidence.starts_with(TAG));
+        let plain =
+            matches!(&tag.root, PlaceRoot::Unknown { evidence } if evidence.starts_with(TAG));
         let mut place = tag.clone();
         let property = PlaceProjection::Property(name.to_string());
         place.projections.push(property);
@@ -1812,6 +1853,10 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             }
             MirValue::Aggregate { kind, fields } => {
                 self.push(StmtKind::Alloc { dst });
+                let named = fields.iter().all(|field| field.name.is_some());
+                if *kind == MirAggregateKind::Array && named && fields.len() <= POSITIONS {
+                    self.lists.insert(dst, fields.len());
+                }
                 for field in fields {
                     self.member(dst, *kind, field.name.as_deref(), &field.value);
                 }
@@ -1826,6 +1871,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 });
             }
             MirValue::Literal { .. } => {
+                self.constants.push(dst);
                 self.out.unsure.text.insert(dst);
             }
             MirValue::Unknown { evidence } if EMPTY_VALUES.contains(&evidence.as_str()) => {}
@@ -1843,6 +1889,12 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         name: Option<&str>,
         value: &MirValue,
     ) {
+        let step = match (name, kind) {
+            (Some(name), MirAggregateKind::Object) => self.key(name),
+            // A long table is one place.
+            (Some(at), MirAggregateKind::Array) if self.lists.contains_key(&object) => self.key(at),
+            _ => Step::Property,
+        };
         let object = Operand::Slot(object);
         if let MirValue::Place(id) = value
             && let place = self.file.places[id]
@@ -1866,10 +1918,6 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             }
             return;
         }
-        let step = match (name, kind) {
-            (Some(name), MirAggregateKind::Object) => self.key(name),
-            _ => Step::Property,
-        };
         let slot = self.slot();
         self.value(value, slot);
         if let (Some(name), MirAggregateKind::Object) = (name, kind) {
@@ -2040,6 +2088,11 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 format!("{kind}:{}", external.name)
             })
             .or_else(|| method.map(|method| format!("member:{method}")));
+        if method.is_some_and(|method| MOVES_ELEMENTS.contains(&method)) && external.is_none() {
+            // Each element can come to any position.
+            let moved = self.element(args[0]);
+            self.put(args[0], vec![Step::Deref, Step::Property], moved);
+        }
         let numbered = self.platform_arguments(&args, spread);
         let (applied, translated) = self.platform_call(
             &mut targets,
@@ -2101,6 +2154,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             installs: false,
             settled,
             shares: model.as_deref().is_some_and(shares_arguments),
+            by_model: !targets.callees.is_empty() && targets.callees.iter().all(is_client_method),
             kept: false,
             error: None,
             given_to: None,
@@ -2287,6 +2341,11 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             targets.open |= targets.unresolved || !targets.callbacks.is_empty();
             return (false, false);
         };
+        if name == Some("global:Promise.all") && targets.callees.is_empty() {
+            self.settle_all(args.get(1).copied().unwrap_or(NOTHING), dst);
+            targets.unresolved = false;
+            return (true, !targets.open && external.is_some_and(|it| it.certain));
+        }
         let mut handled = false;
         let callbacks = std::mem::take(&mut targets.callbacks);
         let methods: BTreeSet<&str> = callbacks
@@ -2336,6 +2395,26 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         };
         self.apply(model, &[], args, dst, flat);
         (true, certain && !targets.open)
+    }
+
+    /// `Promise.all`: a promise of what each element settles to, at its position.
+    fn settle_all(&mut self, elements: Operand, dst: Slot) {
+        self.push(StmtKind::Alloc { dst });
+        // A variable's list can have got more elements.
+        let written = |list: &Slot| !self.out.names.contains_key(list);
+        let list = elements.slot().filter(written);
+        let list = list.and_then(|list| self.lists.get(&list));
+        let steps: Vec<Step> = match list.copied() {
+            Some(count) => (0..count).map(|at| self.key(&at.to_string())).collect(),
+            None => vec![Step::Property],
+        };
+        let object = self.load(elements, Step::Deref);
+        for step in steps {
+            let element = self.load(object, step);
+            let settled = self.part(element, &PlaceProjection::AwaitResult);
+            let place = vec![Step::Settled, Step::Deref, step];
+            self.put(Operand::Slot(dst), place, settled);
+        }
     }
 
     /// Runs one platform method: its callbacks, stores and result.
@@ -2389,14 +2468,37 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 self.put(args[0], element.clone(), *value);
             }
         }
+        // Every value is read before one is stored: a list and its elements can go to
+        // one place, and what is found below it there is not written by that.
+        let mut stores = Vec::new();
         for store in &model.stores {
+            let has = |value: &str| {
+                let mut stores = model.stores.iter();
+                stores.any(|other| {
+                    other.base == store.base && other.field == store.field && other.value == value
+                })
+            };
+            // A value, and what it settles to: together the value as it is awaited.
+            if has(&format!("{}.$fulfilled", store.value)) {
+                continue;
+            }
             // `map` and `flatMap` share a model. Only the second gives the
             // elements of what its callback returned.
             if store.value.starts_with("$call") && store.value.ends_with(".$elements") && !flat {
                 continue;
             }
-            let value = self.token(&store.value, args, &results, dst);
+            let plain = store.value.strip_suffix(".$fulfilled");
+            let value = match plain.filter(|plain| has(plain)) {
+                Some(plain) => {
+                    let value = self.token(plain, args, &results, dst);
+                    self.part(value, &PlaceProjection::AwaitResult)
+                }
+                None => self.token(&store.value, args, &results, dst),
+            };
             let base = self.token(&store.base, args, &results, dst);
+            stores.push((store, base, value));
+        }
+        for (store, base, value) in stores {
             match store.field.as_str() {
                 "$elements" => self.put(base, element.clone(), value),
                 "$keys" => self.put(base, vec![Step::Deref, Step::Names], value),
@@ -2463,6 +2565,21 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         }
         value
     }
+}
+
+/// Whether a callee is a method of an object a library's factory gives, which the
+/// call graph names by following that object.
+fn is_client_method(callee: &Callee) -> bool {
+    let Callee::External(name) = callee else {
+        return false;
+    };
+    let app = platform::embedded().and_then(|platform| platform.app.as_ref());
+    app.is_some_and(|app| {
+        app.factories.iter().any(|factory| {
+            let method = name.strip_prefix(&factory.result);
+            method.is_some_and(|method| method.starts_with('.'))
+        })
+    })
 }
 
 /// Whether a platform method's result can be, or hold, a part of an argument.

@@ -354,7 +354,7 @@ impl Solve<'_> {
                 paths.bound |= bound;
                 paths.direct |= !bound;
                 for factory in &app.factories {
-                    if factory.name == label {
+                    if factory.names.iter().any(|name| name == label) {
                         let client = Boundary::Client(factory.result.as_str().into(), call.result);
                         pending.push((call.result, names.number(&client, Prefix::Direct)));
                     }

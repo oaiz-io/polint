@@ -1862,7 +1862,7 @@ impl<'p> Solver<'p> {
                         continue;
                     }
                     out.extend(dst.map(Fact::whole));
-                    if found.is_some_and(|call| call.known) {
+                    if shape.by_model || found.is_some_and(|call| call.known) {
                         continue;
                     }
                     // An unknown callee can also fill an object it is given, and
@@ -2119,8 +2119,12 @@ impl<'p> Solver<'p> {
                 self.fill_behind(frame, fact, value, &mut derived);
             }
             // Moves out of the fact's slot.
+            let settled = fact.path.steps().first() == Some(&Step::Settled);
             for edge_id in body.by_src[slot].iter().filter(|_| behind.is_none()) {
                 let edge = &body.edges[*edge_id as usize];
+                if settled && function.unsure.awaited.contains(&edge.stmt) {
+                    continue;
+                }
                 if let Some(mut path) =
                     forward(&fact.path, edge.src_path.steps(), edge.dst_path.steps(), k)
                 {
@@ -3309,7 +3313,9 @@ impl<'p> Solver<'p> {
                 }
             }
         }
+        let said = own_result || !propagators.is_empty() || !cleaning.is_empty();
         if (unmodelled || (propagators.is_empty() && !own_result))
+            && !(shape.by_model && said)
             && let Some(dst) = dst
             && position.is_some()
         {

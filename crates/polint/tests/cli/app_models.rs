@@ -181,6 +181,7 @@ fn sdk_client_methods_follow_the_factory_across_modules() {
         r#"import { api } from "./client";
 export function write() {
     api.from("items"); api.rpc("save"); api.auth.getUser(); api.events.publish({});
+    api.from("items").select("name").eq("id", 1); api.bucket("files").list();
 }
 export function other(api: any) { api.from("items"); }
 "#,
@@ -199,10 +200,15 @@ export const api = make({});"#,
         external,
         [
             "@oaiz/sdk#client.auth.getUser Conservative Model",
+            "@oaiz/sdk#client.bucket Conservative Model",
+            "@oaiz/sdk#client.bucket.list Conservative Model",
             "@oaiz/sdk#client.events.publish Conservative Model",
             "@oaiz/sdk#client.from Conservative Model",
+            "@oaiz/sdk#client.from Conservative Model",
             "@oaiz/sdk#client.rpc Conservative Model",
-            "@oaiz/sdk#createClient Conservative Syntactic"
+            "@oaiz/sdk#createClient Conservative Syntactic",
+            "@oaiz/sdk#query.eq Conservative Model",
+            "@oaiz/sdk#query.select Conservative Model"
         ]
     );
 }

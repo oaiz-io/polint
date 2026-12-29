@@ -2,8 +2,7 @@ mod control;
 
 use super::values::{
     EITHER, FileSyntax, INHERITED, ITERATED, NAMES, OR, Role, SPREAD, SPREAD_ARGUMENT, TAG,
-    ValueMir, assigns,
-    hoisted_names, property_name, read_syntax,
+    ValueMir, YIELDED, assigns, hoisted_names, property_name, read_syntax,
 };
 use control::{Control, Label, Step};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2787,8 +2786,11 @@ impl<'source> FunctionLowering<'source> {
             BindingPattern::ArrayPattern(array) => {
                 // Opening, advancing and closing the iterator can all throw.
                 self.implicit_throw(interner, operations, array.span);
-                for element in array.elements.iter().flatten() {
-                    let value = self.part(places, source.as_ref(), iterated());
+                for (at, element) in array.elements.iter().enumerate() {
+                    let Some(element) = element else {
+                        continue;
+                    };
+                    let value = self.part(places, source.as_ref(), yielded(at));
                     self.lower_binding_pattern_expressions(
                         interner,
                         element,
@@ -5486,10 +5488,10 @@ impl<'source> FunctionLowering<'source> {
                 &object.rest
             }
             AssignmentTarget::ArrayAssignmentTarget(array) => {
-                for item in &array.elements {
+                for (at, item) in array.elements.iter().enumerate() {
                     if let Some(item) = item {
                         let (target, default) = split(item);
-                        let value = self.part(places, source.as_ref(), iterated());
+                        let value = self.part(places, source.as_ref(), yielded(at));
                         self.lower_assignment_element(
                             interner,
                             target,
@@ -6613,6 +6615,11 @@ fn named_or_unknown(name: Option<String>) -> PlaceProjection {
 
 fn iterated() -> PlaceProjection {
     index_unknown(ITERATED)
+}
+
+/// The value an iterable yields at a position.
+fn yielded(at: usize) -> PlaceProjection {
+    index_unknown(&format!("{YIELDED}{at}"))
 }
 
 /// The position of the last property whose key or value assigns a variable.

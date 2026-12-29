@@ -186,7 +186,7 @@ async function g(){return input();} export function a(){g().then((v)=>v+"x").the
 async function g(){return input();} export async function a(){const x=await g().then((v)=>v+"x"); exec(x);}
 === callback: resolve then | flow | conservative
 export function a(){Promise.resolve(input()).then((v)=>{exec(v);});}
-=== callback: Promise.all | may flow | conservative, open
+=== callback: Promise.all | flow | conservative
 async function g(){return input();} export async function a(){const [x]=await Promise.all([g()]); exec(x);}
 === callback: catch | may flow | none, open
 async function g(){throw input();} export function a(){g().catch((e)=>{exec(e);});}
@@ -587,7 +587,7 @@ export function a(){let x,y; x=y=input(); exec(x);}
 export function a(){const o:any={}; const x=o.c=input(); exec(x);}
 === swap | flow | conservative
 export function a(){let x=input(),y="ls"; [x,y]=[y,x]; exec(y);}
-=== swap safe | may flow | conservative
+=== swap safe | no flow | none
 export function a(){let x=input(),y="ls"; [x,y]=[y,x]; exec(x);}
 === exp middleware chain | may flow | none, open
 --- app.js

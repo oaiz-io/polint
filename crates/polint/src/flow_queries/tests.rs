@@ -5,6 +5,7 @@ use rayon::prelude::*;
 
 use crate::analysis_kernel::{AnalysisKernel, KernelInput};
 use crate::analysis_neutral::taint::ir::{FlowFunction, FlowProgram, Pos};
+use crate::analysis_neutral::taint::models::Place;
 use crate::analysis_neutral::taint::solver::{self, SinkSpec, SourceSpec};
 use crate::analysis_plan::AnalysisPlan;
 use crate::cache::Cache;
@@ -31,18 +32,23 @@ declare const outside: any;
 const PAGE_PROGRAMS: &str = include_str!("page_programs.txt");
 
 const PAGE_HEAD: &str = "import { Link } from \"react-router-dom\";
+import { createClient } from \"@oaiz/sdk\";
+const client = createClient({ app: \"a\", database: \"d\" });
 const page = () => location.hash;
 declare const outside: any;
 ";
 
 /// The kinds of the places a page puts a value in.
-const PAGE_SINKS: [&str; 6] = [
+const PAGE_SINKS: [&str; 9] = [
     "link",
     "navigation",
     "resource",
     "html",
     "download",
     "storage",
+    "oaiz_write",
+    "oaiz_event",
+    "oaiz_action",
 ];
 
 struct Program {
@@ -53,11 +59,7 @@ struct Program {
     files: Vec<(String, String)>,
 }
 
-fn programs(
-    table: &'static str,
-    first_file: &'static str,
-    head: &'static str,
-) -> Vec<Program> {
+fn programs(table: &'static str, first_file: &'static str, head: &'static str) -> Vec<Program> {
     let mut programs: Vec<Program> = Vec::new();
     for line in table.lines() {
         if let Some(title) = line.strip_prefix("=== ") {
@@ -193,10 +195,11 @@ fn differs(program: &Program, answer: &FlowAnswer) -> Option<String> {
     let expected = program.detail.is_none_or(|expected| expected == detail);
     (summary != program.answer || !honest || !expected).then(|| {
         format!(
-            "{}: expected {} {}, got {summary} {detail}",
+            "{}: expected {} {}, got {summary} {detail} {:?}",
             program.name,
             program.answer,
-            program.detail.unwrap_or_default()
+            program.detail.unwrap_or_default(),
+            answer.unknowns
         )
     })
 }
@@ -208,7 +211,12 @@ fn every_page_gets_its_answer_and_no_flow_is_lost_in_silence() {
         .filter_map(|program| {
             let root = tempfile::tempdir().expect("a directory");
             let db = analyze(root.path(), &program.files);
-            let spec = FlowSpec::new().source(FlowSource::model("page_url"));
+            // What the client of a program reads, or the address of the page.
+            let source = match program.name.starts_with("read: ") {
+                true => "oaiz_read",
+                false => "page_url",
+            };
+            let spec = FlowSpec::new().source(FlowSource::model(source));
             let spec = PAGE_SINKS
                 .into_iter()
                 .fold(spec, |spec, kind| spec.sink(FlowSink::model(kind)));
@@ -267,6 +275,9 @@ fn every_built_in_sink_gets_each_of_its_arguments() {
             "link",
             "log",
             "navigation",
+            "oaiz_action",
+            "oaiz_event",
+            "oaiz_write",
             "resource",
             "storage",
             "url"
@@ -328,31 +339,34 @@ fn every_built_in_function_keeps_or_drops_the_value_as_its_model_says() {
     let models = crate::ts::flow::load_flow_models(root.path()).models;
     let mut lines = Vec::new();
     let mut keeps = Vec::new();
-    let mut add = |target: &crate::analysis_neutral::taint::models::Target, kept: bool| {
-        for name in &target.functions {
-            let at = lines.len();
-            let (import, callee) = written(name, at);
-            lines.push(format!(
-                "{import} export function a{at}() {{ exec(String({callee}(input()))); }}"
-            ));
-            keeps.push(kept);
-        }
-        if target.receivers.contains("?") {
-            for method in &target.methods {
+    let mut add =
+        |target: &crate::analysis_neutral::taint::models::Target, given: bool, kept: bool| {
+            for name in &target.functions {
                 let at = lines.len();
+                let (import, callee) = written(name, at);
                 lines.push(format!(
-                    "export function a{at}() {{ exec(String(input().{method}(\"x\"))); }}"
+                    "{import} export function a{at}() {{ exec(String({callee}(input()))); }}"
                 ));
-                keeps.push(kept);
+                keeps.push(given);
             }
-        }
-    };
+            if target.receivers.contains("?") {
+                for method in &target.methods {
+                    let at = lines.len();
+                    lines.push(format!(
+                        "export function a{at}() {{ exec(String(input().{method}(\"x\"))); }}"
+                    ));
+                    keeps.push(kept);
+                }
+            }
+        };
     for propagator in &models.propagators {
-        add(&propagator.target, true);
+        // A function that keeps its receiver drops what it is given.
+        let receiver = Place::Named("receiver".to_string());
+        add(&propagator.target, propagator.from != receiver, true);
     }
     let opaque = models.opaque.iter().map(|model| &model.target);
     for target in models.sanitizers.iter().chain(opaque) {
-        add(target, false);
+        add(target, false, false);
     }
     let kept: Vec<usize> = (0..lines.len()).filter(|at| keeps[*at]).collect();
     assert_eq!(lines_with_a_flow(&lines, FlowSink::model("exec")), kept);
@@ -365,7 +379,8 @@ fn every_built_in_source_is_recognised() {
     let mut lines = vec![
         "import { exec } from \"child_process\"; import * as express from \"express\"; \
          import * as http from \"node:http\"; import * as process_ from \"node:process\"; \
-         import * as router from \"react-router-dom\"; import * as router_ from \"react-router\";"
+         import * as router from \"react-router-dom\"; import * as router_ from \"react-router\"; \
+         import * as sdk from \"@oaiz/sdk\";"
             .to_string(),
     ];
     for source in &models.sources {
@@ -390,9 +405,11 @@ fn every_built_in_source_is_recognised() {
         }
         for name in &source.target.functions {
             let name = name.replace("process#", "process_.");
+            let name = name.replace("@oaiz/sdk#", "sdk.");
             let name = name.replace("react-router-dom#", "router.");
             let name = name.replace("react-router#", "router_.");
-            add("", format!("{name}.x"));
+            let call = if name.starts_with("sdk.") { "()" } else { "" };
+            add("", format!("{name}{call}.x"));
         }
     }
     let every: Vec<u32> = (2..=lines.len() as u32).collect();
@@ -405,6 +422,7 @@ fn every_built_in_source_is_recognised() {
                 .source(FlowSource::model("http_request"))
                 .source(FlowSource::model("process_input"))
                 .source(FlowSource::model("page_url"))
+                .source(FlowSource::model("oaiz_read"))
                 .sink(FlowSink::model("exec")),
         )
     };

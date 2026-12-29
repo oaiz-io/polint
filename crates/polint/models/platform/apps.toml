@@ -10,11 +10,42 @@ jsx_factory = "callback:jsx#factory"
 # Component and event edges already represent these external JSX runtimes.
 jsx_runtime = ["react#createElement", "react#default.createElement"]
 
-# @oaiz/sdk 0.1.4649, createClient overloads and OaizAuth
+# @oaiz/sdk 0.1.5030, OaizAppClient and OaizClient
 [[app.factories]]
-name = "@oaiz/sdk#createClient"
+names = ["@oaiz/sdk#createClient", "@oaiz/sdk#client.database"]
 result = "@oaiz/sdk#client"
-methods = ["from", "rpc", "auth.signIn", "auth.signOut", "auth.getUser", "auth.getSession", "auth.onSignOut", "events.publish"]
+methods = [
+    "from", "rpc", "bucket", "database", "listUsers",
+    "auth.signIn", "auth.signOut", "auth.getUser", "auth.getSession", "auth.onSignOut",
+    "events.publish", "files.upload", "files.get", "files.download",
+    "eventFiles.upload", "eventFiles.blob", "eventFiles.download",
+    "runs.start", "runs.follow", "runs.get", "runs.list", "tools.run", "llm.call",
+    "chat.send", "chat.approve", "chat.decline", "chat.sessions.get", "chat.sessions.list",
+    "conversations.send", "conversations.history", "conversations.follow",
+]
+
+# OaizBucket
+[[app.factories]]
+names = ["@oaiz/sdk#client.bucket"]
+result = "@oaiz/sdk#client.bucket"
+methods = ["upload", "list", "get", "download", "remove", "search", "text"]
+
+# OaizQueryBuilder and the builders its methods give: each gives a builder again.
+[[app.factories]]
+names = [
+    "@oaiz/sdk#client.from", "@oaiz/sdk#query.select", "@oaiz/sdk#query.insert",
+    "@oaiz/sdk#query.upsert", "@oaiz/sdk#query.update", "@oaiz/sdk#query.delete",
+    "@oaiz/sdk#query.eq", "@oaiz/sdk#query.neq", "@oaiz/sdk#query.gt", "@oaiz/sdk#query.gte",
+    "@oaiz/sdk#query.lt", "@oaiz/sdk#query.lte", "@oaiz/sdk#query.like", "@oaiz/sdk#query.ilike",
+    "@oaiz/sdk#query.in", "@oaiz/sdk#query.is", "@oaiz/sdk#query.not", "@oaiz/sdk#query.or",
+    "@oaiz/sdk#query.order", "@oaiz/sdk#query.limit", "@oaiz/sdk#query.range",
+    "@oaiz/sdk#query.single",
+]
+result = "@oaiz/sdk#query"
+methods = [
+    "select", "insert", "upsert", "update", "delete", "eq", "neq", "gt", "gte", "lt", "lte",
+    "like", "ilike", "in", "is", "not", "or", "order", "limit", "range", "single",
+]
 
 # @types/react 19.3.3. useCallback preserves identity. Its callback may
 # run later through a consumer, never as part of memoizing the function.

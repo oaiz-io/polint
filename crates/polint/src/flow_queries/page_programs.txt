@@ -48,3 +48,93 @@ export function a(){return URL.createObjectURL(new Blob([page()]));}
 export function a(){localStorage.setItem("back",page());}
 === read from the browser | no flow | none, open
 export function a(){open(localStorage.getItem("back")!);}
+=== position of a list | flow | conservative
+export function a(){const l=[page(),"/x"]; const [first,second]=l; open(first);}
+=== other position of a list | no flow | none
+export function a(){const l=[page(),"/x"]; const [first,second]=l; open(second);}
+=== other position by its number | no flow | none
+export function a(){const l=[page(),"/x"]; open(l[1]);}
+=== position by a variable | flow | conservative
+export function a(i:number){const l=[page(),"/x"]; open(l[i]);}
+=== position of a list that is awaited | flow | conservative
+export async function a(){const [first]=await Promise.all([page(),"/x"]); open(first);}
+=== other position of a list that is awaited | no flow | none
+export async function a(){const [,second]=await Promise.all([page(),"/x"]); open(second);}
+=== other position of a list that is awaited later | no flow | none
+export async function a(){const all=Promise.all([page(),"/x"]); const l=await all; open(l[1]);}
+=== list with one more element, awaited | flow | conservative, open
+export async function a(){const l=["/x"]; l.push(page()); const [,second]=await Promise.all(l); open(second);}
+=== list of promises | flow | conservative
+async function give(){return page();} export async function a(){const l=await Promise.all(["x"].map(()=>give())); open(l[0]);}
+=== list with one more element | flow | conservative, open
+export function a(){const l=["/x"]; l.push(page()); const [,second]=l; open(second);}
+=== list that is turned round | flow | conservative, open
+export function a(){const l=[page(),"/x"]; l.reverse(); open(l[1]);}
+=== list that is sorted | flow | conservative, open
+export function a(){const l=[page(),"/x"]; l.sort(); open(l[1]);}
+=== list that lost its first element | flow | conservative, open
+export function a(){const l=["/x",page()]; l.shift(); open(l[0]);}
+=== list that unknown code gets | may flow | none, open
+export function a(){const l=[page(),"/x"]; outside.mix(l); open(l[1]);}
+=== swapped positions | flow | conservative
+export function a(){let first="/x",second=page(); [first,second]=[second,first]; open(first);}
+=== elements of a spread list | flow | conservative
+export function a(){const l=[page()]; const [,second]=["/x",...l]; open(second);}
+=== positions of an iterator of the program | flow | conservative, open
+class All{list=[page()]; [Symbol.iterator](){return this.list[Symbol.iterator]();}} export function a(){const [first]=new All() as any; open(first);}
+=== pairs of a map | flow | conservative, open
+export function a(){const m=new Map([["x",page()]]); for(const [,value] of m) open(value);}
+=== pairs of an object | flow | conservative
+export function a(){for(const [,value] of Object.entries({x:page()})) open(value);}
+=== property of an awaited object | flow | conservative
+async function give(){return {back:page(),next:"/x"};} export async function a(){const o=await give(); open(o.back);}
+=== other property of an awaited object | no flow | none
+async function give(){return {back:page(),next:"/x"};} export async function a(){const o=await give(); open(o.next);}
+=== promise of a promise | flow | conservative
+async function give(){return {back:page()};} async function pass(){return give();} export async function a(){open((await pass()).back);}
+=== other property of what an awaited helper returns | no flow | none
+async function give(){return {back:page(),next:"/x"};} export async function a(){const f=async()=>{const o=await give(); return o;}; const o=await f(); open(o.next);}
+=== property after then | flow | conservative, open
+async function give(){return {back:page(),next:"/x"};} export function a(){give().then((o)=>open(o.back));}
+=== other property after then | no flow | none, open
+async function give(){return {back:page(),next:"/x"};} export function a(){give().then((o)=>open(o.next));}
+=== other property of one of two awaited objects | no flow | none
+async function give(){return {back:page()};} async function other(){return {next:"/x"};} export async function a(b:boolean){const o:any=b?await give():await other(); open(o.next);}
+=== constant next to a value | no flow | none, open
+const place="x"; const list=(name:string,...more:any[])=>["k",place,name,...more]; export function a(){return list("a",{back:page()});} export function b(){const l:any=list("b"); open(l[1].back);}
+=== variable that is given a constant and a value | flow | conservative
+let place="x"; export function set(){place=page();} export function a(){open(place);}
+=== constant that code from text can write | may flow | none, open
+let place="x"; export function a(text:string){eval(text); page();} export function b(){open(place);}
+=== row that is written | flow | conservative
+export async function a(){await client.from("t").insert({back:page()});}
+=== rows that are written, then narrowed | flow | conservative
+export async function a(){const b=client.from("t").update({back:page()}); await b.eq("id","1");}
+=== argument of a database function | flow | conservative
+export async function a(){await client.rpc("f",{back:page()});}
+=== event | flow | conservative
+export async function a(){await client.events.publish({type:"t",data:{back:page()}} as any);}
+=== file that is uploaded | flow | conservative, open
+export async function a(){await client.bucket("b").upload("x",new Blob([page()]));}
+=== workflow that is started | flow | conservative
+export async function a(){for await (const f of client.runs.start({workflow:"w",input:page()} as any)) f;}
+=== id that only picks the row | no flow | none, open
+export async function a(){const {data}=await client.from("t").select("u").eq("id",page()); open(data[0].u);}
+=== name that only picks the file | no flow | none, open
+export async function a(){const {data}=await client.bucket("b").download(page()); location.assign(data as any);}
+=== other call on the shared client | no flow | none, open
+export async function a(){await client.from("t").select("u").eq("id",page());} export async function b(){await client.from("t").insert({back:"/x"});}
+=== object that may be the client | may flow | none, open
+function pick(db:any){return db.from("t").select("u").eq("id",page());} export function a(){return pick(client);} export function b(db:any){open(pick(db).x);}
+=== read: row that is opened | flow | conservative, open
+export async function a(){const {data}=await client.from("t").select("u").eq("id","1").limit(1); open(data[0].u);}
+=== read: row that a write gives back | flow | conservative, open
+export async function a(){const {data}=await client.from("t").insert({u:"/x"}).select().single(); open(data.u);}
+=== read: row in a link | flow | conservative, open
+export async function a(){const {data}=await client.from("t").select("u"); return data.map((row:any)=><a href={row.u}/>);}
+=== read: answer of a database function | flow | conservative
+export async function a(){const {data}=await client.rpc("f",{}); open(data);}
+=== read: text of a file | flow | conservative
+export async function a(){const {data}=await client.bucket("b").text("x",[1]); open(data!.units[0].text);}
+=== read: member | flow | conservative
+export async function a(){const {data}=await client.auth.getUser(); localStorage.setItem("me",data!.user.email);}

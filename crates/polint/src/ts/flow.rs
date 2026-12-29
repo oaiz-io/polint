@@ -103,12 +103,20 @@ struct Lowering<'db> {
     reads: Vec<PropertyRead>,
     writes: Vec<PropertyWrite>,
     lengths: Vec<(FnId, Length)>,
+    /// Array patterns' reads: the object, the result, and where it is written.
+    positions: Vec<(FnId, (Operand, Slot, Pos))>,
+    /// Slots that hold a constant written there.
+    constants: HashSet<(FnId, Slot)>,
     created: Vec<(FnId, Created)>,
     /// Properties some statement assigns, so a read may see the new value.
     assigned: BTreeSet<Sym>,
     /// Each class's methods, by the class's name.
     methods: BTreeMap<String, Vec<String>>,
     unread: Vec<Unread>,
+    /// Some object of the program can say itself what iterating it gives.
+    iterates: bool,
+    /// The files with code that is run from text, which can write any variable.
+    unseen_writers: HashSet<String>,
 }
 
 /// A requested module: its specifier without `node:`, and the scanned file it
@@ -362,10 +370,14 @@ impl<'db> Lowering<'db> {
             reads: Vec::new(),
             writes: Vec::new(),
             lengths: Vec::new(),
+            positions: Vec::new(),
+            constants: HashSet::new(),
             created: Vec::new(),
             assigned: BTreeSet::new(),
             methods: BTreeMap::new(),
             unread: Vec::new(),
+            iterates: false,
+            unseen_writers: HashSet::new(),
         }
     }
 
@@ -416,6 +428,8 @@ impl<'db> Lowering<'db> {
 
     fn finish(mut self) -> TsFlowProgram {
         self.mark_unwritten();
+        self.settle_constants();
+        self.read_positions();
         self.read_lengths();
         self.name_constructors();
         self.call_accessors();
@@ -454,6 +468,63 @@ impl<'db> Lowering<'db> {
                 }
             };
             function.classes = (0..function.slots).map(class).collect();
+        }
+    }
+
+    /// A variable every body only gives constants holds one too: nothing can be
+    /// written below it, or read there.
+    fn settle_constants(&mut self) {
+        let mut constant: HashMap<String, bool> = HashMap::new();
+        for (id, function) in self.program.functions.iter().enumerate() {
+            for stmt in &function.stmts {
+                if let StmtKind::Store {
+                    target: Operand::Slot(target),
+                    path,
+                    value,
+                } = &stmt.kind
+                    && path.as_slice() == [Step::Deref]
+                    && let Some(cell) = function.globals.get(target)
+                {
+                    let written = value.slot();
+                    let known =
+                        written.is_some_and(|slot| self.constants.contains(&(id as FnId, slot)));
+                    let all = constant.entry(cell.clone()).or_insert(true);
+                    *all &= known && !self.unseen_writers.contains(&function.unit);
+                }
+            }
+        }
+        constant.retain(|_, all| *all);
+        for function in &mut self.program.functions {
+            for stmt in &mut function.stmts {
+                if let StmtKind::Load {
+                    dst,
+                    base: Operand::Slot(base),
+                    step: Step::Deref,
+                } = stmt.kind
+                    && let Some(cell) = function.globals.get(&base)
+                    && constant.contains_key(cell)
+                {
+                    function.unsure.text.insert(dst);
+                    let src = Operand::Const(0);
+                    stmt.kind = StmtKind::Copy { dst, src };
+                }
+            }
+        }
+    }
+
+    /// An array pattern reads the elements at its positions. In a program that
+    /// has an iterator of its own, any property can be what it yields.
+    fn read_positions(&mut self) {
+        let positions = std::mem::take(&mut self.positions);
+        if !self.iterates {
+            return;
+        }
+        for (function, (base, dst, pos)) in positions {
+            let function = &mut self.program.functions[function as usize];
+            function.unsure.may.insert(function.stmts.len() as u32);
+            let step = Step::Property;
+            let kind = StmtKind::Load { dst, base, step };
+            function.stmts.push(Stmt { kind, pos });
         }
     }
 

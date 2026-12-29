@@ -248,6 +248,9 @@ pub(crate) struct Unsure {
     pub(crate) rest: Option<u16>,
     /// Parameters whose type is guessed from their names.
     pub(crate) guessed: BTreeMap<Slot, String>,
+    /// Copies that give an awaited value where it is no promise. What a promise
+    /// settles to comes by another statement.
+    pub(crate) awaited: BTreeSet<u32>,
     /// Slots whose value comes from code the program does not show.
     pub(crate) outside: BTreeSet<Slot>,
     /// Slots that hold text, a number or another value that refers to nothing, which no
@@ -289,6 +292,9 @@ pub(crate) struct CallShape {
     pub(crate) installs: bool,
     /// Other statements move what the call moves, but for a model's propagators.
     pub(crate) settled: bool,
+    /// The name says what comes out, also where the call can reach another function.
+    /// That it can is reported.
+    pub(crate) by_model: bool,
     /// The result can be, or hold, a part of an argument.
     pub(crate) shares: bool,
     /// Code outside the program keeps what it is given: it can call a function and
@@ -349,6 +355,10 @@ impl FlowFunction {
     /// Whether an object in a slot can have a place at a path: it has only its own fields,
     /// and a pointer has no elements.
     pub(crate) fn can_have(&self, slot: Slot, path: &Path) -> bool {
+        // A promise of a promise settles to what that one settles to.
+        if path.steps().starts_with(&[Step::Settled, Step::Settled]) {
+            return false;
+        }
         if path.steps().first() == Some(&Step::Elem) && self.is_pointer(slot) {
             return false;
         }
