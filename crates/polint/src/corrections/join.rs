@@ -409,13 +409,15 @@ fn decide(candidates: &[Candidate], engine: Option<CallPrecision>) -> Vec<Outcom
     candidates
         .iter()
         .map(|candidate| {
+            // Also when it says the same: the newer file is the one to name.
+            if current && !candidate.current {
+                return lost("newer evidence for this version");
+            }
             if refuted(candidate) {
-                return lost("the engine now proves this call");
+                return lost("the engine proves this call");
             }
             if disputed || candidate.added != added {
-                return lost(if !candidate.current && current {
-                    "newer evidence for this version"
-                } else if disputed {
+                return lost(if disputed {
                     "two reviews disagree"
                 } else {
                     "a recording saw this call"

@@ -470,6 +470,85 @@ fn a_rejected_call_is_no_sink_by_its_written_name() {
     assert_eq!(flows(&repo.analyse()), 0);
 }
 
+/// One of two targets is rejected at a call that is written with its name.
+#[test]
+fn flows_follow_the_target_that_is_left_and_not_the_rejected_name() {
+    let functions = "\
+function input() { return 'x'; }
+function save(value) { return value; }
+function load(value) { return value; }
+";
+    let flows = |db: &AnalysisDb, source: &str, sink: &str| {
+        let spec = FlowSpec::new()
+            .source(FlowSource::call_result(source))
+            .sink(FlowSink::call(sink));
+        crate::flow_queries::flows(db, &spec).flows.len()
+    };
+    let repo = Repo::new();
+    repo.write("src/main.js", "require('dep').run();\n");
+
+    // As a sink.
+    let sinks = format!(
+        "{functions}const db = {{ save: process.argv[2] ? save : load }};\nfunction run() {{ return db.save(input()); }}\nmodule.exports = {{ run }};\n"
+    );
+    repo.install("node_modules/dep", "1.0.0", &sinks);
+    let both = |db: &AnalysisDb| (flows(db, "input", "save"), flows(db, "input", "load"));
+    assert_eq!(both(&repo.analyse()), (1, 1));
+    let call = ("run", "db.save(input())");
+    repo.review(Vec::new(), vec![repo.edge(call, "save")]);
+    assert_eq!(both(&repo.analyse()), (0, 1), "save is rejected");
+    std::fs::remove_dir_all(repo.0.path().join(".polint/corrections")).expect("remove");
+    repo.review(Vec::new(), vec![repo.edge(call, "load")]);
+    assert_eq!(both(&repo.analyse()), (1, 0), "load is rejected");
+    std::fs::remove_dir_all(repo.0.path().join(".polint/corrections")).expect("remove");
+
+    // As a source, with and without another target.
+    for (db, call, before) in [
+        (
+            "const db = { input: process.argv[2] ? input : load };\nfunction run() { return save(db.input()); }",
+            "db.input()",
+            1,
+        ),
+        ("function run() { return save(input()); }", "input()", 1),
+    ] {
+        repo.install(
+            "node_modules/dep",
+            "1.0.0",
+            &format!("{functions}{db}\nmodule.exports = {{ run }};\n"),
+        );
+        assert_eq!(flows(&repo.analyse(), "input", "save"), before, "{call}");
+        repo.review(Vec::new(), vec![repo.edge(("run", call), "input")]);
+        assert_eq!(flows(&repo.analyse(), "input", "save"), 0, "{call}");
+        std::fs::remove_dir_all(repo.0.path().join(".polint/corrections")).expect("remove");
+    }
+}
+
+/// Older evidence that says the same as evidence for the installed version adds
+/// nothing: not its file, and not its kind of call.
+#[test]
+fn current_evidence_replaces_older_evidence_that_agrees() {
+    let repo = Repo::new();
+    let mut older = repo.edge(EACH, "load");
+    older.evidence = None;
+    repo.correct("a-run", &repo.file(recording(), vec![older], Vec::new()));
+    repo.install("node_modules/dep", "1.0.1", DEP);
+    let mut current = repo.edge(EACH, "load");
+    current.kind = Some(EdgeKind::Callback);
+    repo.review(vec![current], Vec::new());
+    let db = repo.analyse();
+    let newer = Some("newer evidence for this version");
+    assert_eq!(
+        outcomes(&db),
+        [(State::OutOfDate, newer), (State::Applied, None)]
+    );
+    let corrected = db
+        .refined_call_edges()
+        .iter()
+        .filter_map(|row| Some((row.correction()?, row.is_scheduled_callback())))
+        .collect::<Vec<_>>();
+    assert_eq!(corrected, [(".polint/corrections/review.json", true)]);
+}
+
 #[test]
 fn a_recorded_callback_is_not_a_direct_call() {
     let repo = Repo::new();
@@ -666,7 +745,7 @@ fn conflicts_are_solved_as_sets() {
     const NEWER: &str = "newer evidence for this version";
     const DISAGREE: &str = "two reviews disagree";
     const SAW: &str = "a recording saw this call";
-    const PROVES: &str = "the engine now proves this call";
+    const PROVES: &str = "the engine proves this call";
     let run = |file| piece(file, true, true, true);
     let add = |file| piece(file, true, false, true);
     let reject = |file| piece(file, false, false, true);
@@ -698,7 +777,13 @@ fn conflicts_are_solved_as_sets() {
         ),
         (vec![old(run(0)), reject(1)], exact, vec![NEWER, applied]),
         (vec![old(reject(0)), add(1)], None, vec![NEWER, applied]),
-        (vec![old(add(0)), add(1)], None, vec![applied, applied]),
+        (vec![old(add(0)), add(1)], None, vec![NEWER, applied]),
+        (
+            vec![old(run(0)), add(1)],
+            conservative,
+            vec![NEWER, already],
+        ),
+        (vec![old(reject(0)), reject(1)], exact, vec![NEWER, applied]),
         (
             vec![old(add(0)), add(1), reject(2)],
             None,
