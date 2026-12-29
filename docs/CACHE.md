@@ -425,6 +425,13 @@ within `POLINT_CACHE_STORE_MAX_MB`, as described under [Disk budget](#disk-budge
 budget read-only (`shared_store` in JSON) when sharing is enabled, while
 `polint cache clean` and `polint cache prune` leave the shared store untouched.
 
+### Corrections
+
+Files under `.polint/corrections/` are read on every check that builds the call
+graph and are never cached. Their names and contents are part of the digest of
+the call edges, so everything derived from those edges follows a change to them.
+Stored package graphs do not depend on them. See [corrections](CORRECTIONS.md).
+
 ### Contributor build cache
 
 The repository disables Cargo incremental compilation because its artifacts are

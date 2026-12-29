@@ -90,6 +90,11 @@ impl Matcher {
     }
 }
 
+/// The function's own part of a name such as `db.save` or `lib/a.js#save`.
+fn last_part(name: &str) -> &str {
+    name.rsplit(['.', '#']).next().unwrap_or(name)
+}
+
 /// The ways to write a function's name that a matcher can mean.
 fn spellings(name: &str) -> impl Iterator<Item = Cow<'_, str>> {
     // `child_process#exec` is also `exec` of `child_process`.
@@ -285,6 +290,9 @@ pub(crate) struct Query {
     pub(crate) deadline: Option<Instant>,
     /// Kinds of values that cannot carry what the query tracks.
     pub(crate) untracked: ValueKinds,
+    /// Calls whose written name says nothing about what they call, as the byte
+    /// spans in each file. Only their callees' own names match.
+    pub(crate) unnamed_calls: BTreeMap<String, BTreeSet<(u32, u32)>>,
 }
 
 impl Default for Query {
@@ -298,6 +306,7 @@ impl Default for Query {
             unit_budget: 2_000_000,
             deadline: None,
             untracked: ValueKinds::NONE,
+            unnamed_calls: BTreeMap::new(),
         }
     }
 }
@@ -939,6 +948,7 @@ impl<'p> Solver<'p> {
         let mut matches = FxHashMap::default();
         let program = self.program;
         for (id, function) in program.functions.iter().enumerate() {
+            let unnamed = self.query.unnamed_calls.get(&function.file);
             for (stmt_index, stmt) in function.stmts.iter().enumerate() {
                 let StmtKind::Call {
                     callees,
@@ -949,6 +959,13 @@ impl<'p> Solver<'p> {
                 else {
                     continue;
                 };
+                let place = (stmt.pos.start_byte, stmt.pos.end_byte);
+                let named = !unnamed.is_some_and(|calls| calls.contains(&place));
+                let called_as = function.unsure.called_as.get(&(stmt_index as u32));
+                // Nor does a callee match by that name because it is kept under it.
+                let hidden = called_as.or(interface.as_ref()).filter(|_| !named);
+                let hidden = hidden.map(|name| last_part(name));
+                let interface = interface.as_ref().filter(|_| named);
                 let mut call = CallMatch::default();
                 let mut find = |name: &'p str| {
                     let entry = *by_name.entry(name).or_insert_with(|| {
@@ -971,7 +988,8 @@ impl<'p> Solver<'p> {
                         }
                         // A method outside the program is known by both names.
                         Callee::External(name) => {
-                            let names = std::iter::once(name.as_str()).chain(interface.as_deref());
+                            let names =
+                                std::iter::once(name.as_str()).chain(interface.map(String::as_str));
                             names.for_each(|name| target.merge(&find(name)));
                         }
                     }
@@ -987,8 +1005,11 @@ impl<'p> Solver<'p> {
                     Callee::Body(id) => Some(&program.function(*id).possible_names),
                     Callee::External(_) => None,
                 });
-                let written = function.unsure.called_as.get(&at);
-                for name in bodies.flatten().chain(written) {
+                let bodies = bodies
+                    .flatten()
+                    .filter(|name| hidden != Some(last_part(name)));
+                let written = called_as.filter(|_| named);
+                for name in bodies.chain(written) {
                     let found = by_possible.entry(name);
                     let found = found.or_insert_with(|| CallMatch::possible(name, self.query));
                     call.merge_possible(found);

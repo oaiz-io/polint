@@ -322,6 +322,24 @@ same split applies to symbol graphs: language modules extract language-specific
 symbols and bindings, while neutral consumers use the common symbol/reference
 model.
 
+### Corrections
+
+`corrections/` reads `.polint/corrections/*.json`, matches each edge against the
+functions and calls of the run, and changes the finished rows of
+`polint.refined_calls`. It runs after the last engine step, so the call-graph solver, the
+stitch and the stored package graphs never depend on a correction. The rows the
+engine had at a corrected call are kept beside the store, and
+`CallGraph::engine_edges` reads them. Names and content hashes of the files are
+part of the provider's output digest.
+
+A row a correction makes is never `Resolved`. An added edge is `Ambiguous` and
+`Conservative`; a rejection leaves one `Rejected` row without a target. Every
+reader therefore treats the call as open.
+
+`polint corrections create` runs package code. It does so only in the container
+that `corrections/sandbox.rs` starts, with the recorder and the flags in
+`recorder/`, which the JS/TS benchmark uses too. Its output is untrusted input.
+
 ### Module and symbol graph model
 
 `analysis_neutral::module_graph` owns the neutral graph model, builders, topology

@@ -321,7 +321,9 @@ loader = "node"
 - **Closed package trust boundary.** Per-package graph builds never read
   `.polint.toml`, `.polint/models`, `.polint/extensions`, or start language
   sidecars inside dependency packages. Consumer-level config and repo-local
-  models are applied only once on the outer check.
+  models are applied only once on the outer check. [Corrections](CORRECTIONS.md)
+  are read only from the checked repository's own `.polint/corrections`, and only
+  after the solve: they never change a stored graph.
 - **Store location, override, and removal.** Stored graphs are written as
   content-addressed `<sha256>.plpg` files (zstd-compressed binary graphs with
   header, key, checksum, and structural verification on every read). By default

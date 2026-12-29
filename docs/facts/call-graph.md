@@ -59,6 +59,7 @@ fn handlers_reach_admin_gate(
 | `callees(caller)` | Every edge out of `caller`. |
 | `callers(callee)` | Every edge into `callee` (a function in the scanned sources). |
 | `edges()` | Every edge. |
+| `engine_edges()` | Every edge the engine finds by itself, without [corrections](../CORRECTIONS.md). |
 | `reachable(root, walk)` | The functions and external callees reachable from `root`, breadth first, as a `CallGraphReach`. |
 | `paths(from, to, walk, max_paths)` | Up to `max_paths` acyclic paths from `from` to `to`, each a list of edges. |
 
@@ -80,7 +81,8 @@ A `CallGraphEdge` is one resolved candidate callee of one call site:
   `Symbol(SymbolId)` when a symbol but no function fact backs the callee, or
   `External(label)` for anything else;
 - `file` and `span`: the call expression;
-- `precision` and `algorithm`: how certain the edge is and how it was resolved.
+- `precision` and `algorithm`: how certain the edge is and how it was resolved;
+- `correction`: the corrections file the edge comes from, if it is from one.
 
 For each site and candidate, the view keeps the strongest claim for direct
 invocation and the strongest claim for scheduled work separately. For
@@ -104,6 +106,14 @@ A function literal is part of the function that declares it: the calls written
 inside a literal are edges of that function. A call *of* a literal (a helper
 invoking the callback it was given) is an edge to the literal's label, so a walk
 does not continue from it into the declaring function's other calls.
+
+### Corrections
+
+A repository can correct the call graph of its installed packages with recorded
+runs and reviews, see [corrections](../CORRECTIONS.md). An edge a correction adds
+has the algorithm `Recorded` or `Reviewed` and is always `Conservative`. An edge
+a correction rejects is in `engine_edges()` only. The call stays open either way.
+Every method but `engine_edges()` gives the corrected graph.
 
 ### Tiers
 

@@ -294,7 +294,7 @@ def check_guard(failures: list[str]) -> None:
         ([analysis, "tests/js-analysis-bench/observed/apps/esp-partition-toolbox.calls.json"], True),
         ([analysis], False),
         (["tests/js-analysis-bench/observed/packages/pako.calls.json"], False),
-        ([analysis, "tests/js-analysis-bench/observed/recorder.mjs"], False),
+        ([analysis, "crates/polint/src/recorder/recorder.mjs"], False),
         ([analysis, "tests/js-analysis-bench/observed/packages/commander.calls.json"], False),
         ([analysis, "tests/js-analysis-bench/observed/constructs/computed-member.calls.json"], False),
         (["crates/polint-eval/src/harness/js_bench.rs", "tests/js-analysis-bench/observed/drivers/heldout/co.mjs"], False),

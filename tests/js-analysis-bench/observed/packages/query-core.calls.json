@@ -4588,13 +4588,6 @@
     },
     {
       "kind": "implicit",
-      "site": "build/modern/mutation.js@7078",
-      "syntax": "implicit",
-      "callee": "build/modern/utils.js@208..226",
-      "callee_name": "noop"
-    },
-    {
-      "kind": "implicit",
       "site": "build/modern/query.js@13535",
       "syntax": "implicit",
       "callee": "build/modern/query.js@1792..1835",

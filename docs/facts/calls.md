@@ -73,6 +73,12 @@ the final call.
 the `FunctionId`s of `Functions<'_>`, for rules that walk the graph; `Calls<'_>`
 answers reachability policies written as event patterns.
 
+## Corrected Calls
+
+[Corrections](../CORRECTIONS.md) change what these queries see. A walk goes on
+from an edge a correction adds if the query accepts `Conservative` precision. A
+rejected edge matches nothing, also not by the name written at the call.
+
 ## Template Starter
 
 `polint new-rule go no-raw-admin-reachable --template raw-reachable-api`

@@ -86,6 +86,7 @@ pub fn category_for_unresolved(reason: UnresolvedCallReason) -> IdentityCategory
         | UnresolvedCallReason::MissingSemanticReference
         | UnresolvedCallReason::MissingImportResolution
         | UnresolvedCallReason::UnknownCallee
+        | UnresolvedCallReason::Corrected
         | UnresolvedCallReason::Unknown => IdentityCategory::UnresolvedEdge,
         // Out-of-scope / unsupported semantic constructs.
         UnresolvedCallReason::Eval

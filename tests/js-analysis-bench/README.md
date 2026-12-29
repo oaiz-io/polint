@@ -222,7 +222,9 @@ target.
   `observed/drivers/heldout/`, or an `observed/` file named after a held-out
   package). `corpus` gives a parser's driver its input: the shipped JavaScript
   of the named packages, copied into the tree in sorted order.
-- `observed/`: the recorder (`recorder.mjs`), one driver per package that
+- The recorder and its sandbox are those of `polint corrections create`:
+  `recorder.mjs` and `sandbox.json` in `crates/polint/src/recorder/`.
+- `observed/`: one driver per package that
   exercises its public API, and the recorded `*.calls.json` (schema
   `polint-js-bench-observed-calls-2`, with the functions the run entered) and
   `*.exports.json`. `observed/stubs/node_modules/` holds placeholder modules
@@ -432,15 +434,8 @@ unchanged.
 
 With `POLINT_JS_BENCH_PACKAGE_GRAPH=1` the refined dump of each tune-set
 package also writes its package graph; the report stores it compressed and
-states its size, and stitches the trees in `inputs.toml`.
-
-With `POLINT_JS_BENCH_CORRECTIONS=1` the refined dump of each tune-set package
-loads the package's own recorded calls as corrections to its package graph,
-applies them after the export and writes what became of each. The report's
-`## Corrections` section counts them: applied, derived, stale and unanchored.
-Its recall with corrections is 100% by construction, because the corrections
-come from the recording it is checked against; it proves the correction layer
-and is not an accuracy number. Neither flag changes any other section.
+states its size, and stitches the trees in `inputs.toml`. The flag changes no
+other section.
 
 ## Condition maps
 
