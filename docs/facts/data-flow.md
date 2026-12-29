@@ -291,7 +291,7 @@ answer names the places where the analysis saw that it lost one. There are
   run(shared.name);   // no flow, and the answer is not complete
   ```
 
-  For TypeScript it also reports `eval`, `with`, JSX, a prototype that is set, and code that was not read.
+  For TypeScript it also reports `eval`, `with`, a prototype that is set, and code that was not read.
 - `UnknownOrigin` and `NoModel`: TypeScript and JavaScript only, see
   [below](#unknown-origins). Go sources are matched by types and names the compiler
   checked, so a Go question whose sources match nothing is complete.
@@ -437,6 +437,9 @@ Functions and values outside the program are named like this, in `FlowSource`,
 | `import { exec } from "node:child_process"`, `cp.exec` of an imported or required module | `child_process#exec` |
 | A global: `fetch`, `console.log`, `new Function` | `fetch`, `console.log`, `Function` |
 | A value read from a global or a module: `process.argv` | `process.argv`, as if it were a call |
+| A property that is written: `location.href = x` | `location.href=`, with `x` as argument 0. `(?).href=` where the object is not a global or a module |
+| An attribute of a tag: `<a href={x}>` | `jsx#a.href=`, or `(jsx).href=` for any tag |
+| An attribute of a component of a package: `<Link to={x}>` | `react-router-dom#Link.to=` |
 | A method of a parameter with a written type, `req: Request` from `express` | `(express#Request).get` |
 | Any other method | `(?).trim` |
 | A function of the program | `src/db.ts#raw`, `src/db.ts#Store.find` |
@@ -501,9 +504,17 @@ no tracked value leaves the program. Test a rule on a flow you know.
   `LeavesProgram`, and its result is assumed to hold what went in.
 - A sink is a function its model names. `fs-extra` is not `fs`: a path given to
   it is no `file` sink until a `[[ts_flow_sink]]` table names its functions.
-- Elements of an array are one place. So are all properties written with an
-  unknown key.
-- `throw`, `yield`, `new Promise`, `.call`, `.apply` and `.bind` are reported, not
+- Elements of an array are one place, except in a list of at most 16 elements that is
+  written out: there `list[0]`, `const [first, second] = list` and `Promise.all` keep
+  the positions apart, until a method such as `sort` or `shift` moves them. All
+  properties written with an unknown key are one place.
+- A function that takes a callback gives what it returns to all its callers:
+  `load(() => orders())` and `load(() => names())` each give both. A variable a
+  function captures is one place for all calls that made it.
+- A check stops nothing. A value that is first compared with a list of known values
+  (`allowed.includes(x)`) still flows on, and a rule sees the value, not the check.
+- What a generator returns, and the value `yield` gives, are of unknown origin.
+- `throw`, `new Promise`, `.call`, `.apply` and `.bind` are reported, not
   followed.
 - `length` is a number, unless the program writes a property of that name. One
   written by a computed key (`o[key] = x`) or parsed from text is not seen.
@@ -527,6 +538,87 @@ no tracked value leaves the program. Test a rule on a flow you know.
   scan of a library therefore misses what its users pass.
 - `untracked(FlowValueKind::Number)` and the other kinds have no effect: there are
   no types to tell. Numbers are recognised where an operator or a model makes one.
+
+#### React
+
+A flow follows a value where React moves it. Such a flow is at most `Conservative`: the
+page can render something else.
+
+| Followed | How |
+|---|---|
+| Props, `children` and `{...props}` of a component of the program | The component is called with the object of its attributes. `key` is not one of them |
+| `useState` | What is given to the function that sets the state, also through a custom hook or a prop, and what an update function returns. Each state is a place of its own, whatever the order of the writes |
+| `useMemo`, `useCallback`, `useSyncExternalStore`, `useActionState` | What the function returns |
+| `useQuery`, `useSuspenseQuery` | What `queryFn` gives is in `data`. Another query of the same key can also fill it, so `data` always has an unknown origin beside it |
+| Event handlers of a tag | The first parameter is an event, `react#Event` |
+
+These are not followed, and named by an unknown value where something is lost:
+
+- A component that is wrapped (`memo`, `forwardRef`, `lazy`), a class, one of a package,
+  and a tag that can be several components (these are followed, and `<Tag>` is reported
+  too): `LeavesProgram` into `<Tag>`.
+- Attributes a tag gets from an object, `<a {...rest}>`: `LeavesProgram` into
+  `<a {...}>`. The same for `ref`, which the page fills.
+- A function given to a component as a prop, when the component calls it with a value
+  (`onPick(value)`, `children(value)`).
+- `useReducer`, context, `useMutation`, `useInfiniteQuery`, and the `select` and
+  `initialData` of a query.
+- An element as a value: what `child.props` or `cloneElement` gives is of unknown origin.
+- A tag in a file that makes its elements with a function of the program (`@jsx`).
+
+Three questions a rule of an app can ask:
+
+```rust
+use polint::sdk::prelude::*;
+
+fn report(
+    ctx: &mut RuleCtx<'_>,
+    flow: DataFlow<'_>,
+    sources: &[&str],
+    sinks: &[&str],
+    message: &str,
+) {
+    let mut spec = FlowSpec::new();
+    for kind in sources {
+        spec = spec.source(FlowSource::model(*kind));
+    }
+    for kind in sinks {
+        spec = spec.sink(FlowSink::model(*kind));
+    }
+    for found in &flow.flows(&spec).flows {
+        if found.precision <= FlowPrecision::Conservative {
+            ctx.report(found.diagnostic(ctx.rule_id(), message));
+        }
+    }
+}
+
+#[polint::rule(id = "local/outside-data-in-page", description = "Outside data reaches HTML, a link or navigation", severity = "warning")]
+pub(crate) fn outside_data_in_page(ctx: &mut RuleCtx<'_>, flow: DataFlow<'_>) -> RuleResult {
+    let sources = ["page_url", "form_input", "oaiz_read"];
+    let sinks = ["html", "code", "link", "navigation", "resource", "url"];
+    report(ctx, flow, &sources, &sinks, "check the address first");
+    Ok(())
+}
+
+#[polint::rule(id = "local/data-leaves-the-app", description = "Data the app reads leaves it", severity = "warning")]
+pub(crate) fn data_leaves(ctx: &mut RuleCtx<'_>, flow: DataFlow<'_>) -> RuleResult {
+    let sinks = ["url", "storage", "log", "download"];
+    report(ctx, flow, &["oaiz_read"], &sinks, "data of the app leaves it");
+    Ok(())
+}
+
+#[polint::rule(id = "local/outside-data-written", description = "Outside data is written", severity = "warning")]
+pub(crate) fn outside_data_written(ctx: &mut RuleCtx<'_>, flow: DataFlow<'_>) -> RuleResult {
+    let sinks = ["oaiz_write", "oaiz_event", "oaiz_action"];
+    report(ctx, flow, &["page_url", "form_input"], &sinks, "outside data is written");
+    Ok(())
+}
+```
+
+A sink is reported once, with one source, also when several reach it. A write to
+`(?).href=` is `Heuristic`: any object can have an `href`. A client that a function gets as a
+parameter with a type of the app's own has no name. Name such a call yourself:
+`FlowSink::call_argument("upload", 1)`.
 
 ### Setup
 
@@ -600,6 +692,23 @@ The built-in TypeScript kinds are the sources `http_request` (data of an Express
 Node or web `Request`) and `process_input` (`process.argv`, `process.env`), and
 the sinks `exec` (`child_process`), `code` (`eval`, `Function`, `vm`), `file`
 (paths given to `fs`), `url` (`fetch`, `http`, `https`) and `log` (`console`).
+For a page and for `@oaiz/sdk` they are:
+
+| Kind | |
+|---|---|
+| source `page_url` | `location.search`, `.hash`, `.href` and `.pathname`, `document.URL`, `document.referrer`, and `useSearchParams`, `useParams` and `useLocation` of React Router |
+| source `form_input` | `target`, `currentTarget`, `dataTransfer` and `clipboardData` of the event of a handler, and a `FormData` parameter |
+| source `oaiz_read` | rows (`select`), and what `rpc`, `auth.getUser`, `listUsers`, a bucket, a run, a tool, a model or a conversation gives |
+| sink `link` | `href` of `<a>`, `to` of `Link` and `NavLink`, and a written `href` |
+| sink `navigation` | `open`, `location.assign`, `location.replace`, a written `location.href`, `history.pushState` and `replaceState`, and the function `useNavigate` gives |
+| sink `resource` | `src` of `<img>`, `<iframe>` and `<script>` |
+| sink `html` | `dangerouslySetInnerHTML`, `innerHTML`, `outerHTML`, `insertAdjacentHTML` and `document.write` |
+| sink `download` | `URL.createObjectURL` |
+| sink `storage` | `setItem` of `localStorage` and `sessionStorage` |
+| sink `oaiz_write` | the rows of `insert`, `upsert` and `update`, the arguments of `rpc`, and an uploaded file |
+| sink `oaiz_event`, `oaiz_action` | `events.publish`; a started run, a tool, a model or a chat turn |
+
+An id that only picks a row (`.eq("id", id)`) is not in the row.
 Number and boolean conversions are sanitizers. `encodeURIComponent` is not one:
 it leaves quotes and parentheses.
 

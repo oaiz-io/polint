@@ -53,6 +53,112 @@ fn main() -> std::process::ExitCode { polint::runner::run_cli(vec![rule::boundar
     )
 }
 
+/// The rules of the documentation, on a small app of React, React Query, React Router
+/// and the OAIZ client.
+#[test]
+fn an_app_can_ask_where_its_data_comes_from_and_goes() {
+    let documentation = include_str!("../../../../docs/facts/data-flow.md");
+    let (_, rules) = documentation
+        .split_once("Three questions a rule of an app can ask:\n\n```rust\n")
+        .unwrap();
+    let (rules, _) = rules.split_once("```").unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write_file(
+        &root.join(".polint.toml"),
+        r#"
+[workspace]
+include = ["src/**"]
+[rules]
+paths = [".polint/rules"]
+"#,
+    );
+    let app = r#"import { useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { useSearchParams } from "react-router-dom";
+import { createClient } from "@oaiz/sdk";
+
+const client = createClient({ app: "kitchen", database: "main" });
+
+async function recipes() {
+  const { data } = await client.from("recipes").select("title, site");
+  console.log("recipes", data);
+  return { rows: data ?? [], home: "/recipes" };
+}
+
+function Recipe({ title, site }: { title: string; site: string }) {
+  return <li><a href={site}>{title}</a></li>;
+}
+
+export function Recipes() {
+  const list = useQuery({ queryKey: ["recipes"], queryFn: recipes });
+  return <ul>{list.data?.rows.map((row) => <Recipe key={row.title} title={row.title} site={row.site} />)}</ul>;
+}
+
+export function Home() {
+  const list = useQuery({ queryKey: ["recipes"], queryFn: recipes });
+  return <a href={list.data?.home}>All recipes</a>;
+}
+
+export function Add() {
+  const [params] = useSearchParams();
+  const [title, setTitle] = useState("");
+  const save = async () => {
+    await client.from("recipes").insert({ title, book: "mine" });
+    await client.from("visits").insert({ from: params.get("from") });
+  };
+  return <form onSubmit={save}>
+    <input value={title} onChange={(event) => setTitle(event.target.value)} />
+  </form>;
+}
+"#;
+    write_file(&root.join("src/main.tsx"), app);
+    write_phase41_rule_pack(
+        root,
+        r#"mod rule;
+fn main() -> std::process::ExitCode {
+    polint::runner::run_cli(vec![
+        rule::outside_data_in_page(), rule::data_leaves(), rule::outside_data_written(),
+    ])
+}
+"#,
+        rules,
+    );
+    let json = stdout_json(
+        polint_cmd()
+            .current_dir(root)
+            .args(["check", "--format", "json", "--fail-on", "none"])
+            .assert()
+            .success(),
+    );
+    let lines = |rule: &str| {
+        let mut lines: Vec<_> = diagnostics_for_rule(&json, rule)
+            .iter()
+            .map(|found| {
+                let line = found["range"]["start_line"].as_u64().unwrap() as usize;
+                app.lines().nth(line - 1).unwrap().trim().to_owned()
+            })
+            .collect();
+        lines.sort();
+        lines
+    };
+    assert_eq!(
+        lines("local/outside-data-in-page"),
+        ["return <li><a href={site}>{title}</a></li>;"]
+    );
+    assert_eq!(
+        lines("local/data-leaves-the-app"),
+        [r#"console.log("recipes", data);"#]
+    );
+    assert_eq!(
+        lines("local/outside-data-written"),
+        [
+            r#"await client.from("recipes").insert({ title, book: "mine" });"#,
+            r#"await client.from("visits").insert({ from: params.get("from") });"#
+        ]
+    );
+}
+
 fn check_rule(source: &str, extra: &[(&str, &str)], rule: &str) -> Vec<String> {
     let json = check_report(source, extra, rule);
     let mut messages: Vec<_> = diagnostics_for_rule(&json, "local/boundary")

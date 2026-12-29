@@ -850,6 +850,8 @@ struct Body<'l, 'db, 'a> {
     prototypes: BTreeSet<(u32, String)>,
     this: Slot,
     arguments: Option<Slot>,
+    /// The list of what a generator yields, which stands for its iterator.
+    yielded: Option<Slot>,
     pos: Pos,
     /// The current operation runs only where another one threw.
     unlikely: bool,
@@ -923,6 +925,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             prototypes: BTreeSet::new(),
             this: 0,
             arguments: None,
+            yielded: None,
             pos: position(&body.span),
             unlikely: false,
             block: 0,
@@ -965,7 +968,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                     kind: SuspendKind::Yield,
                     value: Some(value),
                     ..
-                } => this.lose("yield", value),
+                } => this.give_next(value),
                 _ => {}
             }
         }
@@ -1051,9 +1054,10 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         }
         if shape.generator {
             // What the caller gets is an iterator over yielded values.
-            let yielded = self.outside();
+            let yielded = self.array();
+            self.yielded = Some(yielded);
             self.push(StmtKind::Return {
-                values: vec![yielded],
+                values: vec![Operand::Slot(yielded)],
             });
         }
     }
@@ -2089,10 +2093,23 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         }
     }
 
+    /// A generator yields a value: an asynchronous one yields what it settles to.
+    fn give_next(&mut self, value: &MirValue) {
+        let slot = self.slot();
+        self.value(value, slot);
+        let mut next = Operand::Slot(slot);
+        if self.file.shapes[self.at].asynchronous {
+            next = self.part(next, &PlaceProjection::AwaitResult);
+        }
+        if let (Some(yielded), Operand::Slot(next)) = (self.yielded, next) {
+            self.put_element(yielded, next);
+        }
+    }
+
     fn give_back(&mut self, value: &MirValue) {
         let shape = &self.file.shapes[self.at];
         if shape.generator {
-            self.lose("yield", value);
+            self.lose("return of a generator", value);
             return;
         }
         let mut result = self.slot();

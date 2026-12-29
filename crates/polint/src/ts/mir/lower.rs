@@ -3580,6 +3580,13 @@ impl<'source> FunctionLowering<'source> {
                         false,
                     )
                 });
+                // `yield*` yields what its operand does.
+                let each = self.values && yield_expression.delegate;
+                let shape = if each {
+                    self.part(places, shape.as_ref(), iterated())
+                } else {
+                    shape
+                };
                 self.push_operation(
                     interner,
                     operations,

@@ -326,10 +326,10 @@ unknown.
 
 | Model | What a rule can see |
 |---|---|
-| `@oaiz/sdk` | `createClient` results carry a client identity. Calls to `from`, `rpc`, `auth.signIn`, `auth.signOut`, `auth.getUser`, `auth.getSession`, `auth.onSignOut` and `events.publish` use labels such as `@oaiz/sdk#client.auth.getUser`. Availability depends on the client overload. |
-| React | `useEffect` and `useMemo` can reach their first argument. `useCallback` returns its first argument without invoking or scheduling it, so invocation edges appear at consumers of the returned function. JSX opening tags can reach components and event props such as `onClick`. |
+| `@oaiz/sdk` | `createClient` results carry a client identity. Calls such as `from`, `rpc`, `auth.getUser`, `events.publish`, `files.upload`, `runs.start` and `tools.run` use labels such as `@oaiz/sdk#client.auth.getUser`, those of a bucket `@oaiz/sdk#client.bucket.list`, and each step of a query `@oaiz/sdk#query.select`, `@oaiz/sdk#query.eq` or `@oaiz/sdk#query.insert`. Availability depends on the client overload. |
+| React | `useEffect`, `useMemo`, `useActionState` and the initial function of `useState` can reach their first argument, and `useSyncExternalStore` its second. The function that sets a state has the label `react#state.1` and can reach an update function. `useCallback` returns its first argument without invoking or scheduling it, so invocation edges appear at consumers of the returned function. JSX opening tags can reach components and event props such as `onClick`. |
 | `@tanstack/react-query` | Query hooks, including suspense and infinite variants, can reach `queryFn` on the options object. `useMutation` can reach `mutationFn`. |
-| React Router | Browser, hash and memory router factories and `useRoutes` follow route arrays and nested `children` to `loader` and `Component`. JSX `Route` props can also reach those functions. A route's `element={<Page/>}` reaches `Page` at its JSX tag. |
+| React Router | Browser, hash and memory router factories and `useRoutes` follow route arrays and nested `children` to `loader` and `Component`. JSX `Route` props can also reach those functions. A route's `element={<Page/>}` reaches `Page` at its JSX tag. What `useNavigate` gives has the label `react-router#navigate`. |
 | Timers and microtasks | `setTimeout`, `setInterval`, `setImmediate`, `process.nextTick`, `queueMicrotask` and promise handlers can reach scheduled functions. The registering call cannot establish execution order inside a callback. |
 | Web platform | An unshadowed global `fetch` gives `External("platform#fetch")`. A parameter called `fetch` or an arbitrary object's `fetch` method does not select this model. |
 
