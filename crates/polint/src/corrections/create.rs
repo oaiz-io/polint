@@ -219,7 +219,7 @@ pub(crate) fn from_recording(
         ));
     }
     file.added = placed.edges;
-    write(root, &output, &file, force)?;
+    write(root, &file, force)?;
     said.push_str(&format!("Created {output}\n"));
     Ok(said)
 }
@@ -315,7 +315,7 @@ pub(crate) fn from_verdicts(
         file.added.len(),
         file.rejected.len()
     );
-    write(root, &output, &file, force)?;
+    write(root, &file, force)?;
     Ok(said)
 }
 
@@ -447,7 +447,7 @@ fn output_path(root: &Path, file: &CorrectionsFile, force: bool) -> Result<Strin
 }
 
 /// Writes the file only if polint can read it back.
-fn write(root: &Path, path: &str, file: &CorrectionsFile, force: bool) -> Result<()> {
+fn write(root: &Path, file: &CorrectionsFile, force: bool) -> Result<()> {
     let mut text = serde_json::to_string_pretty(file).map_err(failed)?;
     text.push('\n');
     if text.len() as u64 > FILE_MAX_BYTES {
@@ -457,13 +457,10 @@ fn write(root: &Path, path: &str, file: &CorrectionsFile, force: bool) -> Result
     }
     CorrectionsFile::parse(text.as_bytes())
         .map_err(|problem| failed(format!("nothing was written: {}", printable(&problem, 400))))?;
-    let written = if force {
-        crate::repo_fs::write_repo_file_atomic(root, path, text)
-    } else {
-        crate::repo_fs::write_repo_file_atomic_noclobber_tracked(root, path, text, &mut Vec::new())
-            .map(|_| ())
-    };
-    written.map_err(|error| failed(format!("cannot write {path}: {error}")))
+    // A run takes a while, and another one can have written the file since.
+    let path = output_path(root, file, force)?;
+    crate::repo_fs::write_repo_file_atomic(root, &path, text)
+        .map_err(|error| failed(format!("cannot write {path}: {error}")))
 }
 
 fn sandbox_error(error: SandboxError) -> CreateError {

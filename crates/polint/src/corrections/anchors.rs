@@ -83,19 +83,16 @@ impl Anchors {
         functions: &[&FunctionFact],
         sites: &[&CallSiteFact],
     ) -> anyhow::Result<()> {
-        let ties = functions
-            .iter()
-            .map(|function| format!("{:?}", function.id))
-            .collect::<Vec<_>>();
+        // Two functions, or two calls of one function, with the same place and
+        // name are an error, so no tie breaker decides anything.
         let specs = functions
             .iter()
-            .zip(&ties)
-            .map(|(function, tie_breaker)| FileFunctionSpec {
+            .map(|function| FileFunctionSpec {
                 start: function.span.start_byte,
                 end: function.span.end_byte,
                 raw_name: &function.name,
                 is_module: is_module(function),
-                tie_breaker,
+                tie_breaker: "",
             })
             .collect::<Vec<_>>();
         let function_ids = compute_file_function_identities(path, source, &specs)?;
@@ -110,18 +107,13 @@ impl Anchors {
             .iter()
             .filter_map(|site| Some((*site, *caller_of.get(&site.caller)?)))
             .collect::<Vec<_>>();
-        let ties = sites
-            .iter()
-            .map(|(site, _)| format!("{:?}", site.id))
-            .collect::<Vec<_>>();
         let specs = sites
             .iter()
-            .zip(&ties)
-            .map(|((site, caller), tie_breaker)| FileCallsiteSpec {
+            .map(|(site, caller)| FileCallsiteSpec {
                 caller: *caller as u32,
                 start: site.span.start_byte,
                 end: site.span.end_byte,
-                tie_breaker,
+                tie_breaker: "",
             })
             .collect::<Vec<_>>();
         let site_ids = compute_file_callsite_identities(path, source, &specs)?;

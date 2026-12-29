@@ -188,7 +188,7 @@ enum Command {
     Baseline(BaselineArgs),
     /// Inspect, prune, or clean polint caches.
     Cache(CacheArgs),
-    /// Correct the call graph of installed packages with recorded runs and reviews.
+    /// Correct which functions the calls of installed packages reach, with recorded runs and reviews.
     Corrections(CorrectionsArgs),
     /// Inspect polint configuration and repo-local rule manifests.
     Inspect(InspectArgs),

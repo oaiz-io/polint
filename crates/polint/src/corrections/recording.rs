@@ -49,7 +49,7 @@ impl RawRecording {
         let raw: Self = crate::bounded_json::from_slice(bytes, RAW_MAX_BYTES)
             .map_err(|error| error.to_string())?;
         if raw.schema != RAW_SCHEMA {
-            return Err(format!("unknown recorder schema {:?}", raw.schema));
+            return Err(format!("unknown recorder schema `{}`", raw.schema));
         }
         Ok(raw)
     }

@@ -240,6 +240,7 @@ fn top_level_help_only_lists_supported_public_commands() {
         "new-rule",
         "baseline",
         "cache",
+        "corrections",
         "inspect",
         "facts",
         "unknowns",

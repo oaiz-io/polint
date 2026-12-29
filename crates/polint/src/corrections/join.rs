@@ -601,7 +601,11 @@ impl Changes {
             if added.kind == EdgeKind::Callback {
                 evidence.push(CORRECTION_CALLBACK.to_string());
             }
-            let part = format!("{:?}:{}", added.kind, added.target_key);
+            let kind = match added.kind {
+                EdgeKind::Call => "call",
+                EdgeKind::Callback => "callback",
+            };
+            let part = format!("{kind}:{}", added.target_key);
             edges.push(RefinedCallEdgeFact {
                 target_function: Some(added.target),
                 status: CallTargetStatus::Ambiguous,
