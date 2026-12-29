@@ -454,7 +454,7 @@ enum CorrectionsCommand {
 #[derive(Debug, Args, Clone)]
 #[command(group = clap::ArgGroup::new("maker").required(true))]
 struct CorrectionsCreateArgs {
-    /// Directory of the installed package, such as `node_modules/yaml`.
+    /// Directory of the installed package, such as `node_modules/some-package`.
     package: PathBuf,
     /// JavaScript module that uses the package. It runs in a Docker container without network,
     /// and the calls the package makes are recorded.

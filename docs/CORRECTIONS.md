@@ -9,8 +9,8 @@ every `*.json` file there. There is nothing to configure. Without such a file
 nothing changes.
 
 ```bash
-polint corrections create node_modules/yaml --driver drivers/yaml.mjs
-polint corrections create node_modules/yaml --verdicts review.json
+polint corrections create node_modules/made-up-package --driver drivers/made-up.mjs
+polint corrections create node_modules/made-up-package --verdicts review.json
 polint corrections status
 ```
 
@@ -20,9 +20,9 @@ polint corrections status
 functions the package's calls reached.
 
 ```js
-// drivers/yaml.mjs
-import * as YAML from "yaml";
-YAML.stringify(YAML.parse("a: [1, 2]"));
+// drivers/made-up.mjs
+import { order, parse } from "made-up-package";
+order(parse("1.x"), parse("2.x"));
 ```
 
 The driver is one `.mjs`, `.cjs` or `.js` file. It imports the package by the
@@ -66,20 +66,20 @@ package code runs, and Docker is not needed.
 
 ```json
 {
-  "package": "yaml@2.9.0",
+  "package": "made-up-package@1.4.0",
   "who": "review agent 7",
   "added": [
     {
-      "call": "dist/visit.js:98:24",
-      "target": "dist/nodes/Alias.js:40:5",
-      "evidence": "The visitor calls the resolver it was given in line 80."
+      "call": "lib/visit.js:98:24",
+      "target": "lib/alias.js:40:5",
+      "evidence": "The visitor calls the function it was given in line 80."
     }
   ],
   "rejected": [
     {
-      "call": "dist/compose/composer.js:71:9",
-      "target": "dist/doc/Document.js:12:5",
-      "evidence": "The branch above returns for every document."
+      "call": "lib/range.js:71:9",
+      "target": "lib/legacy.js:12:5",
+      "evidence": "The branch above returns for every range."
     }
   ]
 }
@@ -160,7 +160,7 @@ One file holds what one run or one review says about one version of a package.
 {
   "version": 1,
   "schema": "https://raw.githubusercontent.com/oaiz-io/polint/main/docs/schemas/polint-corrections-v1.json",
-  "polint": "0.8.0",
+  "polint": "0.7.3",
   "package": {
     "name": "made-up-package",
     "version": "1.4.0",

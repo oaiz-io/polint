@@ -254,6 +254,7 @@ impl CorrectionsFile {
     }
 
     /// The name of the file `corrections create` writes.
+    #[cfg_attr(not(feature = "lang-typescript"), allow(dead_code))]
     pub(crate) fn file_name(&self) -> String {
         format!(
             "{}@{}.{}.json",

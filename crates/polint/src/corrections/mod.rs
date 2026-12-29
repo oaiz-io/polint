@@ -7,6 +7,8 @@
 //! changes the finished call rows. The solver, the stored package graphs and the
 //! engine's own edges never depend on a correction.
 
+// Only `create` describes what it finds, and it needs the TypeScript frontend.
+#[cfg_attr(not(feature = "lang-typescript"), allow(dead_code))]
 mod anchors;
 #[cfg(feature = "lang-typescript")]
 pub(crate) mod create;

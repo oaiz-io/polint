@@ -172,7 +172,7 @@ pub(crate) struct CallGraphCorrections {
 
 impl CallGraphCorrections {
     /// One value in every field, for the pinned wire format.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "engine"))]
     pub(crate) fn for_test(edges: Vec<SnapshotCallEdge>) -> Self {
         Self {
             files: vec![".polint/corrections/a.json".to_string()],
