@@ -715,5 +715,5 @@ fn written_name(site: &CallSiteFact) -> Option<&str> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "lang-typescript"))]
 mod tests;
