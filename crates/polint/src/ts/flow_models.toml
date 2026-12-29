@@ -71,6 +71,38 @@ functions = [
     "react-router#useLocation",
 ]
 
+# What a member types, picks or drops: the event of a handler of a tag, or one whose
+# type is written, and the fields of a form. @types/react 19.3.4.
+
+[[source]]
+kind = "form_input"
+parameter_type = "react#Event"
+fields = ["target", "currentTarget", "dataTransfer", "clipboardData"]
+
+[[source]]
+kind = "form_input"
+parameter_type = "react#ChangeEvent"
+fields = ["target", "currentTarget"]
+
+[[source]]
+kind = "form_input"
+parameter_type = "react#FormEvent"
+fields = ["target", "currentTarget"]
+
+[[source]]
+kind = "form_input"
+parameter_type = "react#DragEvent"
+fields = ["dataTransfer"]
+
+[[source]]
+kind = "form_input"
+parameter_type = "react#ClipboardEvent"
+fields = ["clipboardData"]
+
+[[source]]
+kind = "form_input"
+parameter_type = "FormData"
+
 # What a call of @oaiz/sdk 0.1.5030 reads: records other people wrote, files, and
 # answers of a model or a tool.
 
@@ -175,6 +207,11 @@ functions = [
     "window.location.assign", "document.location.assign", "location.replace",
     "window.location.replace", "document.location.replace",
 ]
+arguments = [0]
+
+[[sink]]
+kind = "navigation"
+functions = ["react-router#navigate"]
 arguments = [0]
 
 [[sink]]

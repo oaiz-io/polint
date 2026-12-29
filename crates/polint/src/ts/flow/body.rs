@@ -45,6 +45,10 @@ const OPAQUE_CONSTRUCTS: &[&str] = &[
 /// reads from.
 const PROTOTYPE: &str = "__proto__";
 
+/// The property of a state that holds its value. The function that sets the state
+/// stands for the object, so who has the function can write the value.
+const STATE: &str = "$state";
+
 /// The globals that are the window, whose members are the page's own.
 const WINDOW: &[&str] = &["window", "self", "globalThis", "document", "location"];
 
@@ -1863,11 +1867,15 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         if self.file.has_own_factory(self.at) {
             self.open_call(None, &name, given.clone());
         }
-        if plain {
-            return;
-        }
         let app = platform::embedded().and_then(|platform| platform.app.as_ref());
         let targets = self.targets(operation, false);
+        if plain {
+            // The page runs these with an event.
+            let handlers = targets.callbacks.into_iter();
+            let handlers = handlers.filter(|(_, by)| app.is_some_and(|app| app.jsx_event == *by));
+            self.lowering.handled.extend(handlers.map(|(name, _)| name));
+            return;
+        }
         let mut found = false;
         for (function, model) in targets.callbacks {
             if app.is_some_and(|app| app.jsx_component == model) {
@@ -2195,14 +2203,20 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             self.put(args[0], vec![Step::Deref, Step::Property], moved);
         }
         let numbered = self.platform_arguments(&args, spread);
-        let (applied, translated) = self.platform_call(
-            &mut targets,
-            model.as_deref(),
-            external.as_ref(),
-            &numbered,
-            dst,
-            method != Some("map"),
-        );
+        let sets = place.is_some_and(|place| self.set_state(&mut targets, place, &args));
+        let (applied, translated) = if sets {
+            targets.open |= std::mem::take(&mut targets.unresolved);
+            (true, !targets.open)
+        } else {
+            self.platform_call(
+                &mut targets,
+                model.as_deref(),
+                external.as_ref(),
+                &numbered,
+                dst,
+                method != Some("map"),
+            )
+        };
         let (receiver, guessed) = self.receiver_type(place);
         let label = |method: &str| format!("({receiver}).{method}");
         let name = match (&external, method, callee) {
@@ -2492,6 +2506,12 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         if hook && !handled && targets.callees.is_empty() {
             return (true, !targets.open);
         }
+        let state = external.and_then(|external| app_value(&external.name));
+        let state = state.filter(|model| matches!(model.operation, Some(Operation::State)));
+        if let Some(model) = state.filter(|_| !hook) {
+            self.apply(model, &[], args, dst, flat);
+            return (true, !targets.open && targets.callees.is_empty());
+        }
         targets.open |= std::mem::take(&mut targets.unresolved);
         if handled {
             return (true, !targets.open && targets.callees.is_empty());
@@ -2549,6 +2569,67 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         }
     }
 
+    /// `useState`: a list of the state's value and the function that sets it. The
+    /// value starts as the argument, or as what a function given there returns.
+    fn state(&mut self, callbacks: &[&str], args: &[Operand], dst: Slot) {
+        let value = Step::Field(self.lowering.program.symbol(STATE));
+        let state = Operand::Slot(self.array());
+        let first = args.get(1).copied().unwrap_or(NOTHING);
+        self.put(state, vec![Step::Deref, value], first);
+        for callback in callbacks {
+            let first = self.slot();
+            let callee = vec![Callee::External((*callback).to_string())];
+            self.call(Some(first), callee, Algorithm::Cha, vec![NOTHING]);
+            self.put(state, vec![Step::Deref, value], Operand::Slot(first));
+        }
+        let held = self.held_state(state);
+        self.push(StmtKind::Alloc { dst });
+        for (at, part) in ["0", "1"].into_iter().zip([held, state]) {
+            let at = self.key(at);
+            self.put(Operand::Slot(dst), vec![Step::Deref, at], part);
+        }
+    }
+
+    /// The value of a state.
+    fn held_state(&mut self, state: Operand) -> Operand {
+        let value = Step::Field(self.lowering.program.symbol(STATE));
+        let object = self.load(state, Step::Deref);
+        self.load(object, value)
+    }
+
+    /// Writes a state if the call is one of the function that sets it, and says
+    /// whether it is.
+    fn set_state(&mut self, targets: &mut Targets, place: &PlaceFact, args: &[Operand]) -> bool {
+        let sets = |callee: &Callee| {
+            let Callee::External(name) = callee else {
+                return false;
+            };
+            let model = app_value(name).and_then(|model| model.operation.as_ref());
+            matches!(model, Some(Operation::SetState))
+        };
+        if targets.callees.is_empty() || !targets.callees.iter().all(sets) {
+            return false;
+        }
+        let value = Step::Field(self.lowering.program.symbol(STATE));
+        let state = self.read_part(place, place.projections.len());
+        let given = args.get(1).copied().unwrap_or(NOTHING);
+        self.put(state, vec![Step::Deref, value], given);
+        if targets.callbacks.is_empty()
+            && given
+                .slot()
+                .is_some_and(|slot| self.closures.contains(&slot))
+        {
+            targets.open = true; // It is not known what the function makes.
+        }
+        for (update, _) in std::mem::take(&mut targets.callbacks) {
+            let (before, after) = (self.held_state(state), self.slot());
+            let callee = vec![Callee::External(update)];
+            self.call(Some(after), callee, Algorithm::Cha, vec![NOTHING, before]);
+            self.put(state, vec![Step::Deref, value], Operand::Slot(after));
+        }
+        true
+    }
+
     /// Runs one platform method: its callbacks, stores and result.
     fn apply(
         &mut self,
@@ -2558,6 +2639,10 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         dst: Slot,
         flat: bool,
     ) {
+        if matches!(model.operation, Some(Operation::State)) {
+            self.state(callbacks, args, dst);
+            return;
+        }
         if model.allocate.is_some() {
             self.push(StmtKind::Alloc { dst });
         }

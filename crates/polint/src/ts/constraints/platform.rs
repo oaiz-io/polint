@@ -126,6 +126,9 @@ pub(crate) enum Operation {
     PromiseAll,
     PromiseAllSettled,
     Flatten,
+    /// A value and the function that replaces it.
+    State,
+    SetState,
 }
 
 /// Invalid embedded data disables modeling instead of risking an exact claim.

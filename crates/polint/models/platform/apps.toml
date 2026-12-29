@@ -60,6 +60,29 @@ paths = [""]
 calls = [{ param = 0 }]
 returns = ["$call0"]
 
+# A pair: the state, and what sets it, to a value or to what a function makes of the
+# state before.
+[[app.factories]]
+names = ["react#useState", "react#default.useState", "react#default.default.useState"]
+result = "react#state"
+methods = ["1"]
+
+[[app.callbacks]]
+names = ["react#useState", "react#default.useState", "react#default.default.useState"]
+paths = [""]
+value = { operation = "state" }
+
+[[app.callbacks]]
+names = ["react#state.1"]
+paths = [""]
+value = { operation = "set_state" }
+
+# react-router 6.30.6, NavigateFunction
+[[app.factories]]
+names = ["react-router-dom#useNavigate", "react-router#useNavigate"]
+result = "react-router#navigate"
+methods = []
+
 # The action gets the state before it and what was submitted.
 [[app.callbacks]]
 names = ["react#useActionState", "react#default.useActionState", "react#default.default.useActionState"]

@@ -31,9 +31,10 @@ declare const outside: any;
 /// the page. A program of one file starts with [`PAGE_HEAD`].
 const PAGE_PROGRAMS: &str = include_str!("page_programs.txt");
 
-const PAGE_HEAD: &str = "import { useActionState, useMemo, useSyncExternalStore } from \"react\";
+const PAGE_HEAD: &str =
+    "import { useActionState, useMemo, useState, useSyncExternalStore } from \"react\";
 import { useQuery } from \"@tanstack/react-query\";
-import { Link } from \"react-router-dom\";
+import { Link, useNavigate } from \"react-router-dom\";
 import { createClient } from \"@oaiz/sdk\";
 const client = createClient({ app: \"a\", database: \"d\" });
 const page = () => location.hash;
@@ -216,6 +217,7 @@ fn every_page_gets_its_answer_and_no_flow_is_lost_in_silence() {
             // What the client of a program reads, or the address of the page.
             let source = match program.name.starts_with("read: ") {
                 true => "oaiz_read",
+                false if program.name.starts_with("typed: ") => "form_input",
                 false => "page_url",
             };
             let spec = FlowSpec::new().source(FlowSource::model(source));

@@ -117,6 +117,8 @@ struct Lowering<'db> {
     /// Reads of what another file exports, with the cell.
     loaded: Vec<(FnId, Slot, String)>,
     handlers: HashMap<FunctionId, Handler>,
+    /// The functions a plain tag runs with an event.
+    handled: Vec<String>,
     accessors: Accessors,
     /// Bodies code outside the program can always call.
     outside_calls: Vec<String>,
@@ -392,6 +394,7 @@ impl<'db> Lowering<'db> {
             exported,
             loaded: Vec::new(),
             handlers,
+            handled: Vec::new(),
             accessors: Accessors::default(),
             outside_calls: Vec::new(),
             reads: Vec::new(),
@@ -464,6 +467,7 @@ impl<'db> Lowering<'db> {
         self.name_constructors();
         self.call_accessors();
         self.state_facts();
+        self.type_events();
         self.program.link();
         let index = ProgramIndex::new(&self.program);
         names::settle(&mut self, &index);
@@ -593,6 +597,19 @@ impl<'db> Lowering<'db> {
             let step = Step::Property;
             let kind = StmtKind::Load { dst, base, step };
             function.stmts.push(Stmt { kind, pos });
+        }
+    }
+
+    /// The first parameter of a handler of a tag is an event, unless its written
+    /// type says more.
+    fn type_events(&mut self) {
+        for name in std::mem::take(&mut self.handled) {
+            if let Some(id) = self.program.by_name.get(&name) {
+                let types = &mut self.program.functions[*id as usize].param_types;
+                if let Some(event) = types.get_mut(1).filter(|written| written.is_empty()) {
+                    *event = "react#Event".to_string();
+                }
+            }
         }
     }
 

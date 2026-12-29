@@ -355,7 +355,13 @@ impl Solve<'_> {
                 paths.direct |= !bound;
                 for factory in &app.factories {
                     if factory.names.iter().any(|name| name == label) {
-                        let client = Boundary::Client(factory.result.as_str().into(), call.result);
+                        // Without methods the result is a function itself.
+                        let result = factory.result.as_str().into();
+                        let client = if factory.methods.is_empty() {
+                            Boundary::Method(result)
+                        } else {
+                            Boundary::Client(result, call.result)
+                        };
                         pending.push((call.result, names.number(&client, Prefix::Direct)));
                     }
                 }

@@ -212,3 +212,39 @@ import { cloneElement } from "react"; function In({children}:any){open(children.
 function Row({row}:any){return <a href={row.to}/>;} export function A(){const rows=[{to:page()}]; return rows.map((row)=><Row row={row}/>);}
 === function given to a component | may flow | none, open
 function Pick({onPick}:any){return <button onClick={()=>onPick(page())}/>;} export function A(){return <Pick onPick={(to:string)=>open(to)}/>;}
+=== state that is set | flow | conservative
+export function A(){const [to,setTo]=useState(""); return <><button onClick={()=>setTo(page())}/><a href={to}/></>;}
+=== state from the start | flow | conservative
+export function A(){const [to]=useState(page()); return <a href={to}/>;}
+=== state a function starts | flow | conservative
+export function A(){const [to]=useState(()=>page()); return <a href={to}/>;}
+=== state made from the one before | flow | conservative
+export function A(){const [all,setAll]=useState([] as string[]); return <><button onClick={()=>setAll((old)=>[...old,page()])}/><a href={all[0]}/></>;}
+=== value that goes through the state before | flow | conservative
+export function A(){const [to,setTo]=useState(page()); return <><button onClick={()=>setTo((old)=>old+"/x")}/><a href={to}/></>;}
+=== other state | no flow | none
+export function A(){const [to,setTo]=useState("/x"); const [name,setName]=useState(""); return <><button onClick={()=>{setName(page()); setTo("/y");}}/><a href={to}>{name}</a></>;}
+=== state of a hook of the program | flow | conservative
+function useTo(){const [to,setTo]=useState(""); return {to,go:()=>setTo(page())};} export function A(){const {to,go}=useTo(); return <><button onClick={go}/><a href={to}/></>;}
+=== function that sets a state, given to a component | may flow | none, open
+function Pick({onPick}:any){return <button onClick={()=>onPick(page())}/>;} export function A(){const [to,setTo]=useState(""); return <><Pick onPick={setTo}/><a href={to}/></>;}
+=== function that sets a state, given to a package | may flow | none, open
+import { Pick } from "cards"; export function A(){const [to,setTo]=useState(""); page(); return <><Pick onPick={setTo}/><a href={to}/></>;}
+=== function that sets a state or another | may flow | conservative, open
+export function A(p:any){const [to,setTo]=useState(""); const set=p.on?setTo:p.set; return <><button onClick={()=>set(page())}/><a href={to}/></>;}
+=== state of a reducer | may flow | none, open
+import { useReducer } from "react"; export function A(){const [to,go]=useReducer((old:string,next:string)=>next,""); return <><button onClick={()=>go(page())}/><a href={to}/></>;}
+=== function that goes to a page | flow | conservative
+export function A(){const go=useNavigate(); return <button onClick={()=>go(page())}/>;}
+=== typed: text of an input | flow | conservative
+export function A(){const go=useNavigate(); return <input onChange={(event)=>go(event.target.value)}/>;}
+=== typed: text of an input, kept in a state | flow | conservative
+export function A(){const [text,setText]=useState(""); const save=()=>client.from("t").insert({text}); return <form onSubmit={save}><input value={text} onChange={(event)=>setText(event.target.value)}/></form>;}
+=== typed: handler with a name and a type | flow | conservative
+import type { ChangeEvent } from "react"; function pick(event:ChangeEvent<HTMLInputElement>){open(event.target.value);} export function A(){return <input onChange={pick}/>;}
+=== typed: value a component gives | no flow | none, open
+function Pick({onPick}:any){return <button onClick={()=>onPick("/x")}/>;} export function A(){return <Pick onPick={(to:any)=>open(to.target)}/>;}
+=== typed: fields of a form | flow | conservative
+export function A(){return <form onSubmit={(event)=>{const all=new FormData(event.currentTarget); open(all.get("to") as string);}}/>;}
+=== typed: handler that the program calls too | may flow | conservative, open
+function go(event:any){open(event.target.value);} export function a(){go({target:{value:"/x"}}); return <button onClick={go}/>;}
