@@ -561,21 +561,67 @@ fn self_recursive(cases: usize) -> Vec<(String, String)> {
     vec![("app.ts".to_string(), text)]
 }
 
+/// The work of one question about a program, and how many flows it finds.
+fn work(files: &[(String, String)]) -> (u64, usize) {
+    let root = tempfile::tempdir().expect("a directory");
+    let db = analyze(root.path(), files);
+    let spec = FlowSpec::new()
+        .source(FlowSource::call_result("input"))
+        .sink(FlowSink::model("exec"));
+    let models = db.ts_flow_models().map(|loaded| &loaded.models);
+    let external = models.map(Models::external).unwrap_or_default();
+    let lowered = db.ts_flow_program();
+    let query = query(&spec, models, Instant::now() + DEADLINE);
+    let output = solve(lowered.program(), lowered.index(), &external, &query);
+    (output.steps + output.visits, output.flows.len())
+}
+
+/// One component with many attributes that every page uses, and components that each
+/// pass all they get to the next one.
+#[test]
+fn work_grows_no_faster_than_the_tags() {
+    let row = |tags: usize| {
+        let names: Vec<String> = (0..20).map(|at| format!("part{at}")).collect();
+        let mut text = format!(
+            "{HEAD}function Row({{ {} }}: any) {{ exec(part0); return <p>{{part1}}</p>; }}\n",
+            names.join(", ")
+        );
+        for tag in 0..tags {
+            let given: Vec<String> = names.iter().map(|it| format!("{it}={{input()}}")).collect();
+            let given = given.join(" ");
+            text.push_str(&format!(
+                "export function Page{tag}() {{ return <Row {given} />; }}\n"
+            ));
+        }
+        vec![("app.tsx".to_string(), text)]
+    };
+    let chain = |links: usize| {
+        let mut text = format!("{HEAD}function Link0(props: any) {{ exec(props.to); }}\n");
+        for link in 1..=links {
+            let next = link - 1;
+            text.push_str(&format!(
+                "function Link{link}(props: any) {{ return <Link{next} {{...props}} />; }}\n"
+            ));
+        }
+        text.push_str(&format!(
+            "export function Page() {{ return <Link{links} to={{input()}} name=\"n\" />; }}\n"
+        ));
+        vec![("app.tsx".to_string(), text)]
+    };
+    let shapes: [(&str, &dyn Fn(usize) -> Vec<(String, String)>); 2] =
+        [("one component", &row), ("a chain of components", &chain)];
+    for (shape, files) in shapes {
+        let ((small, _), (large, found)) = (work(&files(25)), work(&files(100)));
+        assert_eq!(found, 1, "{shape}");
+        assert!(
+            large < 5 * small,
+            "{shape}: {small} for 25 tags, {large} for 100"
+        );
+    }
+}
+
 #[test]
 fn work_grows_no_faster_than_the_program() {
-    let work = |files: &[(String, String)]| {
-        let root = tempfile::tempdir().expect("a directory");
-        let db = analyze(root.path(), files);
-        let spec = FlowSpec::new()
-            .source(FlowSource::call_result("input"))
-            .sink(FlowSink::model("exec"));
-        let models = db.ts_flow_models().map(|loaded| &loaded.models);
-        let external = models.map(Models::external).unwrap_or_default();
-        let lowered = db.ts_flow_program();
-        let query = query(&spec, models, Instant::now() + DEADLINE);
-        let output = solve(lowered.program(), lowered.index(), &external, &query);
-        (output.steps + output.visits, output.flows.len())
-    };
     // Each shape with the flows each of its cases has.
     type Shape = (&'static str, fn(usize) -> Vec<(String, String)>, usize);
     let shapes: [Shape; 6] = [

@@ -132,6 +132,8 @@ struct Lowering<'db> {
     /// The functions given to hooks, each with the slot for what the hook gives if
     /// it is another function than the call graph names.
     others: Vec<(FnId, Slot, Slot)>,
+    /// The components of tags, each with the call for what else the tag can be.
+    tags: Vec<(FnId, Slot, u32)>,
     created: Vec<(FnId, Created)>,
     /// Properties some statement assigns, so a read may see the new value.
     assigned: BTreeSet<Sym>,
@@ -399,6 +401,7 @@ impl<'db> Lowering<'db> {
             held: HashMap::new(),
             plain: HashSet::new(),
             others: Vec::new(),
+            tags: Vec::new(),
             created: Vec::new(),
             assigned: BTreeSet::new(),
             methods: BTreeMap::new(),
@@ -551,18 +554,28 @@ impl<'db> Lowering<'db> {
                 }
             }
         }
-        for (id, given, other) in std::mem::take(&mut self.others) {
-            let function = &mut self.program.functions[id as usize];
-            let known = function.stmts.iter().any(|stmt| match &stmt.kind {
+        let is_function = |function: &FlowFunction, given: Slot| {
+            function.stmts.iter().any(|stmt| match &stmt.kind {
                 StmtKind::Load {
                     dst,
                     base: Operand::Slot(base),
                     step: Step::Deref,
                 } if *dst == given => holds(function.globals.get(base), Held::Function),
                 _ => false,
-            });
-            if known {
+            })
+        };
+        for (id, given, other) in std::mem::take(&mut self.others) {
+            let function = &mut self.program.functions[id as usize];
+            if is_function(function, given) {
                 function.unsure.outside.remove(&other);
+            }
+        }
+        for (id, component, other) in std::mem::take(&mut self.tags) {
+            let function = &mut self.program.functions[id as usize];
+            if is_function(function, component) {
+                function.unsure.open.remove(&other);
+                let (dst, src) = (component, Operand::Const(0));
+                function.stmts[other as usize].kind = StmtKind::Copy { dst, src };
             }
         }
     }

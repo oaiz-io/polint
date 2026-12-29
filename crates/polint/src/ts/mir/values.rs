@@ -8,8 +8,9 @@ use oxc_ast::ast::{
     ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, CallExpression, Class,
     ClassElement, ExportDefaultDeclaration, ExportDefaultDeclarationKind, Expression,
     FormalParameters, Function, IdentifierReference, ImportExpression, JSXAttribute,
-    JSXAttributeName, MethodDefinitionKind, NewExpression, ObjectProperty, Program, PropertyKey,
-    PropertyKind, Statement, StaticMemberExpression, TSType, TSTypeName, TaggedTemplateExpression,
+    JSXAttributeName, JSXOpeningElement, JSXOpeningFragment, JSXSpreadAttribute,
+    MethodDefinitionKind, NewExpression, ObjectProperty, Program, PropertyKey, PropertyKind,
+    Statement, StaticMemberExpression, TSType, TSTypeName, TaggedTemplateExpression,
     UpdateExpression, VariableDeclaration, VariableDeclarator,
 };
 use oxc_ast_visit::{Visit, walk};
@@ -114,9 +115,13 @@ pub(crate) struct FileSyntax {
     pub(crate) constructions: BTreeSet<CallSiteId>,
     /// Method calls on text, a regular expression or an array.
     pub(crate) plain_receivers: BTreeSet<CallSiteId>,
-    /// The attributes of tags, by name. The lowering gives each one with a value
-    /// a call: the callee is the tag, and the argument the value.
+    /// The attributes of tags, by name, or [`SPREAD`] for `{...value}`. The lowering
+    /// gives each one with a value a call: the callee is the tag, and the argument
+    /// the value.
     pub(crate) attributes: BTreeMap<CallSiteId, String>,
+    /// The tags. The lowering gives one that runs a component or a handler a call
+    /// with the object of its attributes and children.
+    pub(crate) elements: BTreeSet<CallSiteId>,
     /// The functions the file's tags can call to make an element.
     pub(crate) factories: Vec<String>,
     /// The file names `Symbol.iterator`: an object of the program can say itself
@@ -433,6 +438,21 @@ impl<'a> Visit<'a> for Reader<'_> {
         let name = member.property.name.as_str();
         self.out.iterates |= matches!(name, "iterator" | "asyncIterator");
         walk::walk_static_member_expression(self, member);
+    }
+
+    fn visit_jsx_opening_element(&mut self, tag: &JSXOpeningElement<'a>) {
+        self.out.elements.insert(call_site_for_span(tag.span));
+        walk::walk_jsx_opening_element(self, tag);
+    }
+
+    fn visit_jsx_opening_fragment(&mut self, tag: &JSXOpeningFragment) {
+        self.out.elements.insert(call_site_for_span(tag.span));
+    }
+
+    fn visit_jsx_spread_attribute(&mut self, spread: &JSXSpreadAttribute<'a>) {
+        let site = call_site_for_span(spread.span);
+        self.out.attributes.insert(site, SPREAD.to_string());
+        walk::walk_jsx_spread_attribute(self, spread);
     }
 
     fn visit_jsx_attribute(&mut self, attribute: &JSXAttribute<'a>) {

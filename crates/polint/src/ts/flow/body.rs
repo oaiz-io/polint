@@ -41,9 +41,8 @@ const OPAQUE_CONSTRUCTS: &[&str] = &[
     "unresolved continue",
 ];
 
-/// Constructs that take a value of the body they are in: the attributes and
-/// children a component gets, and the prototype an object reads from.
-const JSX: &str = "jsx";
+/// The construct that takes a value of the body it is in: the prototype an object
+/// reads from.
 const PROTOTYPE: &str = "__proto__";
 
 /// The globals that are the window, whose members are the page's own.
@@ -219,7 +218,7 @@ impl<'a, 'db> File<'a, 'db> {
             opaque: vec![BTreeSet::new(); bodies.len()],
         };
         for row in &mir.output.unsupported {
-            if let (JSX | PROTOTYPE, Some(body)) = (row.construct.as_str(), row.body) {
+            if let (PROTOTYPE, Some(body)) = (row.construct.as_str(), row.body) {
                 let construct = (row.span.start_line, row.construct.clone());
                 file.opaque[body.0 as usize].insert(construct);
             }
@@ -669,6 +668,11 @@ fn enclosing(shapes: &[BodyShape]) -> Vec<Option<usize>> {
     parents
 }
 
+/// Whether a tag is one of the page itself, not a component.
+fn is_plain_tag(tag: &PlaceFact) -> bool {
+    matches!(&tag.root, PlaceRoot::Unknown { evidence } if evidence.starts_with(TAG))
+}
+
 /// Whether a place starts at the window or the document, whose members have
 /// members of their own that models name (`window.location.search`).
 fn is_window(root: &PlaceRoot) -> bool {
@@ -832,6 +836,8 @@ struct Body<'l, 'db, 'a> {
     texts: Vec<Slot>,
     /// Functions given to hooks, with the slot for what another one gives.
     others: Vec<(Slot, Slot)>,
+    /// The components of tags, with the call for what the tag can be beside them.
+    tags: Vec<(Slot, u32)>,
     /// Arrays written out where they are used, by their number of elements.
     lists: HashMap<Slot, usize>,
     created: Vec<Created>,
@@ -906,6 +912,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             constants: Vec::new(),
             texts: Vec::new(),
             others: Vec::new(),
+            tags: Vec::new(),
             lists: HashMap::new(),
             created: Vec::new(),
             bindings: Vec::new(),
@@ -1117,9 +1124,8 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         }
         self.out.unsure.untracked = self.file.opaque[self.at].clone();
         self.out.unsure.untracked.extend(self.prototypes);
-        let opaque = |(_, construct): &(u32, String)| {
-            !matches!(construct.as_str(), JSX | PROTOTYPE | "prototype")
-        };
+        let opaque =
+            |(_, construct): &(u32, String)| !matches!(construct.as_str(), PROTOTYPE | "prototype");
         let opaque = self.out.unsure.untracked.iter().any(opaque);
         if opaque {
             let file = self.file.path.to_string();
@@ -1148,6 +1154,9 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         let others = self.others.into_iter();
         let others = others.map(|(function, other)| (id, function, other));
         self.lowering.others.extend(others);
+        let tags = self.tags.into_iter();
+        let tags = tags.map(|(component, other)| (id, component, other));
+        self.lowering.tags.extend(tags);
         self.lowering.bindings.extend(
             self.bindings
                 .into_iter()
@@ -1270,7 +1279,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
     }
 
     /// A call that may reach any function: `name` says what it is.
-    fn open_call(&mut self, dst: Option<Slot>, name: &str, args: Vec<Operand>) {
+    fn open_call(&mut self, dst: Option<Slot>, name: &str, args: Vec<Operand>) -> u32 {
         let stmt = self.push(StmtKind::Call {
             dst,
             callees: Vec::new(),
@@ -1282,6 +1291,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             interface: Some(name.to_string()),
         });
         self.out.unsure.open.insert(stmt);
+        stmt
     }
 
     /// A value leaves by a way the translation does not follow.
@@ -1842,11 +1852,58 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         stmt
     }
 
+    /// A tag that runs a component of the program: it gets the object of the
+    /// attributes and children. A tag can be another component than those the call
+    /// graph names, unless a variable turns out to hold one function only.
+    fn run_tag(&mut self, operation: &MirOperation, tag: &PlaceFact, props: Operand) {
+        let given = vec![NOTHING, props];
+        let plain = is_plain_tag(tag);
+        let name = called_as(tag).unwrap_or_default();
+        let name = format!("<{}>", name.trim_start_matches(TAG));
+        if self.file.has_own_factory(self.at) {
+            self.open_call(None, &name, given.clone());
+        }
+        if plain {
+            return;
+        }
+        let app = platform::embedded().and_then(|platform| platform.app.as_ref());
+        let targets = self.targets(operation, false);
+        let mut found = false;
+        for (function, model) in targets.callbacks {
+            if app.is_some_and(|app| app.jsx_component == model) {
+                let callee = vec![Callee::External(function)];
+                self.call(None, callee, Algorithm::Cha, given.clone());
+                found = true;
+            }
+        }
+        let component = self.read_part(tag, tag.projections.len());
+        let known = component
+            .slot()
+            .is_some_and(|slot| self.closures.contains(&slot));
+        if found && known {
+            return;
+        }
+        let other = self.open_call(None, &name, given);
+        if let Some(component) = component.slot().filter(|_| found) {
+            self.tags.push((component, other));
+        }
+    }
+
     /// An attribute of a tag. A plain tag is named `jsx#a`, and a component of a
     /// package as the package exports it. A component of the program has no name.
     fn attribute(&mut self, tag: &PlaceFact, name: &str, value: Operand) {
-        let plain =
-            matches!(&tag.root, PlaceRoot::Unknown { evidence } if evidence.starts_with(TAG));
+        let plain = is_plain_tag(tag);
+        if name == SPREAD {
+            // Which attributes these are is not known. A component gets the object.
+            if plain && let Some(tag) = called_as(tag) {
+                self.open_call(
+                    None,
+                    &format!("<{} {{...}}>", &tag[TAG.len()..]),
+                    vec![NOTHING, value],
+                );
+            }
+            return;
+        }
         let mut place = tag.clone();
         let property = PlaceProjection::Property(name.to_string());
         place.projections.push(property);
@@ -2068,6 +2125,13 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         {
             let value = self.read(*value);
             self.attribute(file.places[tag], name, value);
+            return;
+        }
+        if file.mir.syntax.elements.contains(&site) {
+            if let (MirValue::Place(tag), [props]) = (callee, arguments) {
+                let props = self.read(*props);
+                self.run_tag(operation, file.places[tag], props);
+            }
             return;
         }
         if let Some((module, dynamic)) = file.requested(self.lowering, self.at, callee, arguments) {

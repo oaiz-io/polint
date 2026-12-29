@@ -170,3 +170,45 @@ const place=(import.meta as any).env.PLACE||""; const list=(name:string,...more:
 const all="/"+[page()]; export function a(){open(all);}
 === variable of the environment or a value | flow | conservative
 const all=(import.meta as any).env.PLACE||page(); export function a(){open(all);}
+=== attribute of a component | flow | conservative
+function To({to}:any){return <a href={to}/>;} export function A(){return <To to={page()}/>;}
+=== attribute of a component that takes all of them | flow | conservative
+function To(props:any){return <a href={props.to}/>;} export function A(){return <To to={page()}/>;}
+=== other attribute of a component | no flow | none
+function To({to,name}:any){return <a href={to}>{name}</a>;} export function A(){return <To to="/x" name={page()}/>;}
+=== two tags of one component | no flow | none
+function To({to,name}:any){return <a href={to}>{name}</a>;} export function A(){return <><To to="/x" name={page()}/><To to="/y" name="n"/></>;}
+=== key of a tag | no flow | none
+function To(props:any){return <a href={props.key}/>;} export function A(){return <To key={page()}/>;}
+=== child of a component | flow | conservative
+function To({children}:any){return <a href={children}/>;} export function A(){return <To>{page()}</To>;}
+=== one of the children of a component | flow | conservative, open
+function To({children}:any){return <a href={children[1]}/>;} export function A(){return <To><b/>{page()}</To>;}
+=== attributes from an object | flow | conservative
+function To(props:any){return <a href={props.to}/>;} export function A(){const all={to:page(),name:"n"}; return <To {...all}/>;}
+=== attributes that go on | flow | conservative
+function To(props:any){return <a href={props.to}/>;} function On(props:any){return <To {...props}/>;} export function A(){return <On to={page()}/>;}
+=== attributes a plain tag gets from an object | may flow | none, open
+export function A(){const all={href:page()}; return <a {...all}/>;}
+=== component chosen between two | flow | conservative, open
+function Big({to}:any){return <a href={to}/>;} function Small({to}:any){return <img src={to}/>;} export function A(p:any){const Tag=p.big?Big:Small; return <Tag to={page()}/>;}
+=== component that is wrapped | may flow | none, open
+import { memo } from "react"; const To=memo(function To({to}:any){return <a href={to}/>;}); export function A(){return <To to={page()}/>;}
+=== component that gets a reference | may flow | none, open
+import { forwardRef } from "react"; const To=forwardRef(function To({to}:any,ref:any){return <a ref={ref} href={to}/>;}); export function A(){return <To to={page()}/>;}
+=== component that is a class | may flow | none, open
+import { Component } from "react"; class To extends Component<any>{render(){return <a href={this.props.to}/>;}} export function A(){return <To to={page()}/>;}
+=== component of a package | may flow | none, open
+import { Card } from "cards"; export function A(){return <Card to={page()}/>;}
+=== value of a context | may flow | none, open
+import { createContext, useContext } from "react"; const At=createContext(""); function To(){return <a href={useContext(At)}/>;} export function A(){return <At.Provider value={page()}><To/></At.Provider>;}
+=== component made by a call | may flow | none, open
+import { createElement } from "react"; function To({to}:any){return <a href={to}/>;} export function A(){return createElement(To,{to:page()});}
+=== element whose attributes are read | may flow | none, open
+import { cloneElement } from "react"; function In({children}:any){open(children.props.href); return cloneElement(children,{});} export function A(){return <In><a href={page()}/></In>;}
+=== component of the file's own factory | may flow | conservative, open
+/** @jsx h */ function h(tag:any,props:any){return tag(props);} function To({to}:any){return <a href={to}/>;} export function A(){return <To to={page()}/>;}
+=== rows, one component each | flow | conservative
+function Row({row}:any){return <a href={row.to}/>;} export function A(){const rows=[{to:page()}]; return rows.map((row)=><Row row={row}/>);}
+=== function given to a component | may flow | none, open
+function Pick({onPick}:any){return <button onClick={()=>onPick(page())}/>;} export function A(){return <Pick onPick={(to:string)=>open(to)}/>;}
