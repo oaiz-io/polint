@@ -10,44 +10,11 @@ jsx_factory = "callback:jsx#factory"
 # Component and event edges already represent these external JSX runtimes.
 jsx_runtime = ["react#createElement", "react#default.createElement"]
 
-# @oaiz/sdk 0.1.5030, OaizAppClient and OaizClient
+# @oaiz/sdk 0.1.4649, createClient overloads and OaizAuth
 [[app.factories]]
-names = ["@oaiz/sdk#createClient", "@oaiz/sdk#client.database"]
+name = "@oaiz/sdk#createClient"
 result = "@oaiz/sdk#client"
-methods = [
-    "from", "rpc", "bucket", "database", "listUsers",
-    "auth.signIn", "auth.signOut", "auth.getUser", "auth.getSession", "auth.onSignOut",
-    "events.publish", "files.upload", "files.get", "files.download",
-    "eventFiles.upload", "eventFiles.blob", "eventFiles.download",
-    "runs.start", "runs.follow", "runs.get", "runs.list", "tools.run", "llm.call",
-    "chat.send", "chat.approve", "chat.decline", "chat.sessions.get", "chat.sessions.list",
-    "conversations.send", "conversations.history", "conversations.follow",
-]
-
-# OaizBucket
-[[app.factories]]
-names = ["@oaiz/sdk#client.bucket"]
-result = "@oaiz/sdk#client.bucket"
-shared = true
-methods = ["upload", "list", "get", "download", "remove", "search", "text"]
-
-# OaizQueryBuilder and the builders its methods give: each gives a builder again.
-[[app.factories]]
-names = [
-    "@oaiz/sdk#client.from", "@oaiz/sdk#query.select", "@oaiz/sdk#query.insert",
-    "@oaiz/sdk#query.upsert", "@oaiz/sdk#query.update", "@oaiz/sdk#query.delete",
-    "@oaiz/sdk#query.eq", "@oaiz/sdk#query.neq", "@oaiz/sdk#query.gt", "@oaiz/sdk#query.gte",
-    "@oaiz/sdk#query.lt", "@oaiz/sdk#query.lte", "@oaiz/sdk#query.like", "@oaiz/sdk#query.ilike",
-    "@oaiz/sdk#query.in", "@oaiz/sdk#query.is", "@oaiz/sdk#query.not", "@oaiz/sdk#query.or",
-    "@oaiz/sdk#query.order", "@oaiz/sdk#query.limit", "@oaiz/sdk#query.range",
-    "@oaiz/sdk#query.single",
-]
-result = "@oaiz/sdk#query"
-shared = true
-methods = [
-    "select", "insert", "upsert", "update", "delete", "eq", "neq", "gt", "gte", "lt", "lte",
-    "like", "ilike", "in", "is", "not", "or", "order", "limit", "range", "single",
-]
+methods = ["from", "rpc", "auth.signIn", "auth.signOut", "auth.getUser", "auth.getSession", "auth.onSignOut", "events.publish"]
 
 # @types/react 19.3.3. useCallback preserves identity. Its callback may
 # run later through a consumer, never as part of memoizing the function.
@@ -62,29 +29,10 @@ paths = [""]
 calls = [{ param = 0 }]
 returns = ["$call0"]
 
-# A pair: the state, and what sets it, to a value or to what a function makes of the
-# state before.
-[[app.factories]]
-names = ["react#useState", "react#default.useState", "react#default.default.useState"]
-result = "react#state"
-shared = true
-methods = ["1"]
-
 [[app.callbacks]]
 names = ["react#useState", "react#default.useState", "react#default.default.useState"]
 paths = [""]
 value = { operation = "state" }
-
-[[app.callbacks]]
-names = ["react#state.1"]
-paths = [""]
-value = { operation = "set_state" }
-
-# react-router 6.30.6, NavigateFunction
-[[app.factories]]
-names = ["react-router-dom#useNavigate", "react-router#useNavigate"]
-result = "react-router#navigate"
-methods = []
 
 # The action gets the state before it and what was submitted.
 [[app.callbacks]]
@@ -152,3 +100,62 @@ descend = "$elements.children"
 [[app.callbacks]]
 names = ["react-router-dom#Route", "react-router#Route"]
 paths = ["loader", "Component"]
+
+# Only the data flow follows the objects from here on: a rule that asks no flow
+# question does not pay for them, and the call graph does not name their methods.
+
+# @oaiz/sdk 0.1.5030, OaizAppClient and OaizClient
+[[app.objects]]
+names = ["@oaiz/sdk#createClient", "@oaiz/sdk#client.database"]
+result = "@oaiz/sdk#client"
+methods = [
+    "from", "rpc", "bucket", "database", "listUsers",
+    "auth.signIn", "auth.signOut", "auth.getUser", "auth.getSession", "auth.onSignOut",
+    "events.publish", "files.upload", "files.get", "files.download",
+    "eventFiles.upload", "eventFiles.blob", "eventFiles.download",
+    "runs.start", "runs.follow", "runs.get", "runs.list", "tools.run", "llm.call",
+    "chat.send", "chat.approve", "chat.decline", "chat.sessions.get", "chat.sessions.list",
+    "conversations.send", "conversations.history", "conversations.follow",
+]
+
+# OaizBucket
+[[app.objects]]
+names = ["@oaiz/sdk#client.bucket"]
+result = "@oaiz/sdk#client.bucket"
+methods = ["upload", "list", "get", "download", "remove", "search", "text"]
+
+# OaizQueryBuilder and the builders its methods give: each gives a builder again.
+[[app.objects]]
+names = [
+    "@oaiz/sdk#client.from", "@oaiz/sdk#query.select", "@oaiz/sdk#query.insert",
+    "@oaiz/sdk#query.upsert", "@oaiz/sdk#query.update", "@oaiz/sdk#query.delete",
+    "@oaiz/sdk#query.eq", "@oaiz/sdk#query.neq", "@oaiz/sdk#query.gt", "@oaiz/sdk#query.gte",
+    "@oaiz/sdk#query.lt", "@oaiz/sdk#query.lte", "@oaiz/sdk#query.like", "@oaiz/sdk#query.ilike",
+    "@oaiz/sdk#query.in", "@oaiz/sdk#query.is", "@oaiz/sdk#query.not", "@oaiz/sdk#query.or",
+    "@oaiz/sdk#query.order", "@oaiz/sdk#query.limit", "@oaiz/sdk#query.range",
+    "@oaiz/sdk#query.single",
+]
+result = "@oaiz/sdk#query"
+methods = [
+    "select", "insert", "upsert", "update", "delete", "eq", "neq", "gt", "gte", "lt", "lte",
+    "like", "ilike", "in", "is", "not", "or", "order", "limit", "range", "single",
+]
+
+# A pair: the state, and what sets it, to a value or to what a function makes of the
+# state before.
+[[app.objects]]
+names = ["react#useState"]
+result = "react#state"
+methods = ["1"]
+sets = true
+
+# react-router 6.30.6, NavigateFunction
+[[app.objects]]
+names = ["react-router-dom#useNavigate", "react-router#useNavigate"]
+result = "react-router#navigate"
+
+# react-router 6.30.6, Location. Its `state` and `key` are not parts of the address.
+[[app.objects]]
+names = ["react-router-dom#useLocation", "react-router#useLocation"]
+result = "react-router#location"
+values = ["pathname", "search", "hash"]

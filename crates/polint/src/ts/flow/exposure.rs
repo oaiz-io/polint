@@ -17,10 +17,13 @@ use crate::analysis_neutral::taint::ir::{
     Callee, FlowProgram, FnId, Operand, Slot, Step, StmtKind, Sym,
 };
 
-/// Marks the bodies outside code can call and the reads that are only possible.
-pub(super) fn settle(lowering: &mut Lowering<'_>, index: &ProgramIndex) {
+/// Marks the bodies outside code can call and the reads that are only possible, and
+/// keeps the elements of the lists it does not get at their positions.
+pub(super) fn settle(lowering: &mut Lowering<'_>, index: &mut ProgramIndex) {
     let methods = methods_of(lowering);
-    let mut exposure = Exposure::new(&lowering.program, index, &methods);
+    let anywhere = std::mem::take(&mut lowering.anywhere);
+    let skipped: HashSet<(FnId, u32)> = anywhere.iter().map(|(id, _, at)| (*id, *at)).collect();
+    let mut exposure = Exposure::new(&lowering.program, index, &methods, &skipped);
     exposure.seed();
     // Code that lists or copies an object's properties runs its accessors.
     for name in &lowering.outside_calls {
@@ -35,6 +38,15 @@ pub(super) fn settle(lowering: &mut Lowering<'_>, index: &ProgramIndex) {
         base,
         ..
     } = exposure;
+    let mut unused: HashMap<FnId, HashSet<u32>> = HashMap::new();
+    for (id, list, stmt) in anywhere {
+        if !slots[base[id as usize] + list as usize] {
+            unused.entry(id).or_default().insert(stmt);
+        }
+    }
+    for (id, stmts) in unused {
+        index.bodies[id as usize].forget(&stmts);
+    }
     for (id, exposed) in functions.into_iter().enumerate() {
         lowering.program.functions[id].unsure.exposed = exposed;
     }
@@ -78,6 +90,8 @@ struct Exposure<'p> {
     program: &'p FlowProgram,
     index: &'p ProgramIndex,
     methods: &'p HashMap<FnId, Vec<FnId>>,
+    /// Writes that only count when the list they are to is exposed.
+    skipped: &'p HashSet<(FnId, u32)>,
     /// Where each body's slots begin in `slots`.
     base: Vec<usize>,
     slots: Vec<bool>,
@@ -97,6 +111,7 @@ impl<'p> Exposure<'p> {
         program: &'p FlowProgram,
         index: &'p ProgramIndex,
         methods: &'p HashMap<FnId, Vec<FnId>>,
+        skipped: &'p HashSet<(FnId, u32)>,
     ) -> Exposure<'p> {
         let mut base = Vec::with_capacity(program.functions.len());
         let mut count = 0;
@@ -110,6 +125,9 @@ impl<'p> Exposure<'p> {
         for (id, function) in program.functions.iter().enumerate() {
             let id = id as FnId;
             for (at, stmt) in function.stmts.iter().enumerate() {
+                if skipped.contains(&(id, at as u32)) {
+                    continue;
+                }
                 match &stmt.kind {
                     StmtKind::Store {
                         path,
@@ -137,6 +155,7 @@ impl<'p> Exposure<'p> {
             program,
             index,
             methods,
+            skipped,
             base,
             slots: vec![false; count],
             functions: vec![false; program.functions.len()],
@@ -160,6 +179,9 @@ impl<'p> Exposure<'p> {
                 self.called(id);
             }
             for (at, stmt) in function.stmts.iter().enumerate() {
+                if self.skipped.contains(&(id, at as u32)) {
+                    continue;
+                }
                 match &stmt.kind {
                     StmtKind::Call {
                         callees,

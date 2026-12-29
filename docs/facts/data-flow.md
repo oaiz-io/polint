@@ -440,6 +440,7 @@ Functions and values outside the program are named like this, in `FlowSource`,
 | A property that is written: `location.href = x` | `location.href=`, with `x` as argument 0. `(?).href=` where the object is not a global or a module |
 | An attribute of a tag: `<a href={x}>` | `jsx#a.href=`, or `(jsx).href=` for any tag |
 | An attribute of a component of a package: `<Link to={x}>` | `react-router-dom#Link.to=` |
+| A method of an object a library gives: a step of a query, a call for files or runs, the function `useState` or `useNavigate` gives | `@oaiz/sdk#query.insert`, `@oaiz/sdk#client.files.get`, `react#state.1`, `react-router#navigate`. The object is followed when a rule asks for flows; the call graph does not name these |
 | A method of a parameter with a written type, `req: Request` from `express` | `(express#Request).get` |
 | Any other method | `(?).trim` |
 | A function of the program | `src/db.ts#raw`, `src/db.ts#Store.find` |
@@ -506,7 +507,8 @@ no tracked value leaves the program. Test a rule on a flow you know.
   it is no `file` sink until a `[[ts_flow_sink]]` table names its functions.
 - Elements of an array are one place, except in a list of at most 16 elements that is
   written out: there `list[0]`, `const [first, second] = list` and `Promise.all` keep
-  the positions apart, until a method such as `sort` or `shift` moves them. All
+  the positions apart, until a method such as `sort` or `shift` moves them or code the
+  program does not show gets the list. All
   properties written with an unknown key are one place.
 - A function that takes a callback gives what it returns to all its callers:
   `load(() => orders())` and `load(() => names())` each give both. A variable a
@@ -542,15 +544,18 @@ no tracked value leaves the program. Test a rule on a flow you know.
 #### React
 
 A flow follows a value where React moves it. Such a flow is at most `Conservative`: the
-page can render something else.
+page can render something else. An attribute of a plain tag is `Exact` only when nothing
+later in the tag can replace it, as in `<a href={x} {...rest}>`, and the function
+returns the tag as it is written: a component can change its children, and
+`cloneElement` its argument.
 
 | Followed | How |
 |---|---|
-| Props, `children` and `{...props}` of a component of the program | The component is called with the object of its attributes. `key` is not one of them |
-| `useState` | What is given to the function that sets the state, also through a custom hook, and what an update function returns. Each state is a place of its own, whatever the order of the writes |
+| Props, `children` and `{...props}` of a component of the program | The component is called with the object of its attributes. `key` is not one of them, but one that comes in by a spread is taken for one |
+| `useState` | What is given to the function that sets the state, also as a prop or inside of a function a custom hook gives (`go: () => setTo(x)`), and what an update function returns. Each state is a place of its own, whatever the order of the writes |
 | `useMemo`, `useSyncExternalStore`, `useActionState` | What the function returns. `useCallback` gives the function itself |
 | `useQuery`, `useSuspenseQuery` | What `queryFn` gives is in `data`. Another query of the same key can also fill it, so `data` always has an unknown origin beside it |
-| Event handlers of a tag | The first parameter is an event, `react#Event` |
+| Event handlers of a tag | The first parameter is an event, `react#Event`, unless its written type is another one than `ChangeEvent`, `FormEvent`, `InputEvent`, `KeyboardEvent`, `FocusEvent`, `SyntheticEvent`, `DragEvent` or `ClipboardEvent`. An alias of such a type is not recognised |
 
 These are not followed, and named by an unknown value where something is lost:
 
@@ -559,8 +564,13 @@ These are not followed, and named by an unknown value where something is lost:
   too): `LeavesProgram` into `<Tag>`.
 - Attributes a tag gets from an object, `<a {...rest}>`: `LeavesProgram` into
   `<a {...}>`. The same for `ref`, which the page fills.
-- A function given to a component as a prop, also one that sets a state, when the
-  component calls it with a value (`onPick(value)`, `children(value)`).
+- A function given to a component as a prop, when the component calls it with a value
+  (`onPick(value)`, `children(value)`). One that sets a state is followed.
+- A state that is set with a function a hook of the program returned as it is
+  (`const { to, setTo } = useTo(); setTo(x)`, also from a list or the pair of
+  `useState`): `UntrackedValue`.
+- The fields of an object inside of a prop, a state or a row. They are not told apart:
+  after `<Card user={{ name: x, kind: "a" }}/>` a flow of `x` also reaches `user.kind`.
 - `useReducer`, context, `useMutation`, `useInfiniteQuery`, and the `select` and
   `initialData` of a query.
 - Which of several results a value is: when one query gives the rows of different pages
@@ -698,7 +708,7 @@ For a page and for `@oaiz/sdk` they are:
 
 | Kind | |
 |---|---|
-| source `page_url` | `location.search`, `.hash`, `.href` and `.pathname`, `document.URL`, `document.referrer`, and `useSearchParams`, `useParams` and `useLocation` of React Router |
+| source `page_url` | `location.search`, `.hash`, `.href` and `.pathname`, `document.URL`, `document.referrer`, and `useSearchParams`, `useParams`, and `pathname`, `search` and `hash` of `useLocation` of React Router |
 | source `form_input` | `target`, `currentTarget`, `dataTransfer` and `clipboardData` of the event of a handler, and a `FormData` parameter |
 | source `oaiz_read` | rows (`select`), and what `rpc`, `auth.getUser`, `listUsers`, a bucket, a run, a tool, a model or a conversation gives |
 | sink `link` | `href` of `<a>`, `to` of `Link` and `NavLink`, and a written `href` |
@@ -710,7 +720,8 @@ For a page and for `@oaiz/sdk` they are:
 | sink `oaiz_write` | the rows of `insert`, `upsert` and `update`, the arguments of `rpc`, and an uploaded file |
 | sink `oaiz_event`, `oaiz_action` | `events.publish`; a started run, a tool, a model or a chat turn |
 
-An id that only picks a row (`.eq("id", id)`) is not in the row.
+An id that only picks a row (`.eq("id", id)`) is not in the row. `oaiz_read` is the whole
+answer of a call, so its `error` counts too.
 Number and boolean conversions are sanitizers. `encodeURIComponent` is not one:
 it leaves quotes and parentheses.
 
@@ -748,7 +759,10 @@ another one).
 `own_result`
 on a source or a sink says whether its result holds nothing of its arguments. In
 `[[ts_flow_*]]` tables it is `true` unless written, in `[[go_flow_*]]` tables
-`false`. `fields`, for TypeScript only, are the properties of a source with a
+`false`. `certain = false` on a source says that its kind claims more than the call or the type
+shows: what `useParams` gives need not be the address of the page. A flow from such a source is
+at most `Conservative` when the question asks for the kind, and as certain as its path when it
+asks for the call by name. `fields`, for TypeScript only, are the properties of a source with a
 `parameter_type` that are sources. Without them all of it is. `receivers = ["?"]` names
 methods on an object whose type the TypeScript program does not show. An invalid table is a
 `polint/flow-model` warning and is left out; the other models still apply. The

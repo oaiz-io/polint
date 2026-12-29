@@ -34,7 +34,7 @@ const PAGE_PROGRAMS: &str = include_str!("page_programs.txt");
 const PAGE_HEAD: &str =
     "import { useActionState, useMemo, useState, useSyncExternalStore } from \"react\";
 import { useQuery } from \"@tanstack/react-query\";
-import { Link, useNavigate } from \"react-router-dom\";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from \"react-router-dom\";
 import { createClient } from \"@oaiz/sdk\";
 const client = createClient({ app: \"a\", database: \"d\" });
 const page = () => location.hash;
@@ -229,6 +229,68 @@ fn every_page_gets_its_answer_and_no_flow_is_lost_in_silence() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// One kind of source and one of sink, so that no other sink can hide the answer.
+#[test]
+fn what_can_be_replaced_or_comes_from_a_hook_is_never_certain() {
+    let exact = [
+        "<a href={location.hash}/>",
+        "<a {...rest} href={location.hash}/>",
+        "<p><a href={location.hash} title=\"x\"/></p>",
+    ];
+    let possible = [
+        "<a href={location.hash} {...rest}/>",
+        "<a href={location.hash} href=\"/safe\"/>",
+        "<a href={useParams().to}/>",
+        "<a href={useSearchParams() as any}/>",
+        "<a href={useLocation().hash}/>",
+        "<a href={useLocation().pathname}/>",
+    ];
+    let other = [
+        "<a href={useLocation().state.to}/>",
+        "<a href={useLocation().key}/>",
+    ];
+    let ask = |tag: &str| {
+        let text = format!("{PAGE_HEAD}export function A(rest: any) {{ page(); return {tag}; }}\n");
+        let files = [("app.tsx".to_string(), text)];
+        let answer = ask(
+            &files,
+            FlowSource::model("page_url"),
+            FlowSink::model("link"),
+        );
+        summary(&answer)
+    };
+    for (tags, expected) in [
+        (&exact[..], "exact"),
+        (&possible, "conservative"),
+        (&other, "none, open"),
+    ] {
+        for tag in tags {
+            assert_eq!(ask(tag), expected, "{tag}");
+        }
+    }
+}
+
+/// What a call of a hook gives is certain. That it is the address of the page is not.
+#[test]
+fn a_hook_is_certain_by_its_name_and_only_possible_by_its_kind() {
+    for hook in ["useParams", "useSearchParams", "useLocation"] {
+        let read = match hook {
+            "useLocation" => "useLocation().hash".to_string(),
+            _ => format!("{hook}() as any"),
+        };
+        let text =
+            format!("{PAGE_HEAD}export function A() {{ page(); return <a href={{{read}}}/>; }}\n");
+        let files = [("app.tsx".to_string(), text)];
+        for (source, expected) in [
+            (FlowSource::call_result(hook), "exact"),
+            (FlowSource::model("page_url"), "conservative"),
+        ] {
+            let answer = ask(&files, source, FlowSink::model("link"));
+            assert_eq!(summary(&answer), expected, "{hook}");
+        }
+    }
+}
+
 /// How a program calls a function a model names, and the import it needs.
 fn written(name: &str, at: usize) -> (String, String) {
     match name.split_once('#') {
@@ -411,6 +473,7 @@ fn every_built_in_source_is_recognised() {
             let name = name.replace("process#", "process_.");
             let name = name.replace("@oaiz/sdk#", "sdk.");
             let name = name.replace("react-router-dom#", "router.");
+            let name = name.replace("react-router#location", "router_.useLocation()");
             let name = name.replace("react-router#", "router_.");
             // A value that is read, or what a call gives.
             let called = name.starts_with("sdk.") || name == "FormData";

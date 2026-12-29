@@ -116,6 +116,14 @@ pub(crate) struct BodyIndex {
 }
 
 impl BodyIndex {
+    /// Leaves out the moves of statements a frontend found not to happen.
+    pub(crate) fn forget(&mut self, stmts: &std::collections::HashSet<u32>) {
+        let edges = &self.edges;
+        for uses in self.by_src.iter_mut().chain(&mut self.by_dst) {
+            uses.retain(|edge| !stmts.contains(&edges[*edge as usize].stmt));
+        }
+    }
+
     pub(crate) fn new(function: &FlowFunction, global_ids: &BTreeMap<String, u32>) -> BodyIndex {
         let slots = function.slots as usize;
         let mut index = BodyIndex {

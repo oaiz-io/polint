@@ -107,6 +107,10 @@ pub(crate) struct SourceModel {
     /// The result of the call holds nothing of its arguments.
     #[serde(default)]
     pub(crate) own_result: Option<bool>,
+    /// `false` when the kind says more than the call or the type shows: what a router
+    /// gives need not be the address of the page. A flow from there is only possible.
+    #[serde(default)]
+    pub(crate) certain: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -251,12 +255,13 @@ impl Models {
 
     /// The sources of one kind (`http_request`, `message_payload`), as the
     /// solver's sources.
-    pub(crate) fn sources_of_kind(&self, kind: &str) -> Vec<SourceSpec> {
+    /// Each with whether what it names is certainly one of the kind.
+    pub(crate) fn sources_of_kind(&self, kind: &str) -> Vec<(SourceSpec, bool)> {
         self.sources
             .iter()
             .filter(|model| model.kind == kind)
             .map(|model| {
-                if let Some(type_name) = &model.parameter_type {
+                let source = if let Some(type_name) = &model.parameter_type {
                     SourceSpec::Parameter {
                         function: None,
                         index: None,
@@ -273,7 +278,8 @@ impl Models {
                         callee: Matcher::Target(model.target.clone()),
                         result: None,
                     }
-                }
+                };
+                (source, model.certain != Some(false))
             })
             .collect()
     }

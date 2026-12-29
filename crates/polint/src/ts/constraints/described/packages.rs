@@ -354,20 +354,8 @@ impl Solve<'_> {
                 paths.bound |= bound;
                 paths.direct |= !bound;
                 for factory in &app.factories {
-                    if factory.names.iter().any(|name| name == label) {
-                        // Without methods the result is a function itself.
-                        let result = factory.result.as_str().into();
-                        let client = if factory.methods.is_empty() {
-                            Boundary::Method(result)
-                        } else {
-                            // One name for each object follows it everywhere.
-                            let own = if factory.shared {
-                                usize::MAX
-                            } else {
-                                call.result
-                            };
-                            Boundary::Client(result, own)
-                        };
+                    if factory.name == label {
+                        let client = Boundary::Client(factory.result.as_str().into(), call.result);
                         pending.push((call.result, names.number(&client, Prefix::Direct)));
                     }
                 }

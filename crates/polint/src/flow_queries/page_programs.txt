@@ -74,7 +74,7 @@ export function a(){const l=[page(),"/x"]; l.reverse(); open(l[1]);}
 export function a(){const l=[page(),"/x"]; l.sort(); open(l[1]);}
 === list that lost its first element | flow | conservative, open
 export function a(){const l=["/x",page()]; l.shift(); open(l[0]);}
-=== list that unknown code gets | may flow | none, open
+=== list that unknown code gets | may flow | conservative, open
 export function a(){const l=[page(),"/x"]; outside.mix(l); open(l[1]);}
 === swapped positions | flow | conservative
 export function a(){let first="/x",second=page(); [first,second]=[second,first]; open(first);}
@@ -122,13 +122,13 @@ export async function a(){for await (const f of client.runs.start({workflow:"w",
 export async function a(){const {data}=await client.from("t").select("u").eq("id",page()); open(data[0].u);}
 === name that only picks the file | no flow | none, open
 export async function a(){const {data}=await client.bucket("b").download(page()); location.assign(data as any);}
-=== other call on the shared client | no flow | none, open
+=== other call on the shared client | no flow | none
 export async function a(){await client.from("t").select("u").eq("id",page());} export async function b(){await client.from("t").insert({back:"/x"});}
 === object that may be the client | may flow | none, open
 function pick(db:any){return db.from("t").select("u").eq("id",page());} export function a(){return pick(client);} export function b(db:any){open(pick(db).x);}
-=== read: row that is opened | flow | conservative, open
+=== read: row that is opened | flow | conservative
 export async function a(){const {data}=await client.from("t").select("u").eq("id","1").limit(1); open(data[0].u);}
-=== read: row that a write gives back | flow | conservative, open
+=== read: row that a write gives back | flow | conservative
 export async function a(){const {data}=await client.from("t").insert({u:"/x"}).select().single(); open(data.u);}
 === read: row in a link | flow | conservative
 export async function a(){const {data}=await client.from("t").select("u"); return data.map((row:any)=><a href={row.u}/>);}
@@ -226,7 +226,19 @@ export function A(){const [to,setTo]=useState(page()); return <><button onClick=
 export function A(){const [to,setTo]=useState("/x"); const [name,setName]=useState(""); return <><button onClick={()=>{setName(page()); setTo("/y");}}/><a href={to}>{name}</a></>;}
 === state of a hook of the program | flow | conservative
 function useTo(){const [to,setTo]=useState(""); return {to,go:()=>setTo(page())};} export function A(){const {to,go}=useTo(); return <><button onClick={go}/><a href={to}/></>;}
-=== function that sets a state, given to a component | may flow | none, open
+=== state of a hook that gives its function too | flow | none, open
+function useTo(){const [to,setTo]=useState(""); return {to,setTo};} export function A(){const {to,setTo}=useTo(); return <><button onClick={()=>setTo(page())}/><a href={to}/></>;}
+=== state of a hook that gives a list | flow | none, open
+function useTo(){const [to,setTo]=useState(""); return [to,setTo] as const;} export function A(){const [to,setTo]=useTo(); return <><button onClick={()=>setTo(page())}/><a href={to}/></>;}
+=== state of a hook that gives the pair itself | flow | none, open
+function useTo(){return useState("");} export function A(){const [to,setTo]=useTo(); return <><button onClick={()=>setTo(page())}/><a href={to}/></>;}
+=== other state of a hook that gives its function too | no flow | none
+function useTo(){const [to,setTo]=useState("/x"); return {to,setTo};} export function A(){const {to,setTo}=useTo(); return <><button onClick={()=>setTo("/y")}>{page()}</button><a href={to}/></>;}
+=== state the page sets with an event | no flow | none, open
+export function A(){const [last,setLast]=useState<any>(null); page(); return <><input onChange={setLast}/><a href={last.target.value}/></>;}
+=== state the page sets with an event, by way of a component | no flow | none, open
+function Text({onChange}:any){return <input onChange={onChange}/>;} export function A(){const [last,setLast]=useState<any>(null); page(); return <><Text onChange={setLast}/><a href={last.target.value}/></>;}
+=== function that sets a state, given to a component | flow | conservative
 function Pick({onPick}:any){return <button onClick={()=>onPick(page())}/>;} export function A(){const [to,setTo]=useState(""); return <><Pick onPick={setTo}/><a href={to}/></>;}
 === function that sets a state, given to a package | may flow | none, open
 import { Pick } from "cards"; export function A(){const [to,setTo]=useState(""); page(); return <><Pick onPick={setTo}/><a href={to}/></>;}
@@ -242,6 +254,8 @@ export function A(){const go=useNavigate(); return <input onChange={(event)=>go(
 export function A(){const [text,setText]=useState(""); const save=()=>client.from("t").insert({text}); return <form onSubmit={save}><input value={text} onChange={(event)=>setText(event.target.value)}/></form>;}
 === typed: handler with a name and a type | flow | conservative
 import type { ChangeEvent } from "react"; function pick(event:ChangeEvent<HTMLInputElement>){open(event.target.value);} export function A(){return <input onChange={pick}/>;}
+=== typed: text of an input after a key | flow | conservative
+import type { KeyboardEvent } from "react"; export function A(){const go=(event:KeyboardEvent<HTMLInputElement>)=>{open(event.currentTarget.value);}; return <input onKeyDown={go}/>;}
 === typed: value a component gives | no flow | none, open
 function Pick({onPick}:any){return <button onClick={()=>onPick("/x")}/>;} export function A(){return <Pick onPick={(to:any)=>open(to.target)}/>;}
 === typed: fields of a form | flow | conservative, open
@@ -252,3 +266,43 @@ function go(event:any){open(event.target.value);} export function a(){go({target
 import { Image } from "pictures"; function useGuest(){const [guest,setGuest]=useState<any>(null); return {guest,load:()=>setGuest({site:page()})};} function Gate({children}:any){const {guest,load}=useGuest(); load(); return children({guest});} function Bar({guest}:any){return <><Image src={guest.site}/><a href={guest.site}/></>;} export function A(){return <Gate>{({guest}:any)=><Bar guest={guest}/>}</Gate>;}
 === the same, with only a component of a package at the end | may flow | none, open
 import { Image } from "pictures"; function Gate({children}:any){return children({guest:{site:page()}});} function Bar({guest}:any){return <Image src={guest.site}/>;} export function A(){return <Gate>{({guest}:any)=><Bar guest={guest}/>}</Gate>;}
+=== attribute before a spread that can replace it | may flow | conservative
+export function A(){const props={href:"/safe"}; return <a href={page()} {...props}/>;}
+=== attribute after a spread | flow | exact
+export function A(){const props={href:"/safe"}; return <a {...props} href={page()}/>;}
+=== address of a picture before a spread that can replace it | may flow | conservative
+export function A(){const props={src:"/safe"}; return <img src={page()} {...props}/>;}
+=== address of a picture after a spread | flow | exact
+export function A(){const props={src:"/safe"}; return <img {...props} src={page()}/>;}
+=== attribute that is written twice | may flow | conservative
+export function A(){return <a href={page()} href="/safe"/>;}
+=== attribute with another one behind it | flow | exact
+export function A(){return <a href={page()} title="x"/>;}
+=== attribute inside of plain tags | flow | exact
+export function A(p:any){return <><p>{p.on ? <a href={page()}/> : null}</p></>;}
+=== attribute of each row | flow | exact
+export function A(p:any){return <ul>{p.rows.map(()=><li><a href={page()}/></li>)}</ul>;}
+=== tag that a call can change | may flow | conservative
+import { cloneElement } from "react"; export function A(){return cloneElement(<a href={page()}/>,{href:"/safe"});}
+=== tag in a variable that a call can change | may flow | conservative
+import { cloneElement } from "react"; export function A(){const link=<a href={page()}/>; return cloneElement(link,{href:"/safe"});}
+=== tag that a component can change | may flow | conservative
+import { cloneElement } from "react"; function Safe({children}:any){return cloneElement(children,{href:"/safe"});} export function A(){return <Safe><a href={page()}/></Safe>;}
+=== attribute of a component before a spread that can replace it | may flow | conservative
+function To({to}:any){return <a href={to}/>;} export function A(){const props={to:"/safe"}; return <To to={page()} {...props}/>;}
+=== attribute of a component after a spread | flow | conservative
+function To({to}:any){return <a href={to}/>;} export function A(){const props={to:"/safe"}; return <To {...props} to={page()}/>;}
+=== property of an object before a spread that can replace it | may flow | conservative
+export function a(){const rest={to:"/safe"}; const all={to:page(),...rest}; open(all.to);}
+=== property of an object after a spread | flow | conservative
+export function a(){const rest={to:"/safe"}; const all={...rest,to:page()}; open(all.to);}
+=== property that is written twice | may flow | conservative
+export function a(){const all:any={}; all.to=page(); all.to="/safe"; open(all.to);}
+=== property of an object that has it twice | may flow | conservative
+export function a(){const all={to:page(),["to"]:"/safe"}; open(all.to);}
+=== page of the router | flow | conservative
+export function A(){const {pathname}=useLocation(); page(); return <a href={pathname}/>;}
+=== what the program kept with a page of the router | no flow | none, open
+export function A(){const at=useLocation(); return <a href={at.state.back}/>;}
+=== html of the document | flow | heuristic, open
+export function a(){document.body.innerHTML=page();}

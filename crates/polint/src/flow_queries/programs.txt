@@ -1693,3 +1693,23 @@ async function get(){return input();} async function* g(){yield get();} export a
 function* g(){return input();} export function a(){exec(g().next().value as string);}
 === generator: next | flow | conservative, open
 function* g(){yield input();} export function a(){exec(g().next().value as string);}
+=== moved: by a function of a package | may flow | conservative, open
+import { shuffle } from "shuffles"; export function a(){const l=["z",input()]; shuffle(l); exec(l[0]);}
+=== moved: under another name | may flow | conservative, open
+import { shuffle } from "shuffles"; export function a(){const l=["z",input()]; const same=l; shuffle(same); exec(l[0]);}
+=== moved: in another function | may flow | conservative, open
+import { shuffle } from "shuffles"; function mix(l:string[]){shuffle(l);} export function a(){const l=["z",input()]; mix(l); exec(l[0]);}
+=== moved: inside of an object | may flow | conservative, open
+import { shuffle } from "shuffles"; export function a(){const l=["z",input()]; shuffle({all:l}); exec(l[0]);}
+=== moved: by a method with a computed name | flow | conservative, open
+export function a(){const l=["z",input()]; l["sort"](); exec(l[0]);}
+=== moved: by assigning elements | flow | conservative, open
+export function a(){const l=["z",input()]; Object.assign(l,l.slice(1)); exec(l[0]);}
+=== moved: an element written later | may flow | conservative, open
+import { shuffle } from "shuffles"; export function a(){const l=["z","y"]; l[1]=input(); shuffle(l); exec(l[0]);}
+=== moved: a list that was awaited | may flow | conservative, open
+import { shuffle } from "shuffles"; export async function a(){const l=await Promise.all(["z",input()]); shuffle(l); exec(l[0]);}
+=== moved: a list nobody else gets | no flow | none
+export function a(){const l=["z",input()]; exec(l[0]);}
+=== moved: another list | no flow | none
+import { shuffle } from "shuffles"; export function a(){const l=["z",input()]; shuffle(["a","b"]); exec(l[0]);}

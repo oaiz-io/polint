@@ -27,19 +27,35 @@ pub(crate) struct App {
     pub(crate) jsx_factory: String,
     pub(crate) jsx_runtime: Vec<String>,
     pub(crate) factories: Vec<Factory>,
+    /// Objects only the data flow follows, so that a rule that asks no flow question
+    /// does not pay for them.
+    pub(crate) objects: Vec<LibraryObject>,
     pub(crate) callbacks: Vec<Callback>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Factory {
-    /// The calls that give the object, and the name its methods go by.
-    pub(crate) names: Vec<String>,
+    pub(crate) name: String,
     pub(crate) result: String,
     pub(crate) methods: Vec<String>,
-    /// No program writes a method of the object, so all of them can be one.
+}
+
+/// An object of a library: the calls that give it, and what its methods are named.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LibraryObject {
+    pub(crate) names: Vec<String>,
+    pub(crate) result: String,
+    /// Without any the result is a function itself.
     #[serde(default)]
-    pub(crate) shared: bool,
+    pub(crate) methods: Vec<String>,
+    /// Its properties that are values, which a source can name.
+    #[serde(default)]
+    pub(crate) values: Vec<String>,
+    /// The method writes the value of a state.
+    #[serde(default)]
+    pub(crate) sets: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -131,8 +147,10 @@ pub(crate) enum Operation {
     Flatten,
     /// A value and the function that replaces it.
     State,
-    SetState,
 }
+
+/// The most names of objects and methods the data flow follows at once.
+const MOST_NAMES: usize = 120;
 
 /// Invalid embedded data disables modeling instead of risking an exact claim.
 pub(crate) fn embedded() -> Option<&'static Platform> {
@@ -185,8 +203,7 @@ fn parse(source: &str) -> Result<Platform, String> {
             || !app.jsx_event.contains('#')
             || app.globals.iter().any(String::is_empty)
             || app.factories.iter().any(|f| {
-                f.names.is_empty()
-                    || f.names.iter().any(|name| !name.contains('#'))
+                !f.name.contains('#')
                     || !f.result.contains('#')
                     || f.methods.iter().any(String::is_empty)
             })
@@ -199,6 +216,20 @@ fn parse(source: &str) -> Result<Platform, String> {
             })
         {
             return Err("invalid app model".into());
+        }
+        let parts = |object: &LibraryObject| {
+            let methods = object.methods.iter();
+            let methods = methods.map(|it| it.split('.').count());
+            1 + object.values.len() + methods.sum::<usize>()
+        };
+        if app.objects.iter().map(parts).sum::<usize>() > MOST_NAMES
+            || app.objects.iter().any(|object| {
+                object.names.iter().any(|name| !name.contains('#'))
+                    || !object.result.contains('#')
+                    || object.methods.iter().any(String::is_empty)
+            })
+        {
+            return Err("invalid object of a library".into());
         }
         for value in app.callbacks.iter().filter_map(|c| c.value.as_ref()) {
             // An object of a library has properties of its own names.

@@ -764,8 +764,8 @@ impl Lowerer<'_> {
             called.push(value);
         }
         match method.operation {
-            // Only a function of a library does these.
-            Some(Operation::State | Operation::SetState) => {}
+            // Only a function of a library does this.
+            Some(Operation::State) => {}
             Some(Operation::Bind | Operation::ForwardCall | Operation::ForwardApply) => {
                 // A leading spread can supply both the receiver and later
                 // arguments, or neither. Preserve the uncertainty after

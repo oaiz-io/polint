@@ -1,6 +1,7 @@
 //! One file's bodies as flow functions.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::OnceLock;
 
 use super::definitions::{Blocks, Definitions, Reaching, Var};
 use super::{Created, Held, Import, Length, Lowering, Module, PropertyRead, PropertyWrite};
@@ -47,10 +48,10 @@ const PROTOTYPE: &str = "__proto__";
 
 /// The property of a state that holds its value. The function that sets the state
 /// stands for the object, so who has the function can write the value.
-const STATE: &str = "$state";
+pub(super) const STATE: &str = "$state";
 
 /// The globals that are the window, whose members are the page's own.
-const WINDOW: &[&str] = &["window", "self", "globalThis", "document", "location"];
+const WINDOW: &[&str] = &["window", "self", "globalThis", "document"];
 
 /// Methods that move the elements of the array they are called on.
 const MOVES_ELEMENTS: &[&str] = &[
@@ -108,8 +109,6 @@ struct File<'a, 'db> {
     /// their only value.
     imports: HashMap<&'a str, Import<'db>>,
     required: HashMap<&'a str, (Module<'db>, &'a str)>,
-    /// The variables that hold the function a `useState` gives and nothing else.
-    setters: HashSet<(usize, &'a str)>,
     /// Each call's callee and arguments.
     calls: HashMap<CallSiteId, (&'a MirValue, &'a [PlaceId])>,
     /// Global names the file assigns, which then may not be the platform's.
@@ -218,7 +217,6 @@ impl<'a, 'db> File<'a, 'db> {
             shared: HashSet::new(),
             imports: HashMap::new(),
             required: HashMap::new(),
-            setters: HashSet::new(),
             calls: HashMap::new(),
             replaced: HashSet::new(),
             parameters: vec![BTreeMap::new(); bodies.len()],
@@ -258,7 +256,6 @@ impl<'a, 'db> File<'a, 'db> {
         }
         file.declare(bodies);
         file.capture(lowering);
-        file.setters = file.state_setters();
         file
     }
 
@@ -378,55 +375,6 @@ impl<'a, 'db> File<'a, 'db> {
         captured.extend(shared.iter().cloned());
         self.captured = captured;
         self.shared = shared;
-    }
-
-    /// The variables of `const [value, set] = useState()` that hold `set`.
-    fn state_setters(&self) -> HashSet<(usize, &'a str)> {
-        let mut written: HashMap<(usize, &'a str), bool> = HashMap::new();
-        let second = format!("{YIELDED}1");
-        for operation in &self.mir.output.operations {
-            let (MirOperationKind::Assign { place, value, .. }
-            | MirOperationKind::Bind { place, value }
-            | MirOperationKind::Write { place, value }) = &operation.kind
-            else {
-                continue;
-            };
-            let place = self.places[place];
-            let Some((_, name)) = declared_name(&place.root) else {
-                continue;
-            };
-            if !place.projections.is_empty() {
-                continue;
-            }
-            let body = operation.body.0 as usize;
-            let sets = matches!(value, MirValue::Place(value) if {
-                let value = self.places[value];
-                matches!(value.projections.as_slice(),
-                    [PlaceProjection::IndexUnknown { evidence }] if *evidence == second)
-                    && self.is_state(body, &value.root)
-            });
-            let first = !written.contains_key(&(body, name));
-            written.insert((body, name), first && sets);
-        }
-        written.retain(|(body, name), sets| {
-            *sets && !self.shared.contains(&(*body, name.to_string()))
-        });
-        written.into_keys().collect()
-    }
-
-    /// Whether a place is what a call of `useState` gives.
-    fn is_state(&self, body: usize, root: &PlaceRoot) -> bool {
-        let PlaceRoot::CallReturn { call } = root else {
-            return false;
-        };
-        let Some((MirValue::Place(callee), _)) = self.calls.get(call) else {
-            return false;
-        };
-        let external = self.external(body, self.places[callee]);
-        let model = external
-            .filter(|it| it.certain)
-            .and_then(|it| app_value(&it.name));
-        model.is_some_and(|model| matches!(model.operation, Some(Operation::State)))
     }
 
     /// The module a `require` or `import()` call loads.
@@ -734,7 +682,7 @@ fn is_plain_tag(tag: &PlaceFact) -> bool {
 /// members of their own that models name (`window.location.search`).
 fn is_window(root: &PlaceRoot) -> bool {
     matches!(root, PlaceRoot::Unknown { evidence: name } | PlaceRoot::Global { name, .. }
-        if matches!(name.as_str(), "window" | "document" | "self" | "globalThis"))
+        if WINDOW.contains(&name.as_str()))
 }
 
 /// Whether an outside callee, by the name its import resolves to, is a method of
@@ -896,6 +844,8 @@ struct Body<'l, 'db, 'a> {
     tags: Vec<(Slot, u32)>,
     /// Arrays written out where they are used, by their number of elements.
     lists: HashMap<Slot, usize>,
+    /// Writes of an element to any position of a list, each with the list.
+    anywhere: Vec<(Slot, u32)>,
     created: Vec<Created>,
     bindings: Vec<(Slot, Sym)>,
     /// Writes to the prototype every object of a class reads from.
@@ -971,6 +921,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             others: Vec::new(),
             tags: Vec::new(),
             lists: HashMap::new(),
+            anywhere: Vec::new(),
             created: Vec::new(),
             bindings: Vec::new(),
             prototypes: BTreeSet::new(),
@@ -1208,6 +1159,9 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         let held = &mut self.lowering.held;
         held.extend(plain.map(|slot| ((id, slot), Held::Plain)));
         held.extend(functions.map(|slot| ((id, slot), Held::Function)));
+        let anywhere = self.anywhere.into_iter();
+        let anywhere = anywhere.map(|(list, stmt)| (id, list, stmt));
+        self.lowering.anywhere.extend(anywhere);
         let others = self.others.into_iter();
         let others = others.map(|(function, other)| (id, function, other));
         self.lowering.others.extend(others);
@@ -1293,6 +1247,22 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 value,
             });
         }
+    }
+
+    /// Writes an element of a list at its position, and at any for when code the
+    /// program does not show gets the list: that can move it.
+    fn put_at(&mut self, list: Operand, path: Vec<Step>, value: Operand) {
+        let (Operand::Slot(slot), Operand::Slot(_)) = (list, value) else {
+            return;
+        };
+        self.put(list, path.clone(), value);
+        let mut any = path;
+        if let Some(last) = any.last_mut() {
+            *last = Step::Property;
+        }
+        self.put(list, any, value);
+        let stmt = self.out.stmts.len() as u32 - 1;
+        self.anywhere.push((slot, stmt));
     }
 
     fn put_element(&mut self, array: Slot, value: Slot) {
@@ -1809,11 +1779,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             return;
         }
         let prototype = |projection: Option<&PlaceProjection>| matches!(projection, Some(PlaceProjection::Property(name)) if name == "prototype");
-        if (prototype(before.last()) || prototype(Some(last)))
-            && !value
-                .slot()
-                .is_some_and(|slot| self.closures.contains(&slot))
-        {
+        if (prototype(before.last()) || prototype(Some(last))) && !self.is_function(value) {
             let construct = (self.pos.line, "prototype".to_string());
             self.prototypes.insert(construct);
         }
@@ -1838,7 +1804,13 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 field: if certain { field } else { None },
             });
         }
-        self.put(base, vec![Step::Deref, step], value);
+        let path = vec![Step::Deref, step];
+        let position = matches!(last, PlaceProjection::IndexKnown(at) if at.parse::<u32>().is_ok());
+        if position && step != Step::Property {
+            self.put_at(base, path, value);
+        } else {
+            self.put(base, path, value);
+        }
         if let PlaceProjection::Property(name) = last {
             self.name_written(place, before, name, value);
         }
@@ -1863,7 +1835,11 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         if let Some(external) = self.file.external(self.at, place) {
             let written = format!("{}=", external.name);
             self.arrive(Some(written), external.certain, None, value);
-            if WINDOW.contains(&root) {
+            let element = root == "document"
+                && before.first().is_some_and(
+                    |it| !matches!(it, PlaceProjection::Property(name) if name == "location"),
+                );
+            if (WINDOW.contains(&root) || root == "location") && !element {
                 return;
             }
         }
@@ -1938,10 +1914,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             }
         }
         let component = self.read_part(tag, tag.projections.len());
-        let known = component
-            .slot()
-            .is_some_and(|slot| self.closures.contains(&slot));
-        if found && known {
+        if found && self.is_function(component) {
             return;
         }
         let other = self.open_call(None, &name, given);
@@ -1952,7 +1925,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
 
     /// An attribute of a tag. A plain tag is named `jsx#a`, and a component of a
     /// package as the package exports it. A component of the program has no name.
-    fn attribute(&mut self, tag: &PlaceFact, name: &str, value: Operand) {
+    fn attribute(&mut self, tag: &PlaceFact, (name, unchanged): (&str, bool), value: Operand) {
         let plain = is_plain_tag(tag);
         if name == SPREAD {
             // Which attributes these are is not known. A component gets the object.
@@ -1971,7 +1944,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         let Some(external) = self.file.external(self.at, &place) else {
             return;
         };
-        let certain = plain && !self.file.has_own_factory(self.at);
+        let certain = plain && unchanged && !self.file.has_own_factory(self.at);
         let method = plain.then(|| format!("(jsx).{name}="));
         let written = format!("{}=", external.name);
         let stmt = self.arrive(Some(written), certain, method, value);
@@ -1989,7 +1962,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         match value {
             MirValue::Place(place) => {
                 let src = self.read(*place);
-                if src.slot().is_some_and(|slot| self.closures.contains(&slot)) {
+                if self.is_function(src) {
                     self.closures.insert(dst);
                 }
                 self.copy(dst, src);
@@ -2078,7 +2051,14 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         if let (Some(name), MirAggregateKind::Object) = (name, kind) {
             self.bind(Operand::Slot(slot), name);
         }
-        self.put(object, vec![Step::Deref, step], Operand::Slot(slot));
+        let path = vec![Step::Deref, step];
+        // A constant is no value to look for at another position.
+        let constant = matches!(value, MirValue::Literal { .. });
+        if kind == MirAggregateKind::Array && step != Step::Property && !constant {
+            self.put_at(object, path, Operand::Slot(slot));
+        } else {
+            self.put(object, path, Operand::Slot(slot));
+        }
     }
 
     // Operations.
@@ -2198,7 +2178,8 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             (file.mir.syntax.attributes.get(&site), callee, arguments)
         {
             let value = self.read(*value);
-            self.attribute(file.places[tag], name, value);
+            let unchanged = file.mir.syntax.unchanged.contains(&site);
+            self.attribute(file.places[tag], (name, unchanged), value);
             return;
         }
         if file.mir.syntax.elements.contains(&site) {
@@ -2270,20 +2251,14 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             self.put(args[0], vec![Step::Deref, Step::Property], moved);
         }
         let numbered = self.platform_arguments(&args, spread);
-        let sets = place.is_some_and(|place| self.set_state(&mut targets, place, &args));
-        let (applied, translated) = if sets {
-            targets.open |= std::mem::take(&mut targets.unresolved);
-            (true, !targets.open)
-        } else {
-            self.platform_call(
-                &mut targets,
-                model.as_deref(),
-                external.as_ref(),
-                &numbered,
-                dst,
-                method != Some("map"),
-            )
-        };
+        let (applied, translated) = self.platform_call(
+            &mut targets,
+            model.as_deref(),
+            external.as_ref(),
+            &numbered,
+            dst,
+            method != Some("map"),
+        );
         let (receiver, guessed) = self.receiver_type(place);
         let label = |method: &str| format!("({receiver}).{method}");
         let name = match (&external, method, callee) {
@@ -2523,7 +2498,8 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             targets.open |= targets.unresolved || !targets.callbacks.is_empty();
             return (false, false);
         };
-        if name == Some("global:Promise.all") && targets.callees.is_empty() {
+        let all = |name| is_operation(platform, name, |it| matches!(it, Operation::PromiseAll));
+        if name.is_some_and(all) && targets.callees.is_empty() {
             self.settle_all(args.get(1).copied().unwrap_or(NOTHING), dst);
             targets.unresolved = false;
             return (true, !targets.open && external.is_some_and(|it| it.certain));
@@ -2543,7 +2519,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             // A function written at the call is the only one it runs.
             let known = |calls: &[Invocation]| {
                 calls.iter().all(|call| match args.get(call.param + 1) {
-                    Some(Operand::Slot(slot)) => self.closures.contains(slot),
+                    Some(slot @ Operand::Slot(_)) => self.is_function(*slot),
                     _ => true,
                 })
             };
@@ -2618,7 +2594,11 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             let element = self.load(object, step);
             let settled = self.part(element, &PlaceProjection::AwaitResult);
             let place = vec![Step::Settled, Step::Deref, step];
-            self.put(Operand::Slot(dst), place, settled);
+            if step == Step::Property {
+                self.put(Operand::Slot(dst), place, settled);
+            } else {
+                self.put_at(Operand::Slot(dst), place, settled);
+            }
         }
     }
 
@@ -2671,43 +2651,6 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         let value = Step::Field(self.lowering.program.symbol(STATE));
         let object = self.load(state, Step::Deref);
         self.load(object, value)
-    }
-
-    /// Writes a state if the call is one of the function that sets it, and says
-    /// whether it is.
-    fn set_state(&mut self, targets: &mut Targets, place: &PlaceFact, args: &[Operand]) -> bool {
-        let sets = |callee: &Callee| {
-            let Callee::External(name) = callee else {
-                return false;
-            };
-            let model = app_value(name).and_then(|model| model.operation.as_ref());
-            matches!(model, Some(Operation::SetState))
-        };
-        if targets.callees.is_empty() || !targets.callees.iter().all(sets) {
-            return false;
-        }
-        // Such a variable holds nothing else, whatever the call graph leaves open.
-        if let Some(name) = called_as(place).filter(|_| place.projections.is_empty())
-            && let Binding::Declared(owner) = self.file.binding(self.at, &name)
-            && self.file.setters.contains(&(owner, name.as_str()))
-        {
-            (targets.open, targets.unresolved) = (false, false);
-        }
-        let value = Step::Field(self.lowering.program.symbol(STATE));
-        let state = self.read_part(place, place.projections.len());
-        let given = args.get(1).copied().unwrap_or(NOTHING);
-        if !self.is_function(given) {
-            self.put(state, vec![Step::Deref, value], given);
-        } else if targets.callbacks.is_empty() {
-            targets.open = true; // It is not known what the function makes.
-        }
-        for (update, _) in std::mem::take(&mut targets.callbacks) {
-            let (before, after) = (self.held_state(state), self.slot());
-            let callee = vec![Callee::External(update)];
-            self.call(Some(after), callee, Algorithm::Cha, vec![NOTHING, before]);
-            self.put(state, vec![Step::Deref, value], Operand::Slot(after));
-        }
-        true
     }
 
     /// Runs one platform method: its callbacks, stores and result.
@@ -2864,16 +2807,27 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
     }
 }
 
-/// Whether a callee is a method of an object a library's factory gives, which the
-/// call graph names by following that object.
+/// Whether the platform's method of a name does an operation.
+fn is_operation(
+    platform: &platform::Platform,
+    name: &str,
+    does: impl Fn(&Operation) -> bool,
+) -> bool {
+    let mut methods = platform.methods.iter();
+    let method = methods.find(|method| method.names.iter().any(|known| known == name));
+    method.is_some_and(|method| method.operation.as_ref().is_some_and(does))
+}
+
+/// Whether a callee is a method of an object a library gives, whose name was found by
+/// following that object.
 fn is_client_method(callee: &Callee) -> bool {
     let Callee::External(name) = callee else {
         return false;
     };
     let app = platform::embedded().and_then(|platform| platform.app.as_ref());
     app.is_some_and(|app| {
-        app.factories.iter().any(|factory| {
-            let method = name.strip_prefix(&factory.result);
+        app.objects.iter().any(|object| {
+            let method = name.strip_prefix(&object.result);
             method.is_some_and(|method| method.starts_with('.'))
         })
     })
@@ -2889,12 +2843,18 @@ fn shares_arguments(name: &str) -> bool {
 
 /// What a library's function that runs a callback gives back, by its name.
 fn app_value(name: &str) -> Option<&'static Method> {
-    let app = platform::embedded()?.app.as_ref()?;
-    let named = |callback: &&platform::Callback| {
-        let mut names = callback.names.iter();
-        names.any(|known| known == name || known.replacen("#default.", "#", 1) == name)
-    };
-    app.callbacks.iter().find(named)?.value.as_ref()
+    static VALUES: OnceLock<HashMap<String, &'static Method>> = OnceLock::new();
+    let values = VALUES.get_or_init(|| {
+        let app = platform::embedded().and_then(|platform| platform.app.as_ref());
+        let callbacks = app.into_iter().flat_map(|app| &app.callbacks);
+        let named = |callback: &'static platform::Callback| {
+            let value = callback.value.as_ref()?;
+            let names = callback.names.iter();
+            Some(names.map(move |name| (name.replacen("#default.", "#", 1), value)))
+        };
+        callbacks.filter_map(named).flatten().collect()
+    });
+    values.get(name).copied()
 }
 
 /// The platform model's method when its whole effect is translated.

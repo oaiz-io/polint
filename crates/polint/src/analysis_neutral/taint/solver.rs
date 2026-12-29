@@ -273,6 +273,8 @@ pub(crate) enum Given {
 #[derive(Clone, Debug)]
 pub(crate) struct Query {
     pub(crate) sources: Vec<SourceSpec>,
+    /// The sources that need not be what the question means by them.
+    pub(crate) uncertain: BTreeSet<usize>,
     pub(crate) sinks: Vec<SinkSpec>,
     /// Callees whose result is clean whatever goes in (query barriers).
     pub(crate) sanitizers: Vec<Matcher>,
@@ -292,6 +294,7 @@ impl Default for Query {
     fn default() -> Self {
         Query {
             sources: Vec::new(),
+            uncertain: BTreeSet::new(),
             sinks: Vec::new(),
             sanitizers: Vec::new(),
             k: 2,
@@ -1569,7 +1572,7 @@ impl<'p> Solver<'p> {
             for source in &call.sources {
                 let function = self.program.function(*id);
                 let facts = self.call_source_facts(*id, *stmt, *source);
-                if call.possible_sources.contains(source) {
+                if call.possible_sources.contains(source) || self.query.uncertain.contains(source) {
                     possible.extend(facts);
                     continue;
                 }
@@ -1606,6 +1609,16 @@ impl<'p> Solver<'p> {
                 } else {
                     certain.extend(facts);
                 }
+            }
+        }
+        for source in &self.query.uncertain {
+            let source = &self.query.sources[*source];
+            if !matches!(source, SourceSpec::Parameter { .. }) {
+                continue;
+            }
+            for (id, function) in self.program.functions.iter().enumerate() {
+                let facts = self.body_source_facts(id as FnId, function, source);
+                possible.extend(facts.into_iter().map(|fact| (id as FnId, fact)));
             }
         }
         possible.retain(|fact| !certain.contains(fact));

@@ -66,45 +66,84 @@ functions = [
     "window.location.pathname", "document.location.search", "document.location.hash",
     "document.location.href", "document.location.pathname", "document.URL", "document.referrer",
     "window.document.URL", "window.document.referrer",
+]
+
+# With a router that keeps its pages in memory this is not the address of the page.
+
+[[source]]
+kind = "page_url"
+certain = false
+functions = [
     "react-router-dom#useSearchParams", "react-router-dom#useParams",
-    "react-router-dom#useLocation", "react-router#useSearchParams", "react-router#useParams",
-    "react-router#useLocation",
+    "react-router#useSearchParams", "react-router#useParams", "react-router#location.pathname",
+    "react-router#location.search", "react-router#location.hash",
 ]
 
 # What a member types, picks or drops: the event of a handler of a tag, or one whose
-# type is written, and the fields of a form. @types/react 19.3.4.
+# type is written, and the fields of a form. The program can make such a value too. @types/react 19.3.4.
 
 [[source]]
 kind = "form_input"
+certain = false
 parameter_type = "react#Event"
 fields = ["target", "currentTarget", "dataTransfer", "clipboardData"]
 
 [[source]]
 kind = "form_input"
+certain = false
 parameter_type = "react#ChangeEvent"
 fields = ["target", "currentTarget"]
 
 [[source]]
 kind = "form_input"
+certain = false
 parameter_type = "react#FormEvent"
 fields = ["target", "currentTarget"]
 
 [[source]]
 kind = "form_input"
+certain = false
+parameter_type = "react#InputEvent"
+fields = ["target", "currentTarget"]
+
+[[source]]
+kind = "form_input"
+certain = false
+parameter_type = "react#KeyboardEvent"
+fields = ["target", "currentTarget"]
+
+[[source]]
+kind = "form_input"
+certain = false
+parameter_type = "react#FocusEvent"
+fields = ["target", "currentTarget"]
+
+[[source]]
+kind = "form_input"
+certain = false
+parameter_type = "react#SyntheticEvent"
+fields = ["target", "currentTarget"]
+
+[[source]]
+kind = "form_input"
+certain = false
 parameter_type = "react#DragEvent"
 fields = ["dataTransfer"]
 
 [[source]]
 kind = "form_input"
+certain = false
 parameter_type = "react#ClipboardEvent"
 fields = ["clipboardData"]
 
 [[source]]
 kind = "form_input"
+certain = false
 parameter_type = "FormData"
 
 [[source]]
 kind = "form_input"
+certain = false
 functions = ["FormData"]
 
 # What a call of @oaiz/sdk 0.1.5030 reads: records other people wrote, files, and
