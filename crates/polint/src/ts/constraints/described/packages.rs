@@ -364,7 +364,9 @@ impl Solve<'_> {
                         continue;
                     }
                     let (inputs, path) = match &prefix {
-                        Prefix::Direct => (call.candidates(0), VALUE),
+                        Prefix::Direct => (call.candidates(callback.param), VALUE),
+                        // A wrapper is only followed to the first argument.
+                        _ if callback.param > 0 => continue,
                         Prefix::Argument(position, path) => (call.candidates(*position), *path),
                         Prefix::Captured(arg, path) => (std::slice::from_ref(arg), *path),
                         Prefix::Unknown => continue,

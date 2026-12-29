@@ -31,7 +31,9 @@ declare const outside: any;
 /// the page. A program of one file starts with [`PAGE_HEAD`].
 const PAGE_PROGRAMS: &str = include_str!("page_programs.txt");
 
-const PAGE_HEAD: &str = "import { Link } from \"react-router-dom\";
+const PAGE_HEAD: &str = "import { useActionState, useMemo, useSyncExternalStore } from \"react\";
+import { useQuery } from \"@tanstack/react-query\";
+import { Link } from \"react-router-dom\";
 import { createClient } from \"@oaiz/sdk\";
 const client = createClient({ app: \"a\", database: \"d\" });
 const page = () => location.hash;

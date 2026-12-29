@@ -221,8 +221,8 @@ pub(crate) struct FlowFunction {
     pub(crate) consts: Vec<String>,
     /// The kind of value each slot holds (`c` a context, `b` a boolean, `n` a
     /// number, `s` text, `p` a list of pointers, `l` another list, `o` one that can only refer to an
-    /// object, never to a variable, `a` a value of any type, `*` a pointer, `.` anything
-    /// else); empty when every slot is `.`.
+    /// object, never to a variable, `t` text of the platform, which refers to nothing, `a` a
+    /// value of any type, `*` a pointer, `.` anything else); empty when every slot is `.`.
     pub(crate) classes: Vec<u8>,
     pub(crate) stmts: Vec<Stmt>,
     /// The calls whose last argument is a list the compiler makes, each with the
@@ -355,6 +355,9 @@ impl FlowFunction {
     /// Whether an object in a slot can have a place at a path: it has only its own fields,
     /// and a pointer has no elements.
     pub(crate) fn can_have(&self, slot: Slot, path: &Path) -> bool {
+        if !path.is_empty() && self.classes.get(slot as usize) == Some(&b't') {
+            return false;
+        }
         // A promise of a promise settles to what that one settles to.
         if path.steps().starts_with(&[Step::Settled, Step::Settled]) {
             return false;

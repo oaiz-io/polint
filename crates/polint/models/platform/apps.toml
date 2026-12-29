@@ -50,21 +50,66 @@ methods = [
 # @types/react 19.3.3. useCallback preserves identity. Its callback may
 # run later through a consumer, never as part of memoizing the function.
 [[app.callbacks]]
-names = [
-    "react#useEffect", "react#useMemo",
-    "react#default.useEffect", "react#default.useMemo",
-    "react#default.default.useEffect", "react#default.default.useMemo",
-]
+names = ["react#useEffect", "react#default.useEffect", "react#default.default.useEffect"]
 paths = [""]
+
+[[app.callbacks]]
+names = ["react#useMemo", "react#default.useMemo", "react#default.default.useMemo"]
+paths = [""]
+[app.callbacks.value]
+calls = [{ param = 0 }]
+returns = ["$call0"]
+
+# The action gets the state before it and what was submitted.
+[[app.callbacks]]
+names = ["react#useActionState", "react#default.useActionState", "react#default.default.useActionState"]
+paths = [""]
+[app.callbacks.value]
+allocate = "array"
+calls = [
+    { param = 0, args = ["$param1", "$open"] },
+    { param = 0, args = ["$call0", "$open"] },
+    { param = 0, args = ["$call0.$fulfilled", "$open"] },
+]
+stores = [
+    { base = "$result", field = "0", value = "$param1" },
+    { base = "$result", field = "0", value = "$call0" },
+    { base = "$result", field = "0", value = "$call0.$fulfilled" },
+    { base = "$result", field = "0", value = "$call2" },
+    { base = "$result", field = "0", value = "$call2.$fulfilled" },
+    { base = "$result", field = "1", value = "$open" },
+]
+
+[[app.callbacks]]
+names = ["react#useSyncExternalStore", "react#default.useSyncExternalStore", "react#default.default.useSyncExternalStore"]
+paths = [""]
+param = 1
+[app.callbacks.value]
+calls = [{ param = 1 }, { param = 0, args = ["$open"] }]
+returns = ["$call0"]
 
 [[app.callbacks]]
 names = ["react#useCallback", "react#default.useCallback", "react#default.default.useCallback"]
 paths = []
 identity = true
 
-# @tanstack/react-query and @tanstack/query-core 5.108.7
+# @tanstack/react-query and @tanstack/query-core 5.109.0. The function gets the key
+# and the meta of the options. Another query of the same key, or code that sets its
+# data, can give the result too.
 [[app.callbacks]]
-names = ["@tanstack/react-query#useQuery", "@tanstack/react-query#useSuspenseQuery", "@tanstack/react-query#useInfiniteQuery", "@tanstack/react-query#useSuspenseInfiniteQuery"]
+names = ["@tanstack/react-query#useQuery", "@tanstack/react-query#useSuspenseQuery"]
+paths = ["queryFn"]
+[app.callbacks.value]
+allocate = "object"
+calls = [{ param = 0, args = ["$param0"] }, { param = 0, args = ["$open"] }]
+returns = ["$open"]
+stores = [
+    { base = "$result", field = "data", value = "$call0" },
+    { base = "$result", field = "data", value = "$call0.$fulfilled" },
+]
+
+[[app.callbacks]]
+names = ["@tanstack/react-query#useInfiniteQuery", "@tanstack/react-query#useSuspenseInfiniteQuery"]
 paths = ["queryFn"]
 
 [[app.callbacks]]

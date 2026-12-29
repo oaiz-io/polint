@@ -20,6 +20,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map};
+use std::ops::Range;
 use std::time::Instant;
 
 use crate::analysis_neutral::taint::held::{
@@ -3746,8 +3747,17 @@ impl<'p> Solver<'p> {
     /// Whether a frame holds a fact, or a shorter path that covers it.
     fn holds(&self, frame: usize, fact: Fact) -> bool {
         let facts = &self.frames[frame].facts;
-        (0..=fact.path.len())
-            .any(|len| facts.contains(&Fact::new(fact.slot, fact.path.prefix(len))))
+        let covered = |path: Path| {
+            (0..=path.len()).any(|len| facts.contains(&Fact::new(fact.slot, path.prefix(len))))
+        };
+        covered(fact.path) || self.unnamed(fact).is_some_and(covered)
+    }
+
+    /// The path of a fact without the names of its properties, in a program where a
+    /// fact on a property of any name can cover it.
+    fn unnamed(&self, fact: Fact) -> Option<Path> {
+        let unnamed = self.index.unnamed_properties;
+        unnamed.then(|| fact.path.unnamed()).flatten()
     }
 
     /// A fact's origin in a traced frame, with the batch it was derived in: its
@@ -3758,11 +3768,17 @@ impl<'p> Solver<'p> {
         if let Some((origin, batch)) = origins.get(&fact) {
             return Some((fact, *origin, *batch));
         }
-        (0..fact.path.len()).find_map(|len| {
-            let prefix = Fact::new(fact.slot, fact.path.prefix(len));
-            origins
-                .get(&prefix)
-                .map(|(origin, batch)| (prefix, *origin, *batch))
+        let covering = |path: Path, lens: Range<usize>| {
+            lens.into_iter().find_map(|len| {
+                let prefix = Fact::new(fact.slot, path.prefix(len));
+                origins
+                    .get(&prefix)
+                    .map(|(origin, batch)| (prefix, *origin, *batch))
+            })
+        };
+        covering(fact.path, 0..fact.path.len()).or_else(|| {
+            let path = self.unnamed(fact)?;
+            covering(path, 0..path.len() + 1)
         })
     }
 

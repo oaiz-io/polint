@@ -44,14 +44,21 @@ pub(crate) struct Factory {
 pub(crate) struct Callback {
     pub(crate) names: Vec<String>,
     pub(crate) paths: Vec<String>,
+    /// The argument that is the function, or the object that has it.
+    #[serde(default)]
+    pub(crate) param: usize,
     pub(crate) descend: Option<String>,
     #[serde(default)]
     pub(crate) identity: bool,
+    /// What the function gets and what the call gives back, as for a method. The
+    /// data flow reads it; the call graph needs only the paths.
+    pub(crate) value: Option<Method>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Method {
+    #[serde(default)]
     pub(crate) names: Vec<String>,
     #[serde(default)]
     pub(crate) calls: Vec<Invocation>,
@@ -187,10 +194,14 @@ fn parse(source: &str) -> Result<Platform, String> {
         {
             return Err("invalid app model".into());
         }
+        for value in app.callbacks.iter().filter_map(|c| c.value.as_ref()) {
+            // An object of a library has properties of its own names.
+            check_method(value, |field| !field.is_empty() && !field.starts_with('$'))?;
+        }
     }
     let mut names = BTreeSet::new();
     for method in &model.methods {
-        if method.names.is_empty() || method.calls.len() > 8 {
+        if method.names.is_empty() {
             return Err("invalid platform method".into());
         }
         for name in &method.names {
@@ -203,43 +214,52 @@ fn parse(source: &str) -> Result<Platform, String> {
                 return Err(format!("invalid or duplicate platform selector {name}"));
             }
         }
-        if method
-            .allocate
-            .as_deref()
-            .is_some_and(|kind| !matches!(kind, "array" | "promise" | "object" | "collection"))
-        {
-            return Err("invalid allocation kind".into());
-        }
-        for (index, call) in method.calls.iter().enumerate() {
-            if call.args_from.is_some_and(|position| position >= 256)
-                || call.param >= 256
-                || call
-                    .args
-                    .iter()
-                    .chain(call.this.iter())
-                    .any(|v| !valid_value(v, index))
-            {
-                return Err("invalid platform invocation".into());
-            }
-        }
-        for value in &method.returns {
-            if !valid_value(value, method.calls.len()) {
-                return Err(format!("invalid return {value}"));
-            }
-        }
-        for store in &method.stores {
-            if !valid_value(&store.base, method.calls.len())
-                || !valid_value(&store.value, method.calls.len())
-                || !matches!(
-                    store.field.as_str(),
-                    "$elements" | "$fulfilled" | "$rejected" | "$keys" | "$proto" | "value"
-                )
-            {
-                return Err("invalid platform store".into());
-            }
-        }
+        check_method(method, |field| matches!(field, "$proto" | "value"))?;
     }
     Ok(model)
+}
+
+/// Checks what a method does. `own_field` says which properties it can store beside
+/// the elements, names and results every object can have.
+fn check_method(method: &Method, own_field: impl Fn(&str) -> bool) -> Result<(), String> {
+    if method.calls.len() > 8 {
+        return Err("invalid platform method".into());
+    }
+    if method
+        .allocate
+        .as_deref()
+        .is_some_and(|kind| !matches!(kind, "array" | "promise" | "object" | "collection"))
+    {
+        return Err("invalid allocation kind".into());
+    }
+    for (index, call) in method.calls.iter().enumerate() {
+        if call.args_from.is_some_and(|position| position >= 256)
+            || call.param >= 256
+            || call
+                .args
+                .iter()
+                .chain(call.this.iter())
+                .any(|v| !valid_value(v, index))
+        {
+            return Err("invalid platform invocation".into());
+        }
+    }
+    for value in &method.returns {
+        if !valid_value(value, method.calls.len()) {
+            return Err(format!("invalid return {value}"));
+        }
+    }
+    for store in &method.stores {
+        let field = store.field.as_str();
+        if !valid_value(&store.base, method.calls.len())
+            || !valid_value(&store.value, method.calls.len())
+            || !(matches!(field, "$elements" | "$fulfilled" | "$rejected" | "$keys")
+                || own_field(field))
+        {
+            return Err("invalid platform store".into());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use super::definitions::{Blocks, Definitions, Reaching, Var};
-use super::{Created, Import, Length, Lowering, Module, PropertyRead, PropertyWrite};
+use super::{Created, Held, Import, Length, Lowering, Module, PropertyRead, PropertyWrite};
 use crate::analysis_api::SourceFile;
 use crate::analysis_neutral::calls::facts::{CallTargetStatus, ClaimTier};
 use crate::analysis_neutral::ids::{CallSiteId, MirOpId, PlaceId};
@@ -828,6 +828,10 @@ struct Body<'l, 'db, 'a> {
     lengths: Vec<Length>,
     positions: Vec<(Operand, Slot, Pos)>,
     constants: Vec<Slot>,
+    /// Reads of the environment.
+    texts: Vec<Slot>,
+    /// Functions given to hooks, with the slot for what another one gives.
+    others: Vec<(Slot, Slot)>,
     /// Arrays written out where they are used, by their number of elements.
     lists: HashMap<Slot, usize>,
     created: Vec<Created>,
@@ -900,6 +904,8 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             lengths: Vec::new(),
             positions: Vec::new(),
             constants: Vec::new(),
+            texts: Vec::new(),
+            others: Vec::new(),
             lists: HashMap::new(),
             created: Vec::new(),
             bindings: Vec::new(),
@@ -1132,9 +1138,16 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         self.lowering
             .positions
             .extend(self.positions.into_iter().map(|read| (id, read)));
-        self.lowering
-            .constants
-            .extend(self.constants.into_iter().map(|slot| (id, slot)));
+        let constants = self.constants.into_iter();
+        let functions = self.closures.into_iter();
+        let texts = self.texts.into_iter();
+        let held = &mut self.lowering.held;
+        held.extend(texts.map(|slot| ((id, slot), Held::Text)));
+        held.extend(constants.map(|slot| ((id, slot), Held::Constant)));
+        held.extend(functions.map(|slot| ((id, slot), Held::Function)));
+        let others = self.others.into_iter();
+        let others = others.map(|(function, other)| (id, function, other));
+        self.lowering.others.extend(others);
         self.lowering.bindings.extend(
             self.bindings
                 .into_iter()
@@ -1640,6 +1653,12 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         if projections.is_empty() && count == 0 && named > 0 {
             self.model_source(place, 1, base);
         }
+        if let Operand::Slot(slot) = base
+            && count == place.projections.len()
+            && self.is_environment(place)
+        {
+            self.texts.push(slot);
+        }
         base
     }
 
@@ -1655,6 +1674,24 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         usize::from(!imported.is_some_and(|(module, export, _)| {
             module.file.is_none() && !matches!(export, "*" | "default")
         }))
+    }
+
+    /// Whether a place is a variable of the environment, which is text:
+    /// `process.env.NAME`, or `import.meta.env.NAME` of a bundler.
+    fn is_environment(&self, place: &PlaceFact) -> bool {
+        let (PlaceRoot::Unknown { evidence: name } | PlaceRoot::Global { name, .. }) = &place.root
+        else {
+            return false;
+        };
+        let own = name == "process" && !matches!(self.file.binding(self.at, name), Binding::Global);
+        let named = |projection: &PlaceProjection, name: Option<&str>| match projection {
+            PlaceProjection::Property(found) => name.is_none_or(|name| name == found),
+            _ => false,
+        };
+        matches!(name.as_str(), "process" | "import.meta")
+            && !own
+            && matches!(place.projections.as_slice(),
+                [env, key] if named(env, Some("env")) && named(key, None))
     }
 
     fn is_module_object(&self, root: &PlaceRoot) -> bool {
@@ -2346,7 +2383,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             targets.unresolved = false;
             return (true, !targets.open && external.is_some_and(|it| it.certain));
         }
-        let mut handled = false;
+        let (mut handled, mut hook) = (false, false);
         let callbacks = std::mem::take(&mut targets.callbacks);
         let methods: BTreeSet<&str> = callbacks
             .iter()
@@ -2358,21 +2395,38 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 .filter(|(_, by)| by == method)
                 .map(|(function, _)| function.as_str())
                 .collect();
+            // A function written at the call is the only one it runs.
+            let known = |calls: &[Invocation]| {
+                calls.iter().all(|call| match args.get(call.param + 1) {
+                    Some(Operand::Slot(slot)) => self.closures.contains(slot),
+                    _ => true,
+                })
+            };
             match modelled(platform, method) {
                 Some(model) => {
-                    // A function written at the call is the only one it runs.
-                    let known = |call: &Invocation| match args.get(call.param + 1) {
-                        Some(Operand::Slot(slot)) => self.closures.contains(slot),
-                        _ => true,
-                    };
-                    if model.calls.iter().all(known) {
+                    if known(&model.calls) {
                         targets.unresolved = false;
                     }
                     self.apply(model, &functions, args, dst, flat);
                     handled = true;
                 }
-                None => targets.open = true,
+                None => match app_value(method) {
+                    // The model says what each function of the options gives.
+                    Some(model) => {
+                        // The first call gives the result.
+                        let known = known(model.calls.get(..1).unwrap_or_default());
+                        self.apply(model, &functions, args, dst, flat);
+                        if !known {
+                            self.or_another(model, args, dst);
+                        }
+                        hook = true;
+                    }
+                    None => targets.open = true,
+                },
             }
+        }
+        if hook && !handled && targets.callees.is_empty() {
+            return (true, !targets.open);
         }
         targets.open |= std::mem::take(&mut targets.unresolved);
         if handled {
@@ -2414,6 +2468,20 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             let settled = self.part(element, &PlaceProjection::AwaitResult);
             let place = vec![Step::Settled, Step::Deref, step];
             self.put(Operand::Slot(dst), place, settled);
+        }
+    }
+
+    /// What a hook gives when it runs another function than those that are known. A
+    /// shared variable may turn out to hold one function only.
+    fn or_another(&mut self, model: &Method, args: &[Operand], dst: Slot) {
+        let Operand::Slot(other) = self.outside() else {
+            return;
+        };
+        self.copy_maybe(dst, other);
+        if let Some(call) = model.calls.first()
+            && let Some(Operand::Slot(function)) = args.get(call.param + 1)
+        {
+            self.others.push((*function, other));
         }
     }
 
@@ -2588,6 +2656,16 @@ fn shares_arguments(name: &str) -> bool {
         let mut methods = platform.methods.iter();
         methods.any(|method| method.names.iter().any(|known| known == name))
     })
+}
+
+/// What a library's function that runs a callback gives back, by its name.
+fn app_value(name: &str) -> Option<&'static Method> {
+    let app = platform::embedded()?.app.as_ref()?;
+    let named = |callback: &&platform::Callback| {
+        let mut names = callback.names.iter();
+        names.any(|known| known == name || known.replacen("#default.", "#", 1) == name)
+    };
+    app.callbacks.iter().find(named)?.value.as_ref()
 }
 
 /// The platform model's method when its whole effect is translated.

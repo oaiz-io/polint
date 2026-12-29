@@ -111,6 +111,20 @@ impl Path {
         self.steps().strip_prefix(prefix)
     }
 
+    /// The path with every named property as one of any name, or none when it names
+    /// no property.
+    pub(crate) fn unnamed(&self) -> Option<Path> {
+        let mut path = *self;
+        let mut named = false;
+        for step in &mut path.steps[..self.len as usize] {
+            if matches!(step, Step::Field(_)) {
+                *step = Step::Property;
+                named = true;
+            }
+        }
+        named.then_some(path)
+    }
+
     /// This path's first `len` steps.
     pub(crate) fn prefix(&self, len: usize) -> Path {
         let mut prefix = Path::EMPTY;

@@ -138,3 +138,35 @@ export async function a(){const {data}=await client.rpc("f",{}); open(data);}
 export async function a(){const {data}=await client.bucket("b").text("x",[1]); open(data!.units[0].text);}
 === read: member | flow | conservative
 export async function a(){const {data}=await client.auth.getUser(); localStorage.setItem("me",data!.user.email);}
+=== query of a page, in a link | flow | conservative, open
+async function load(){return {rows:[page()]};} export function A(){const q=useQuery({queryKey:["k"],queryFn:load}); return <a href={q.data!.rows[0]}/>;}
+=== query with its function in place | flow | conservative, open
+export function A(){const {data}=useQuery({queryKey:["k"],queryFn:async()=>page()}); return <a href={data}/>;}
+=== other property of a query's data | no flow | none, open
+async function load(){return {back:page(),next:"/x"};} export function A(){const {data}=useQuery({queryKey:["k"],queryFn:load}); return <a href={data!.next}/>;}
+=== two queries of one key | may flow | none, open
+export function A(){const q=useQuery({queryKey:["k"],queryFn:async()=>page()}); return <p>{q.data}</p>;} export function B(){const q=useQuery({queryKey:["k"],queryFn:async()=>"/x"}); return <a href={q.data}/>;}
+=== query that picks from its data | may flow | none, open
+export function A(){const q=useQuery({queryKey:["k"],queryFn:async()=>"/x",select:()=>page()}); return <a href={q.data}/>;}
+=== query that reads its own key | flow | conservative, open
+export function A(){const q=useQuery({queryKey:["k",page()],queryFn:async({queryKey})=>queryKey[1]}); return <a href={q.data}/>;}
+=== key that only names the query | no flow | none, open
+export function A(){const q=useQuery({queryKey:["k",page()],queryFn:async()=>"/x"}); return <a href={q.data}/>;}
+=== kept value | flow | conservative, open
+export function A(){const to=useMemo(()=>page()+"/x",[]); return <a href={to}/>;}
+=== kept value of a function with a name | flow | conservative, open
+function where(){return page();} export function A(){const to=useMemo(where,[]); return <a href={to}/>;}
+=== what a kept value depends on | no flow | none
+export function a(){const q=page(); const to=useMemo(()=>"/x",[q]); open(to);}
+=== kept value of one of two functions | may flow | none, open
+export function a(p:any){const to=useMemo(p.on?()=>"/x":outside.where,[]); page(); open(to);}
+=== outside store | flow | conservative
+function read(){return page();} export function a(subscribe:any){const to=useSyncExternalStore(subscribe,read); open(to);}
+=== state of an action | flow | conservative, open
+async function act(){return {to:page()};} export function a(){const [state]=useActionState(act,{to:""}); open(state.to);}
+=== variable of the environment next to a value | no flow | none, open
+const place=(import.meta as any).env.PLACE||""; const list=(name:string,...more:any[])=>["k",place,name,...more]; export function a(){return list("a",{back:page()});} export function b(){const l:any=list("b"); open(l[1].back);}
+=== text made of a list, in a variable | flow | conservative
+const all="/"+[page()]; export function a(){open(all);}
+=== variable of the environment or a value | flow | conservative
+const all=(import.meta as any).env.PLACE||page(); export function a(){open(all);}

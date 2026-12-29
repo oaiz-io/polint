@@ -71,6 +71,26 @@ impl TsFlowProgram {
     }
 }
 
+/// What a slot holds, where it is written there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Constant,
+    /// Text that is not written there: a variable of the environment.
+    Text,
+    Function,
+}
+
+impl Held {
+    /// What a place holds that can have either.
+    fn or(self, other: Option<Held>) -> Option<Held> {
+        match (self, other?) {
+            (one, other) if one == other => Some(one),
+            (Held::Constant, Held::Text) | (Held::Text, Held::Constant) => Some(Held::Text),
+            _ => None,
+        }
+    }
+}
+
 /// What every body's translation reads, and what it leaves for the end.
 struct Lowering<'db> {
     program: FlowProgram,
@@ -105,8 +125,13 @@ struct Lowering<'db> {
     lengths: Vec<(FnId, Length)>,
     /// Array patterns' reads: the object, the result, and where it is written.
     positions: Vec<(FnId, (Operand, Slot, Pos))>,
-    /// Slots that hold a constant written there.
-    constants: HashSet<(FnId, Slot)>,
+    /// Slots that hold a constant or a function written there.
+    held: HashMap<(FnId, Slot), Held>,
+    /// Slots with text only, below which nothing can be written.
+    plain: HashSet<(FnId, Slot)>,
+    /// The functions given to hooks, each with the slot for what the hook gives if
+    /// it is another function than the call graph names.
+    others: Vec<(FnId, Slot, Slot)>,
     created: Vec<(FnId, Created)>,
     /// Properties some statement assigns, so a read may see the new value.
     assigned: BTreeSet<Sym>,
@@ -371,7 +396,9 @@ impl<'db> Lowering<'db> {
             writes: Vec::new(),
             lengths: Vec::new(),
             positions: Vec::new(),
-            constants: HashSet::new(),
+            held: HashMap::new(),
+            plain: HashSet::new(),
+            others: Vec::new(),
             created: Vec::new(),
             assigned: BTreeSet::new(),
             methods: BTreeMap::new(),
@@ -428,7 +455,7 @@ impl<'db> Lowering<'db> {
 
     fn finish(mut self) -> TsFlowProgram {
         self.mark_unwritten();
-        self.settle_constants();
+        self.settle_variables();
         self.read_positions();
         self.read_lengths();
         self.name_constructors();
@@ -451,7 +478,7 @@ impl<'db> Lowering<'db> {
     /// argument of each call, and a value refers to an object. The language has no
     /// address of a variable; only the cells of shared variables hold one here.
     fn state_facts(&mut self) {
-        for function in &mut self.program.functions {
+        for (id, function) in self.program.functions.iter_mut().enumerate() {
             function.receiver = true;
             for (at, stmt) in function.stmts.iter().enumerate() {
                 if matches!(stmt.kind, StmtKind::Call { .. }) {
@@ -461,7 +488,9 @@ impl<'db> Lowering<'db> {
             }
             let cells = &function.globals;
             let class = |slot| {
-                if cells.contains_key(&slot) {
+                if self.plain.contains(&(id as FnId, slot)) {
+                    b't'
+                } else if cells.contains_key(&slot) {
                     b'.'
                 } else {
                     b'o'
@@ -472,10 +501,13 @@ impl<'db> Lowering<'db> {
     }
 
     /// A variable every body only gives constants holds one too: nothing can be
-    /// written below it, or read there.
-    fn settle_constants(&mut self) {
-        let mut constant: HashMap<String, bool> = HashMap::new();
+    /// written below it, or read there. One they only give functions of the program
+    /// holds no other.
+    fn settle_variables(&mut self) {
+        let held = std::mem::take(&mut self.held);
+        let mut cells: HashMap<String, Option<Held>> = HashMap::new();
         for (id, function) in self.program.functions.iter().enumerate() {
+            let mut copies = None;
             for stmt in &function.stmts {
                 if let StmtKind::Store {
                     target: Operand::Slot(target),
@@ -485,29 +517,52 @@ impl<'db> Lowering<'db> {
                     && path.as_slice() == [Step::Deref]
                     && let Some(cell) = function.globals.get(target)
                 {
-                    let written = value.slot();
-                    let known =
-                        written.is_some_and(|slot| self.constants.contains(&(id as FnId, slot)));
-                    let all = constant.entry(cell.clone()).or_insert(true);
-                    *all &= known && !self.unseen_writers.contains(&function.unit);
+                    let seen = !self.unseen_writers.contains(&function.unit);
+                    let slot = value.slot().filter(|_| seen);
+                    let copies = copies.get_or_insert_with(|| copies_into(function));
+                    let known = |slot| held.get(&(id as FnId, slot)).copied();
+                    let now = slot.and_then(|slot| held_by(slot, copies, &known, 0));
+                    let before = cells.entry(cell.clone()).or_insert(now);
+                    *before = before.and_then(|before| before.or(now));
                 }
             }
         }
-        constant.retain(|_, all| *all);
-        for function in &mut self.program.functions {
+        let holds = |cell: Option<&String>, what| {
+            cell.is_some_and(|cell| cells.get(cell) == Some(&Some(what)))
+        };
+        for (id, function) in self.program.functions.iter_mut().enumerate() {
             for stmt in &mut function.stmts {
-                if let StmtKind::Load {
+                let StmtKind::Load {
                     dst,
                     base: Operand::Slot(base),
                     step: Step::Deref,
                 } = stmt.kind
-                    && let Some(cell) = function.globals.get(&base)
-                    && constant.contains_key(cell)
-                {
+                else {
+                    continue;
+                };
+                let cell = function.globals.get(&base);
+                if holds(cell, Held::Constant) {
                     function.unsure.text.insert(dst);
                     let src = Operand::Const(0);
                     stmt.kind = StmtKind::Copy { dst, src };
+                } else if holds(cell, Held::Text) {
+                    function.unsure.text.insert(dst);
+                    self.plain.insert((id as FnId, dst));
                 }
+            }
+        }
+        for (id, given, other) in std::mem::take(&mut self.others) {
+            let function = &mut self.program.functions[id as usize];
+            let known = function.stmts.iter().any(|stmt| match &stmt.kind {
+                StmtKind::Load {
+                    dst,
+                    base: Operand::Slot(base),
+                    step: Step::Deref,
+                } if *dst == given => holds(function.globals.get(base), Held::Function),
+                _ => false,
+            });
+            if known {
+                function.unsure.outside.remove(&other);
             }
         }
     }
@@ -681,6 +736,51 @@ impl<'db> Lowering<'db> {
             ..FlowFunction::default()
         });
     }
+}
+
+/// The slots each slot is a copy of, and none for one that gets a value another way.
+fn copies_into(function: &FlowFunction) -> HashMap<Slot, Option<Vec<Slot>>> {
+    let mut copies: HashMap<Slot, Option<Vec<Slot>>> = HashMap::new();
+    for stmt in &function.stmts {
+        match stmt.kind {
+            StmtKind::Copy {
+                dst,
+                src: Operand::Slot(src),
+            } => {
+                let sources = copies.entry(dst).or_insert_with(|| Some(Vec::new()));
+                if let Some(sources) = sources {
+                    sources.push(src);
+                }
+            }
+            StmtKind::Load { dst, .. }
+            | StmtKind::Alloc { dst }
+            | StmtKind::Alias { dst, .. }
+            | StmtKind::Closure { dst, .. }
+            | StmtKind::Call { dst: Some(dst), .. } => {
+                copies.insert(dst, None);
+            }
+            _ => {}
+        }
+    }
+    copies
+}
+
+/// What a slot holds, through a few copies: one side of `a || b` is a copy.
+fn held_by(
+    slot: Slot,
+    copies: &HashMap<Slot, Option<Vec<Slot>>>,
+    known: &impl Fn(Slot) -> Option<Held>,
+    depth: usize,
+) -> Option<Held> {
+    if let Some(held) = known(slot) {
+        return Some(held);
+    }
+    let sources = copies.get(&slot)?.as_ref().filter(|_| depth < 8)?;
+    let mut held = sources
+        .iter()
+        .map(|source| held_by(*source, copies, known, depth + 1));
+    let first = held.next()??;
+    held.try_fold(first, |all, next| all.or(next))
 }
 
 /// The shared bodies for the accessors of one kind.
