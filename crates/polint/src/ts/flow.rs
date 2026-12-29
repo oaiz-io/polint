@@ -125,8 +125,9 @@ struct Lowering<'db> {
     anywhere: Vec<(FnId, Slot, u32)>,
     /// Writes of an unknown value to a state, by the call that gives it, and the states
     /// whose function is used other than to call it.
-    states: Vec<(FnId, CallSiteId, u32)>,
-    used_states: HashSet<CallSiteId>,
+    /// A call site is only told apart from the others of its file.
+    states: Vec<(FnId, (FileId, CallSiteId), u32)>,
+    used_states: HashSet<(FileId, CallSiteId)>,
     /// Slots with text only, below which nothing can be written.
     plain: HashSet<(FnId, Slot)>,
     /// The functions given to hooks, each with the slot for what the hook gives if

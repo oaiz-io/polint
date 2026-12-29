@@ -1228,7 +1228,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         let anywhere = anywhere.map(|(list, stmt)| (id, list, stmt));
         self.lowering.anywhere.extend(anywhere);
         let states = self.states.into_iter();
-        let states = states.map(|(call, stmt)| (id, call, stmt));
+        let states = states.map(|(call, stmt)| (id, (self.file.id, call), stmt));
         self.lowering.states.extend(states);
         let others = self.others.into_iter();
         let others = others.map(|(function, other)| (id, function, other));
@@ -1760,6 +1760,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 owner.and_then(|name| setters.get(&name).copied())
             }
         };
+        let state = state.map(|call| (self.file.id, call));
         self.lowering.used_states.extend(state);
     }
 

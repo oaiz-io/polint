@@ -446,6 +446,33 @@ fn stored_package_graphs_lose_no_flow_in_silence() {
     }
 }
 
+/// A state that is only called stays closed whatever another file has at the same
+/// place in its text.
+#[test]
+fn a_state_does_not_depend_on_what_stands_at_its_place_in_another_file() {
+    let call = "useState(\"/x\")";
+    let app = format!(
+        "import {{ useState }} from \"react\";
+export function A() {{ const [to, setTo] = {call};
+    return <button onClick={{() => setTo(\"/y\")}}><a href={{to}}/></button>; }}
+export const page = () => location.hash; page();\n"
+    );
+    let at = app.find(call).expect("the call");
+    let read = "export const got = ";
+    let other = format!("{}{read}load(\"/abcde\").b;\n", " ".repeat(at - read.len()));
+    assert_eq!(other.find("load"), Some(at));
+    assert_eq!(other.find(".b"), Some(at + call.len()));
+    let ask = |other: Option<String>| {
+        let mut files = vec![("a.tsx".to_string(), app.clone())];
+        files.extend(other.map(|text| ("b.ts".to_string(), text)));
+        let source = FlowSource::model("page_url");
+        summary(&ask(&files, source, FlowSink::model("link")))
+    };
+    assert_eq!(ask(None), "none");
+    assert_eq!(ask(Some(other.clone())), "none");
+    assert_eq!(ask(Some(format!(" {other}"))), "none");
+}
+
 /// How a program calls a function a model names, and the import it needs.
 fn written(name: &str, at: usize) -> (String, String) {
     match name.split_once('#') {
