@@ -43,6 +43,8 @@ pub(crate) mod cli;
 #[cfg(feature = "engine")]
 pub(crate) mod config;
 pub(crate) mod core;
+#[cfg(feature = "engine")]
+pub(crate) mod corrections;
 pub(crate) mod diagnostics;
 #[cfg(all(test, feature = "eval"))]
 #[path = "../../polint-eval/src/harness/mod.rs"]

@@ -18,7 +18,6 @@ use crate::analysis_neutral::calls::facts::{
 use crate::analysis_neutral::ids::CallSiteId;
 use crate::core::{AnalysisDb, FileId, FunctionId, Language, Span, SymbolId, TestFact};
 use crate::sdk::facts::{CallEdgeAlgorithm, CallEdgePrecision};
-#[cfg(feature = "engine")]
 use crate::snapshot_protocol::SnapshotCallEdge;
 
 /// The call graph rules read: the refined call layer's edges that claim a
@@ -60,6 +59,10 @@ enum CalleeKey<'a> {
 #[cfg(feature = "engine")]
 impl CallGraphIndex {
     pub(crate) fn build(db: &AnalysisDb) -> Self {
+        Self::from_rows(db, db.refined_call_edges().iter())
+    }
+
+    fn from_rows<'a>(db: &AnalysisDb, rows: impl Iterator<Item = &'a RefinedCallEdgeFact>) -> Self {
         let site_index = db
             .call_sites()
             .iter()
@@ -68,7 +71,7 @@ impl CallGraphIndex {
             .collect::<HashMap<CallSiteId, usize>>();
         let mut index = Self::default();
         let mut by_key = HashMap::new();
-        for (row, edge) in db.refined_call_edges().iter().enumerate() {
+        for (row, edge) in rows.enumerate() {
             let (Some(precision), Some(callee)) = (claimed_precision(edge), callee_key(edge))
             else {
                 continue;
@@ -103,8 +106,20 @@ impl CallGraphIndex {
     }
 
     pub(crate) fn edge<'a>(&self, db: &'a AnalysisDb, edge: u32) -> IndexedCallEdge<'a> {
+        self.edge_of(
+            db,
+            edge,
+            &db.refined_call_edges()[self.edges[edge as usize]],
+        )
+    }
+
+    fn edge_of<'a>(
+        &self,
+        db: &'a AnalysisDb,
+        edge: u32,
+        refined: &'a RefinedCallEdgeFact,
+    ) -> IndexedCallEdge<'a> {
         let edge = edge as usize;
-        let refined = &db.refined_call_edges()[self.edges[edge]];
         let site = &db.call_sites()[self.sites[edge]];
         IndexedCallEdge {
             caller: refined.caller,
@@ -121,22 +136,134 @@ impl CallGraphIndex {
     pub(crate) fn to_snapshot_edges(&self, db: &AnalysisDb) -> Vec<SnapshotCallEdge> {
         (0..self.edges.len())
             .map(|index| {
-                let edge = self.edge(
+                self.edge(
                     db,
                     u32::try_from(index).expect("fewer than 2^32 call edges"),
-                );
-                SnapshotCallEdge {
-                    caller: edge.caller,
-                    function: edge.function,
-                    symbol: edge.symbol,
-                    label: edge.label.to_string(),
-                    file: edge.file,
-                    span: edge.span.clone(),
-                    precision: sdk_precision(edge.precision),
-                    algorithm: sdk_algorithm(edge.algorithm),
-                }
+                )
+                .to_snapshot()
             })
             .collect()
+    }
+}
+
+/// The call rows as the engine left them, at the sites a correction changed.
+#[cfg(feature = "engine")]
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CorrectedCalls {
+    pub(crate) sites: std::collections::BTreeSet<CallSiteId>,
+    /// Each row with its position among all rows of the engine.
+    pub(crate) engine_rows: Vec<(usize, RefinedCallEdgeFact)>,
+}
+
+/// How the call graph differs from the one the engine alone gives: the corrected
+/// edges, and the engine's own edges at the calls they are at.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[cfg_attr(any(feature = "engine", test), derive(serde::Serialize))]
+pub(crate) struct CallGraphCorrections {
+    /// The corrections files that corrected edges are from.
+    files: Vec<String>,
+    /// Corrected edges, each with its file, by position in the call graph.
+    corrected: Vec<(u32, u32)>,
+    /// Every edge at a corrected call, by position in the call graph.
+    replaced: Vec<u32>,
+    /// The engine's edges at those calls, by position among all its edges.
+    engine: Vec<(u32, SnapshotCallEdge)>,
+}
+
+impl CallGraphCorrections {
+    /// One value in every field, for the pinned wire format.
+    #[cfg(test)]
+    pub(crate) fn for_test(edges: Vec<SnapshotCallEdge>) -> Self {
+        Self {
+            files: vec![".polint/corrections/a.json".to_string()],
+            corrected: vec![(1, 0)],
+            replaced: vec![1],
+            engine: (2..).zip(edges).collect(),
+        }
+    }
+
+    #[cfg(feature = "engine")]
+    pub(crate) fn build(db: &AnalysisDb) -> Self {
+        let Some(corrected) = db.corrected_calls() else {
+            return Self::default();
+        };
+        let mut out = Self::default();
+        let rows = db.refined_call_edges();
+        let index = db.call_graph_index();
+        let mut files = HashMap::new();
+        for (position, row) in index.edges.iter().enumerate() {
+            let position = u32::try_from(position).expect("fewer than 2^32 call edges");
+            let row = &rows[*row];
+            if corrected.sites.contains(&row.site) {
+                out.replaced.push(position);
+            }
+            if let Some(file) = row.correction() {
+                let at = *files.entry(file).or_insert_with(|| {
+                    out.files.push(file.to_string());
+                    u32::try_from(out.files.len() - 1).expect("few corrections files")
+                });
+                out.corrected.push((position, at));
+            }
+        }
+
+        let mut kept = rows
+            .iter()
+            .filter(|row| !corrected.sites.contains(&row.site));
+        let mut changed = corrected.engine_rows.iter().peekable();
+        let mut engine_rows = Vec::with_capacity(rows.len());
+        loop {
+            let here = changed.next_if(|(position, _)| *position == engine_rows.len());
+            match here.map(|(_, row)| row).or_else(|| kept.next()) {
+                Some(row) => engine_rows.push(row),
+                None => break,
+            }
+        }
+        let engine = CallGraphIndex::from_rows(db, engine_rows.iter().copied());
+        for (position, row) in engine.edges.iter().enumerate() {
+            let row = engine_rows[*row];
+            if corrected.sites.contains(&row.site) {
+                let position = u32::try_from(position).expect("fewer than 2^32 call edges");
+                let edge = engine.edge_of(db, position, row).to_snapshot();
+                out.engine.push((position, edge));
+            }
+        }
+        out
+    }
+
+    #[cfg(feature = "engine")]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.replaced.is_empty() && self.engine.is_empty()
+    }
+
+    /// The corrections file of the edge at `position` in the call graph.
+    pub(crate) fn file(&self, position: u32) -> Option<&str> {
+        let at = self
+            .corrected
+            .binary_search_by_key(&position, |(position, _)| *position)
+            .ok()?;
+        let (_, file) = self.corrected[at];
+        self.files.get(file as usize).map(String::as_str)
+    }
+
+    /// The engine's edges in its order: each a position in the call graph of
+    /// `len` edges, or an edge that is not there.
+    pub(crate) fn engine_edges(
+        &self,
+        len: usize,
+    ) -> impl Iterator<Item = Result<u32, &SnapshotCallEdge>> {
+        let mut engine = self.engine.iter().peekable();
+        let mut replaced = self.replaced.iter().copied().peekable();
+        let mut kept = (0..u32::try_from(len).expect("fewer than 2^32 call edges"))
+            .filter(move |edge| replaced.next_if_eq(edge).is_none());
+        let mut position = 0;
+        std::iter::from_fn(move || {
+            let here = engine.next_if(|(at, _)| *at == position);
+            position += 1;
+            match here {
+                Some((_, edge)) => Some(Err(edge)),
+                None => kept.next().map(Ok),
+            }
+        })
     }
 }
 
@@ -201,6 +328,19 @@ pub(crate) struct IndexedCallEdge<'a> {
 
 #[cfg(feature = "engine")]
 impl IndexedCallEdge<'_> {
+    fn to_snapshot(self) -> SnapshotCallEdge {
+        SnapshotCallEdge {
+            caller: self.caller,
+            function: self.function,
+            symbol: self.symbol,
+            label: self.label.to_string(),
+            file: self.file,
+            span: self.span.clone(),
+            precision: self.sdk_precision(),
+            algorithm: self.sdk_algorithm(),
+        }
+    }
+
     pub(crate) fn sdk_precision(self) -> CallEdgePrecision {
         sdk_precision(self.precision)
     }
@@ -225,7 +365,7 @@ impl IndexedCallEdge<'_> {
 /// claims no target. A resolved edge claims its precision; an ambiguous edge
 /// names one of several candidates, so it claims no more than conservative.
 #[cfg(feature = "engine")]
-fn claimed_precision(edge: &RefinedCallEdgeFact) -> Option<CallPrecision> {
+pub(crate) fn claimed_precision(edge: &RefinedCallEdgeFact) -> Option<CallPrecision> {
     match edge.status {
         CallTargetStatus::Resolved => Some(edge.precision),
         CallTargetStatus::Ambiguous if edge.precision.tier() == ClaimTier::Exact => {
@@ -263,6 +403,8 @@ fn sdk_algorithm(algorithm: CallAlgorithm) -> CallEdgeAlgorithm {
         CallAlgorithm::PointsTo => CallEdgeAlgorithm::PointsTo,
         CallAlgorithm::SummaryAssisted => CallEdgeAlgorithm::Summary,
         CallAlgorithm::FrameworkModel | CallAlgorithm::RepoModel => CallEdgeAlgorithm::Model,
+        CallAlgorithm::Recorded => CallEdgeAlgorithm::Recorded,
+        CallAlgorithm::Reviewed => CallEdgeAlgorithm::Reviewed,
         CallAlgorithm::SyntaxOnly
         | CallAlgorithm::DirectReference
         | CallAlgorithm::ImportBinding
@@ -293,7 +435,7 @@ fn callee_key(edge: &RefinedCallEdgeFact) -> Option<CalleeKey<'_>> {
 /// Orders precisions by the claim they make, strongest first, and by the
 /// precision within one tier.
 #[cfg(feature = "engine")]
-fn claim_rank(precision: CallPrecision) -> (ClaimTier, CallPrecision) {
+pub(crate) fn claim_rank(precision: CallPrecision) -> (ClaimTier, CallPrecision) {
     (precision.tier(), precision)
 }
 

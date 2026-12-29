@@ -8,6 +8,17 @@ use crate::analysis_neutral::ids::{CallSiteId, CallTargetId, RefinedCallEdgeId};
 use crate::analysis_neutral::points_to::tiers::Assumption;
 use crate::internal_core::{FunctionId, Language, StableKeyId, SymbolId};
 
+/// Evidence of a row a correction made: the file it is from.
+pub(crate) const CORRECTION_FILE: &str = "correction:file:";
+/// Evidence of the row that says a site is open because a correction rejected
+/// an edge there.
+pub(crate) const REJECTION: &str = "correction:rejection";
+/// Evidence of a row without a target at a site where a correction rejected
+/// the one function that has the name the call is written with.
+pub(crate) const REJECTED_NAME: &str = "correction:rejected_name";
+/// Evidence that a correction's edge is a callback, not a direct call.
+pub(crate) const CORRECTION_CALLBACK: &str = "platform:callback:correction";
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefinedCallEdgeFact {
     pub id: RefinedCallEdgeId,
@@ -94,6 +105,37 @@ impl RefinedCallEdgeFact {
                     .evidence
                     .iter()
                     .any(|e| e.starts_with("platform:invocation:")))
+    }
+
+    /// The corrections file that added this edge, or that rejected an edge and
+    /// left this row to say that the site is open.
+    pub(crate) fn correction(&self) -> Option<&str> {
+        matches!(
+            self.algorithm,
+            CallAlgorithm::Recorded | CallAlgorithm::Reviewed
+        )
+        .then(|| {
+            self.evidence
+                .iter()
+                .find_map(|evidence| evidence.strip_prefix(CORRECTION_FILE))
+        })?
+    }
+
+    /// Whether the call is written with the name of a function that a
+    /// correction rejected here, and no other target has that name.
+    pub(crate) fn rejects_written_name(&self) -> bool {
+        self.has_evidence(REJECTED_NAME)
+    }
+
+    /// Whether the name the call is written with says nothing about what this
+    /// row reaches.
+    pub(crate) fn hides_written_name(&self) -> bool {
+        self.target_function.is_none()
+            && (self.rejects_written_name() || self.has_evidence(REJECTION))
+    }
+
+    fn has_evidence(&self, wanted: &str) -> bool {
+        self.evidence.iter().any(|evidence| evidence == wanted)
     }
 
     /// Identity needs all paths to use the written argument positions.

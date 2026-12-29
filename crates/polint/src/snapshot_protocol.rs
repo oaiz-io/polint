@@ -54,7 +54,7 @@ use crate::sdk::policy::{
 };
 
 pub(crate) const HOST_INFO_MAGIC: &str = "polint-host-info-v1";
-pub(crate) const SNAPSHOT_PROTOCOL_VERSION: u32 = 4;
+pub(crate) const SNAPSHOT_PROTOCOL_VERSION: u32 = 5;
 /// Hidden `polint` subcommand a thin-SDK rule host asks before it delegates a
 /// directly invoked `check`, so it never hands work to an engine that cannot
 /// run it.
@@ -208,6 +208,8 @@ const SEC_GO_SEM_METHOD_SETS: u8 = 31;
 const SEC_GO_SEM_IMPLEMENTS: u8 = 32;
 const SEC_GO_SEM_ROUTES: u8 = 33;
 const SEC_GO_SEM_ROUTE_SERVES: u8 = 34;
+/// Written only when a correction changed the call graph.
+const SEC_CALL_GRAPH_CORRECTIONS: u8 = 35;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[cfg_attr(any(feature = "engine", test), derive(Deserialize))]
@@ -544,6 +546,7 @@ pub(crate) struct SnapshotData {
     pub(crate) jsx_attributes: Vec<JsxAttributeFact>,
     pub(crate) coverage: Vec<CoverageFact>,
     pub(crate) call_graph_edges: Vec<SnapshotCallEdge>,
+    pub(crate) call_graph_corrections: crate::core::view_index::CallGraphCorrections,
     pub(crate) go_semantic_functions: Vec<GoSemanticFunctionFact>,
     pub(crate) go_semantic_params: Vec<GoSemanticParamFact>,
     pub(crate) go_semantic_fields: Vec<GoSemanticFieldFact>,
@@ -694,6 +697,9 @@ pub(crate) fn write_snapshot_to_writer_with_plan<W: Write>(
     if selection.routes && !db.go_semantic_route_serves().is_empty() {
         active_sections.push(SEC_GO_SEM_ROUTE_SERVES);
     }
+    if selection.call_graph && !db.call_graph_corrections().is_empty() {
+        active_sections.push(SEC_CALL_GRAPH_CORRECTIONS);
+    }
 
     let encoded_sections: Vec<(u8, Vec<u8>)> = active_sections
         .into_par_iter()
@@ -817,6 +823,7 @@ fn encode_section(
             let edges = db.call_graph_index().to_snapshot_edges(db);
             fast_to_vec_with_capacity(&edges, edges.len() * 48)
         }
+        SEC_CALL_GRAPH_CORRECTIONS => fast_to_vec_with_capacity(db.call_graph_corrections(), 4096),
         SEC_GO_SEM_FUNCTIONS => fast_to_vec_with_capacity(
             db.go_semantic_functions(),
             db.go_semantic_functions().len() * 64,
@@ -987,6 +994,7 @@ pub(crate) fn decode_snapshot_bytes_with_jobs<F: FnOnce(&SnapshotHeader) -> usiz
         JsxAttributes(Vec<JsxAttributeFact>),
         Coverage(Vec<CoverageFact>),
         CallGraph(Vec<SnapshotCallEdge>),
+        CallGraphCorrections(crate::core::view_index::CallGraphCorrections),
         GoSemFunctions(Vec<GoSemanticFunctionFact>),
         GoSemParams(Vec<GoSemanticParamFact>),
         GoSemFields(Vec<GoSemanticFieldFact>),
@@ -1061,6 +1069,9 @@ pub(crate) fn decode_snapshot_bytes_with_jobs<F: FnOnce(&SnapshotHeader) -> usiz
                         }
                         SEC_COVERAGE => DecodedSection::Coverage(fast_from_slice(slice)?),
                         SEC_CALL_GRAPH => DecodedSection::CallGraph(fast_from_slice(slice)?),
+                        SEC_CALL_GRAPH_CORRECTIONS => {
+                            DecodedSection::CallGraphCorrections(fast_from_slice(slice)?)
+                        }
                         SEC_GO_SEM_FUNCTIONS => {
                             DecodedSection::GoSemFunctions(fast_from_slice(slice)?)
                         }
@@ -1140,6 +1151,7 @@ pub(crate) fn decode_snapshot_bytes_with_jobs<F: FnOnce(&SnapshotHeader) -> usiz
             DecodedSection::JsxAttributes(v) => data.jsx_attributes = v,
             DecodedSection::Coverage(v) => data.coverage = v,
             DecodedSection::CallGraph(v) => data.call_graph_edges = v,
+            DecodedSection::CallGraphCorrections(v) => data.call_graph_corrections = v,
             DecodedSection::GoSemFunctions(v) => data.go_semantic_functions = v,
             DecodedSection::GoSemParams(v) => data.go_semantic_params = v,
             DecodedSection::GoSemFields(v) => data.go_semantic_fields = v,
@@ -2303,7 +2315,7 @@ mod snapshot_encode_tests {
         let digest = crate::bin_codec::fast_hash_128_hex(b"snapshot-wire-format", &bytes);
         assert_eq!(
             (SNAPSHOT_PROTOCOL_VERSION, digest.as_str()),
-            (4, "e05344ff44abeaaced9aa60fead94b97"),
+            (5, "8a2a9dc88d14019aa98e9a597667f8d4"),
             "the snapshot wire format changed; bump SNAPSHOT_PROTOCOL_VERSION and update this pin"
         );
     }

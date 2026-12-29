@@ -284,6 +284,7 @@ pub fn unresolved_call_reason_label(reason: UnresolvedCallReason) -> &'static st
         UnresolvedCallReason::Inflow(inflow) => inflow.label(),
         UnresolvedCallReason::UnknownCallee => "unknown_callee",
         UnresolvedCallReason::Unknown => "unknown",
+        UnresolvedCallReason::Corrected => "changed_by_a_correction",
     }
 }
 

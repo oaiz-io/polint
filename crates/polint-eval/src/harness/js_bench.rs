@@ -38,13 +38,6 @@
 //! With `POLINT_JS_BENCH_PACKAGE_GRAPH=1` each tree's package graph is written
 //! beside its dump as `<output>.package-graph.json`: the tree is taken as one
 //! package, rooted at the tree. The report compresses it and records its size.
-//!
-//! With `POLINT_JS_BENCH_CORRECTIONS=1` a manifest line may name a recording
-//! of the tree's package and the driver that ran it, as
-//! `<tree>\t<output.json>\t<recording>\t<driver>`. The recorded edges are
-//! loaded as corrections to the tree's package graph and applied after the
-//! export; what became of each is written as `<output>.corrections.json`. The
-//! dump itself and the package graph are unchanged by it.
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -66,26 +59,7 @@ const CAPS_ENV: &str = "POLINT_JS_BENCH_CAPS";
 const CENSUS_ENV: &str = "POLINT_JS_BENCH_CENSUS";
 const SOLVER_INPUT_ENV: &str = "POLINT_JS_BENCH_SOLVER_INPUT";
 const PACKAGE_GRAPH_ENV: &str = "POLINT_JS_BENCH_PACKAGE_GRAPH";
-const CORRECTIONS_ENV: &str = "POLINT_JS_BENCH_CORRECTIONS";
 const SCHEMA: &str = "polint-js-bench-facts-3";
-const CORRECTIONS_SCHEMA: &str = "polint-js-bench-corrections-1";
-
-/// One manifest line: a tree, where its dump goes, and optionally a recording
-/// of the tree's package with the driver that ran it.
-#[derive(Debug, PartialEq, Eq)]
-struct ManifestEntry {
-    tree: PathBuf,
-    out: PathBuf,
-    recording: Option<(PathBuf, String)>,
-}
-
-/// A recording whose edges are applied to the tree's package graph, and
-/// where the outcome is written.
-struct Recording<'a> {
-    calls: &'a Path,
-    driver: &'a str,
-    out: &'a Path,
-}
 
 /// Analyses `tree` with the named capabilities and returns its normalized dump.
 fn dump_tree(
@@ -94,7 +68,6 @@ fn dump_tree(
     with_census: bool,
     solver_input: Option<&Path>,
     package_graph: Option<&Path>,
-    recording: Option<&Recording<'_>>,
 ) -> anyhow::Result<Document> {
     let loaded = crate::cli::load_config_for_check(tree, &[])?;
     let config_digest = crate::cache::keys::config_hash(&loaded);
@@ -109,7 +82,7 @@ fn dump_tree(
         plan: &plan,
         parallel: true,
     };
-    let (db, diagnostics, ts_package_capture) = if package_graph.is_some() || recording.is_some() {
+    let (db, diagnostics, ts_package_capture) = if package_graph.is_some() {
         let pkg = crate::analysis_kernel::AnalysisKernel::run_for_package_graph(kernel_input)?;
         (pkg.output.db, pkg.output.diagnostics, pkg.ts_capture)
     } else {
@@ -142,7 +115,7 @@ fn dump_tree(
             &crate::ts::points_to::TsPointsToInputs::from_db(&db),
         )?;
     }
-    if package_graph.is_some() || recording.is_some() {
+    if let Some(path) = package_graph {
         let capture = ts_package_capture
             .ok_or_else(|| anyhow::anyhow!("package graph capture missing from kernel output"))?;
         let resolver_conditions =
@@ -156,93 +129,11 @@ fn dump_tree(
         let graph = crate::ts::points_to::package_graph::export_with_entry(
             &db, capture, tree, None, entry,
         )?;
-        if let Some(path) = package_graph {
-            let mut text = serde_json::to_string(&graph)?;
-            text.push('\n');
-            std::fs::write(path, text)?;
-        }
-        if let Some(recording) = recording {
-            let mut text = serde_json::to_string_pretty(&corrections_document(&graph, recording)?)?;
-            text.push('\n');
-            std::fs::write(recording.out, text)?;
-        }
+        let mut text = serde_json::to_string(&graph)?;
+        text.push('\n');
+        std::fs::write(path, text)?;
     }
     Ok(document)
-}
-
-/// The recorded edges of `recording` applied to `graph` as corrections.
-///
-/// Each correction is named by the bench's span keys: its call site as
-/// `path@start..end` in the file, its target by the function's span. The
-/// added edges are listed with the graph's node numbers as `apply` returns
-/// them.
-fn corrections_document(
-    graph: &crate::ts::points_to::package_graph::TsPackageGraph,
-    recording: &Recording<'_>,
-) -> anyhow::Result<Value> {
-    use crate::analysis_neutral::package_graph::corrections::{
-        Anchor, Op, RECORDING_MAX_BYTES, apply, observed_corrections, recording_id,
-    };
-    let calls =
-        crate::repo_fs::read_file_to_string_with_limit(recording.calls, RECORDING_MAX_BYTES)?;
-    let run = recording_id(recording.calls)?;
-    let loaded = observed_corrections(graph, &calls, &run, recording.driver)?;
-    let (corrected, report) = apply(graph, &loaded.corrections);
-    let function_by_identity: BTreeMap<_, _> = graph
-        .functions
-        .iter()
-        .map(|entry| (&entry.identity, entry))
-        .collect();
-    let site_by_identity: BTreeMap<_, _> = graph
-        .callsites
-        .iter()
-        .map(|entry| ((entry.caller, &entry.identity), entry))
-        .collect();
-    let pairs = |indices: &[usize]| -> Vec<Value> {
-        let mut rows: Vec<Value> = indices
-            .iter()
-            .filter_map(|&index| {
-                let correction = &loaded.corrections[index];
-                let (Anchor::CallSite { function, site }, Op::AddEdge { target }) =
-                    (&correction.anchor, &correction.op)
-                else {
-                    return None;
-                };
-                let caller_entry = function_by_identity.get(function)?;
-                let site_entry = site_by_identity.get(&(caller_entry.node, site))?;
-                let target_entry = function_by_identity.get(target)?;
-                Some(json!({
-                    "site": format!(
-                        "{}@{}..{}",
-                        caller_entry.identity.path, site_entry.start, site_entry.end
-                    ),
-                    "target": format!(
-                        "{}@{}..{}",
-                        target_entry.identity.path, target_entry.start, target_entry.end
-                    ),
-                }))
-            })
-            .collect();
-        rows.sort_by_key(Value::to_string);
-        rows
-    };
-    let unanchored =
-        sorted(loaded.unanchored.iter().map(
-            |(site, callee, reason)| json!({"site": site, "callee": callee, "reason": reason}),
-        ));
-    Ok(json!({
-        "schema": CORRECTIONS_SCHEMA,
-        "run": run,
-        "driver": recording.driver,
-        "corrections": loaded.corrections.len(),
-        "applied": pairs(&report.applied),
-        "derived": pairs(&report.derived),
-        "stale": pairs(&report.stale),
-        "not_applied": report.not_applied,
-        "other_package": report.other_package,
-        "unanchored": unanchored,
-        "edges": corrected.corrections,
-    }))
 }
 
 /// Per analysed JS/TS file: the function-like nodes and call expressions Oxc
@@ -870,27 +761,17 @@ fn write_document(document: &Document, path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn manifest_entries(manifest: &str) -> Vec<ManifestEntry> {
+/// The tree and the output path of every manifest line.
+fn manifest_entries(manifest: &str) -> Vec<(PathBuf, PathBuf)> {
     manifest
         .lines()
         .filter(|line| !line.trim().is_empty())
-        .map(
-            |line| match line.split('\t').collect::<Vec<_>>().as_slice() {
-                [tree, out] => ManifestEntry {
-                    tree: PathBuf::from(tree),
-                    out: PathBuf::from(out),
-                    recording: None,
-                },
-                [tree, out, calls, driver] => ManifestEntry {
-                    tree: PathBuf::from(tree),
-                    out: PathBuf::from(out),
-                    recording: Some((PathBuf::from(calls), (*driver).to_string())),
-                },
-                _ => panic!(
-                    "manifest line `{line}` is not `<tree>\\t<output>[\\t<recording>\\t<driver>]`"
-                ),
-            },
-        )
+        .map(|line| {
+            let (tree, out) = line
+                .split_once('\t')
+                .unwrap_or_else(|| panic!("manifest line `{line}` is not `<tree>\\t<output>`"));
+            (PathBuf::from(tree), PathBuf::from(out))
+        })
         .collect()
 }
 
@@ -926,34 +807,17 @@ mod tests {
             std::env::var_os(SOLVER_INPUT_ENV).is_some_and(|value| value == "1");
         let with_package_graph =
             std::env::var_os(PACKAGE_GRAPH_ENV).is_some_and(|value| value == "1");
-        let with_corrections = std::env::var_os(CORRECTIONS_ENV).is_some_and(|value| value == "1");
         let manifest = std::fs::read_to_string(&manifest).expect("read manifest");
-        for ManifestEntry {
-            tree,
-            out,
-            recording,
-        } in manifest_entries(&manifest)
-        {
+        for (tree, out) in manifest_entries(&manifest) {
             let solver_input = with_solver_input.then(|| out.with_extension("solver.json"));
             let package_graph =
                 with_package_graph.then(|| out.with_extension("package-graph.json"));
-            let corrections_out = out.with_extension("corrections.json");
-            let recording =
-                recording
-                    .as_ref()
-                    .filter(|_| with_corrections)
-                    .map(|(calls, driver)| Recording {
-                        calls,
-                        driver,
-                        out: &corrections_out,
-                    });
             let document = dump_tree(
                 &tree,
                 &capabilities,
                 with_census,
                 solver_input.as_deref(),
                 package_graph.as_deref(),
-                recording.as_ref(),
             )
             .unwrap_or_else(|error| panic!("analyse {}: {error:#}", tree.display()));
             write_document(&document, &out)
@@ -963,21 +827,11 @@ mod tests {
 
     #[test]
     fn manifest_lines_split_on_tabs_and_skip_blank_lines() {
-        let entries =
-            manifest_entries("/a\t/a.json\n\n/b c\t/b.json\t/b.calls.json\tdrivers/b.mjs\n");
         assert_eq!(
-            entries,
-            vec![
-                ManifestEntry {
-                    tree: PathBuf::from("/a"),
-                    out: PathBuf::from("/a.json"),
-                    recording: None,
-                },
-                ManifestEntry {
-                    tree: PathBuf::from("/b c"),
-                    out: PathBuf::from("/b.json"),
-                    recording: Some((PathBuf::from("/b.calls.json"), "drivers/b.mjs".to_string())),
-                },
+            manifest_entries("/a\t/a.json\n\n/b c\t/b.json\n"),
+            [
+                (PathBuf::from("/a"), PathBuf::from("/a.json")),
+                (PathBuf::from("/b c"), PathBuf::from("/b.json")),
             ]
         );
     }
@@ -1080,7 +934,7 @@ mod tests {
                     .replace('\\', "/");
                 let tree = scratch.path().join(&id);
                 copy_case(&case, &tree);
-                let document = dump_tree(&tree, &["syntax"], false, None, None, None)
+                let document = dump_tree(&tree, &["syntax"], false, None, None)
                     .unwrap_or_else(|error| panic!("analyse {id}: {error:#}"));
                 for function in document.rows("functions") {
                     let key = function["key"].as_str().expect("function key");

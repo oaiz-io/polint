@@ -1123,11 +1123,59 @@ impl AnalysisKernel {
     #[cfg(feature = "lang-typescript")]
     fn run_isolated_ts_package_db(
         loaded: &LoadedConfig,
+        db: AnalysisDb,
+        diagnostics: Vec<Diagnostic>,
+        ts_resolver_config: crate::ts::module_graph::TsResolverConfig,
+        parallel: bool,
+    ) -> anyhow::Result<IsolatedPackageBuildOutput> {
+        let (db, ts_capture, diagnostics) = Self::run_isolated_ts_providers(
+            loaded,
+            db,
+            diagnostics,
+            ts_resolver_config,
+            parallel,
+            "polint.semantic_graph",
+        )?;
+        let ts_capture = ts_capture.ok_or_else(|| {
+            anyhow::anyhow!("isolated package build missing TS value-flow capture")
+        })?;
+        Ok(IsolatedPackageBuildOutput {
+            db,
+            ts_capture,
+            diagnostics,
+        })
+    }
+
+    /// The functions and calls of an isolated TS/JS package, without solving
+    /// what the calls reach. Like a package-graph build it reads nothing of the
+    /// package but the given files and its manifest.
+    #[cfg(feature = "lang-typescript")]
+    pub(crate) fn run_for_isolated_ts_calls(
+        loaded: &LoadedConfig,
+        files: &[String],
+    ) -> anyhow::Result<AnalysisDb> {
+        let (db, diagnostics) = crate::fs::load_explicit_analysis_files(loaded, files, false)?;
+        let resolver = crate::ts::module_graph::TsResolverConfig::Conservative;
+        let last = "polint.calls";
+        let (db, _, _) =
+            Self::run_isolated_ts_providers(loaded, db, diagnostics, resolver, true, last)?;
+        Ok(db)
+    }
+
+    /// Runs the providers of an isolated package build up to and with `last`.
+    #[cfg(feature = "lang-typescript")]
+    fn run_isolated_ts_providers(
+        loaded: &LoadedConfig,
         mut db: AnalysisDb,
         mut diagnostics: Vec<Diagnostic>,
         ts_resolver_config: crate::ts::module_graph::TsResolverConfig,
         parallel: bool,
-    ) -> anyhow::Result<IsolatedPackageBuildOutput> {
+        last: &'static str,
+    ) -> anyhow::Result<(
+        AnalysisDb,
+        Option<crate::ts::semantic_graph_build::TsValueFlowProjectionCapture>,
+        Vec<Diagnostic>,
+    )> {
         let plan = AnalysisPlan::from_capability_names(&["call_graph"]);
         let cache = Cache::new("", false);
         let input = KernelInput {
@@ -1138,7 +1186,7 @@ impl AnalysisKernel {
             plan: &plan,
             parallel,
         };
-        let enabled_providers = provider::providers_enabled_for_isolated_ts_package_build();
+        let enabled_providers = provider::providers_enabled_for_isolated_ts_package_build(last);
         let input_snapshot = Some(Arc::new(
             incremental::input_snapshot_from_run_inputs_with_options(
                 loaded,
@@ -1172,26 +1220,14 @@ impl AnalysisKernel {
         let outcomes = provider_tracker
             .seal(&ValidationDowngrades::default())
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        let semantic_outcome = outcomes
-            .iter()
-            .find(|outcome| outcome.provider_id == "polint.semantic_graph");
+        let outcome = outcomes.iter().find(|outcome| outcome.provider_id == last);
         if !matches!(
-            semantic_outcome.map(|o| o.status),
+            outcome.map(|o| o.status),
             Some(ProviderOutcomeStatus::Succeeded)
         ) {
-            anyhow::bail!(
-                "isolated package build failed before semantic graph capture: {:?}",
-                semantic_outcome
-            );
+            anyhow::bail!("isolated package build failed before the end of {last}: {outcome:?}");
         }
-        let ts_capture = ts_package_capture.ok_or_else(|| {
-            anyhow::anyhow!("isolated package build missing TS value-flow capture")
-        })?;
-        Ok(IsolatedPackageBuildOutput {
-            db,
-            ts_capture,
-            diagnostics,
-        })
+        Ok((db, ts_package_capture, diagnostics))
     }
 
     /// Runs the kernel for a rule check or review, whose readers after the run

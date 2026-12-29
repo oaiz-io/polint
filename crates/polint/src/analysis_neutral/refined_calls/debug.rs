@@ -199,6 +199,8 @@ fn algorithm_label(algorithm: CallAlgorithm) -> &'static str {
         CallAlgorithm::FrameworkModel => "framework_model",
         CallAlgorithm::RepoModel => "repo_model",
         CallAlgorithm::Unsupported => "unsupported",
+        CallAlgorithm::Recorded => "recorded",
+        CallAlgorithm::Reviewed => "reviewed",
     }
 }
 
@@ -261,5 +263,6 @@ fn reason_label(reason: UnresolvedCallReason) -> &'static str {
         UnresolvedCallReason::Inflow(inflow) => inflow.label(),
         UnresolvedCallReason::UnknownCallee => "unknown_callee",
         UnresolvedCallReason::Unknown => "unknown",
+        UnresolvedCallReason::Corrected => "changed_by_a_correction",
     }
 }

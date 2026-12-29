@@ -16,7 +16,9 @@ use super::go_semantic_facts::{
     GoSemanticRouteServeFact,
 };
 use super::review::{ChangedFile, IndexedChangeset};
-use super::view_index::{CallGraphIndex, GoRelatedTestsIndex, GoTypesIndex, is_go_test_file_path};
+use super::view_index::{
+    CallGraphCorrections, CallGraphIndex, GoRelatedTestsIndex, GoTypesIndex, is_go_test_file_path,
+};
 use super::{
     BranchObligation, ComplexityMetricFact, CoverageFact, DefinitionFact, FileId, FileMetricFact,
     FunctionFact, FunctionId, FunctionMetricFact, GoTypeDeclFact, ImportFact, ImportId,
@@ -102,6 +104,7 @@ pub struct AnalysisDb {
     jsx_attributes: Vec<JsxAttributeFact>,
     coverage: Vec<CoverageFact>,
     call_graph_edges: Vec<SnapshotCallEdge>,
+    call_graph_corrections: CallGraphCorrections,
     go_semantic_functions: Vec<GoSemanticFunctionFact>,
     go_semantic_params: Vec<GoSemanticParamFact>,
     go_semantic_fields: Vec<GoSemanticFieldFact>,
@@ -160,6 +163,7 @@ impl AnalysisDb {
             jsx_attributes: Vec::new(),
             coverage: Vec::new(),
             call_graph_edges: Vec::new(),
+            call_graph_corrections: CallGraphCorrections::default(),
             go_semantic_functions: Vec::new(),
             go_semantic_params: Vec::new(),
             go_semantic_fields: Vec::new(),
@@ -212,6 +216,7 @@ impl AnalysisDb {
             jsx_attributes: data.jsx_attributes,
             coverage: data.coverage,
             call_graph_edges: data.call_graph_edges,
+            call_graph_corrections: data.call_graph_corrections,
             go_semantic_functions: data.go_semantic_functions,
             go_semantic_params: data.go_semantic_params,
             go_semantic_fields: data.go_semantic_fields,
@@ -780,6 +785,10 @@ impl AnalysisDb {
 
     pub(crate) fn snapshot_call_graph_edges(&self) -> &[SnapshotCallEdge] {
         &self.call_graph_edges
+    }
+
+    pub(crate) fn call_graph_corrections(&self) -> &CallGraphCorrections {
+        &self.call_graph_corrections
     }
 
     pub(crate) fn call_graph_index(&self) -> &CallGraphIndex {

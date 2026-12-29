@@ -138,7 +138,10 @@ use super::lang::Language;
 use super::metadata::*;
 use super::review::{ChangedFile, IndexedChangeset, ReviewChangeset};
 use super::span::Span;
-use super::view_index::{CallGraphIndex, GoRelatedTestsIndex, GoTypesIndex, is_go_test_file_path};
+use super::view_index::{
+    CallGraphCorrections, CallGraphIndex, CorrectedCalls, GoRelatedTestsIndex, GoTypesIndex,
+    is_go_test_file_path,
+};
 use super::{
     CALLS_PROVIDER_ID, CFG_PROVIDER_ID, CYCLOMATIC_COMPLEXITY_METRIC_NAME, ENTRYPOINTS_PROVIDER_ID,
     FUNCTION_SIZE_METRIC_NAME, GO_SYNTAX_PROVIDER_ID, METRICS_PROVIDER_ID,
@@ -181,6 +184,7 @@ struct FactViewIndexes {
     jsx_attributes_by_file: OnceLock<DenseFileIndex>,
     go_types_by_file: OnceLock<DenseFileIndex>,
     call_graph: OnceLock<CallGraphIndex>,
+    call_graph_corrections: OnceLock<CallGraphCorrections>,
     go_types: OnceLock<GoTypesIndex>,
     #[cfg(feature = "lang-typescript")]
     ts_flow_program: OnceLock<Arc<crate::ts::flow::TsFlowProgram>>,
@@ -220,6 +224,8 @@ pub struct AnalysisDb {
     deferred_metric_metadata: bool,
     /// The TypeScript data-flow models, when the run's plan reads data flow.
     ts_flow_models: Option<Arc<crate::flow_models::FlowModels>>,
+    corrected_calls: Option<Arc<CorrectedCalls>>,
+    corrections_report: Option<Arc<crate::corrections::Report>>,
     defer_syntax_metadata: bool,
     /// Whether deep in-memory derived providers skip recording per-fact
     /// [`FactMeta`] rows (only set on rule checks when metadata validation,
@@ -253,6 +259,8 @@ impl Clone for AnalysisDb {
             deferred_syntax_metadata: self.deferred_syntax_metadata.clone(),
             deferred_metric_metadata: self.deferred_metric_metadata,
             ts_flow_models: self.ts_flow_models.clone(),
+            corrected_calls: self.corrected_calls.clone(),
+            corrections_report: self.corrections_report.clone(),
             defer_syntax_metadata: self.defer_syntax_metadata,
             skip_deep_fact_metadata: self.skip_deep_fact_metadata,
             skip_in_memory_digests: self.skip_in_memory_digests,
@@ -392,6 +400,8 @@ impl Default for AnalysisDb {
             changeset: None,
             deferred_syntax_metadata: Vec::new(),
             ts_flow_models: None,
+            corrected_calls: None,
+            corrections_report: None,
             deferred_metric_metadata: false,
             defer_syntax_metadata: false,
             skip_deep_fact_metadata: false,
@@ -760,6 +770,33 @@ impl AnalysisDb {
         self.fact_view_indexes()
             .call_graph
             .get_or_init(|| CallGraphIndex::build(self))
+    }
+
+    /// How the call-graph view differs from the engine's own answer, built on
+    /// first use.
+    pub(crate) fn call_graph_corrections(&self) -> &CallGraphCorrections {
+        self.fact_view_indexes()
+            .call_graph_corrections
+            .get_or_init(|| CallGraphCorrections::build(self))
+    }
+
+    /// The calls corrections changed, or `None` when no correction applied.
+    pub(crate) fn corrected_calls(&self) -> Option<&CorrectedCalls> {
+        self.corrected_calls.as_deref()
+    }
+
+    pub(crate) fn set_corrected_calls(&mut self, calls: CorrectedCalls) {
+        self.corrected_calls = Some(Arc::new(calls));
+        self.invalidate_fact_view_indexes();
+    }
+
+    /// What became of the repository's corrections, when it has any.
+    pub(crate) fn corrections_report(&self) -> Option<&crate::corrections::Report> {
+        self.corrections_report.as_deref()
+    }
+
+    pub(crate) fn set_corrections_report(&mut self, report: crate::corrections::Report) {
+        self.corrections_report = Some(Arc::new(report));
     }
 
     /// The Go type view's index, built on first use.
@@ -1383,6 +1420,7 @@ impl AnalysisDb {
             &valid_symbols,
         )?;
         *self.refined_call_store_mut() = store;
+        self.corrected_calls = None;
         self.refresh_refined_call_metadata();
         Ok(())
     }

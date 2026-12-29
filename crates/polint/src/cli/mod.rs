@@ -188,6 +188,8 @@ enum Command {
     Baseline(BaselineArgs),
     /// Inspect, prune, or clean polint caches.
     Cache(CacheArgs),
+    /// Correct the call graph of installed packages with recorded runs and reviews.
+    Corrections(CorrectionsArgs),
     /// Inspect polint configuration and repo-local rule manifests.
     Inspect(InspectArgs),
     /// List or sample supported public fact views.
@@ -433,6 +435,44 @@ struct CacheCleanArgs {
     /// Cache category to clean. Defaults to all.
     #[arg(long, value_enum, default_value_t = CacheCategoryArg::All)]
     category: CacheCategoryArg,
+}
+
+#[derive(Debug, Args)]
+struct CorrectionsArgs {
+    #[command(subcommand)]
+    command: CorrectionsCommand,
+}
+
+#[derive(Debug, Subcommand, Clone)]
+enum CorrectionsCommand {
+    /// Write a corrections file for one installed package.
+    Create(CorrectionsCreateArgs),
+    /// Say which corrections apply, which the engine already found and which are out of date.
+    Status(CorrectionsStatusArgs),
+}
+
+#[derive(Debug, Args, Clone)]
+#[command(group = clap::ArgGroup::new("maker").required(true))]
+struct CorrectionsCreateArgs {
+    /// Directory of the installed package, such as `node_modules/yaml`.
+    package: PathBuf,
+    /// JavaScript module that uses the package. It runs in a Docker container without network,
+    /// and the calls the package makes are recorded.
+    #[arg(long, value_name = "FILE", group = "maker")]
+    driver: Option<PathBuf>,
+    /// JSON list of reviewed edges, with calls and functions by position. No package code runs.
+    #[arg(long, value_name = "FILE", group = "maker")]
+    verdicts: Option<PathBuf>,
+    /// Overwrite an existing corrections file for this version.
+    #[arg(long)]
+    force: bool,
+}
+
+#[derive(Debug, Args, Clone)]
+struct CorrectionsStatusArgs {
+    /// Output format.
+    #[arg(long, value_enum, default_value_t = CacheStatusFormatArg::Human)]
+    format: CacheStatusFormatArg,
 }
 
 #[derive(Debug, Subcommand, Clone)]
@@ -688,6 +728,7 @@ pub(crate) fn run() -> Result<u8> {
         }
         Command::Baseline(args) => baseline(std::env::current_dir()?, &args),
         Command::Cache(args) => cache_command(std::env::current_dir()?, &args),
+        Command::Corrections(args) => corrections(&std::env::current_dir()?, &args),
         Command::Inspect(args) => inspect(std::env::current_dir()?, &args),
         Command::Facts(args) => facts(std::env::current_dir()?, &args),
         Command::Unknowns(args) => unknowns(std::env::current_dir()?, &args),
@@ -2332,6 +2373,58 @@ func handler(path string) {
 	readFile(path)
 }
 "#;
+
+fn corrections(root: &Path, args: &CorrectionsArgs) -> Result<u8> {
+    match &args.command {
+        CorrectionsCommand::Create(args) => create_corrections(root, args),
+        CorrectionsCommand::Status(args) => corrections_status(root, args),
+    }
+}
+
+#[cfg(feature = "lang-typescript")]
+fn create_corrections(root: &Path, args: &CorrectionsCreateArgs) -> Result<u8> {
+    use crate::corrections::create::{CreateError, from_recording, from_verdicts};
+    let created = match (&args.driver, &args.verdicts) {
+        (Some(driver), _) => from_recording(root, &args.package, driver, args.force),
+        (None, Some(verdicts)) => from_verdicts(root, &args.package, verdicts, args.force),
+        (None, None) => anyhow::bail!("give --driver or --verdicts"),
+    };
+    match created {
+        Ok(said) => {
+            print!("{said}");
+            Ok(0)
+        }
+        Err(CreateError::Refused(reason)) => anyhow::bail!(reason),
+        Err(CreateError::Failed(reason)) => {
+            eprintln!("polint: {reason}");
+            Ok(1)
+        }
+    }
+}
+
+#[cfg(not(feature = "lang-typescript"))]
+fn create_corrections(_: &Path, _: &CorrectionsCreateArgs) -> Result<u8> {
+    anyhow::bail!("this polint is built without TypeScript and JavaScript support");
+}
+
+fn corrections_status(root: &Path, args: &CorrectionsStatusArgs) -> Result<u8> {
+    let capabilities = ["call_graph"];
+    let analysis = analyze_for_agent_json(root, &[], false, &capabilities)?;
+    let none = crate::corrections::Report::default();
+    let report = analysis.db.corrections_report().unwrap_or(&none);
+    match args.format {
+        CacheStatusFormatArg::Human => print!("{}", report.human()),
+        CacheStatusFormatArg::Json => println!("{}", report.json()?),
+    }
+    let failures = analysis.pipeline_failures(&capabilities);
+    for failure in &failures {
+        eprintln!(
+            "polint: the analysis did not run: {}",
+            failure.reason.as_deref().unwrap_or(&failure.status)
+        );
+    }
+    Ok(u8::from(report.has_problem() || !failures.is_empty()))
+}
 
 fn baseline(root: PathBuf, args: &BaselineArgs) -> Result<u8> {
     match &args.command {

@@ -34,7 +34,7 @@
 // on behalf of that site. Calls whose stack reaches no in-tree frame (driver
 // calls, promise reactions, timers) are entries, not edges.
 
-import { SourceMap, createRequire, registerHooks, stripTypeScriptTypes } from "node:module";
+import { SourceMap, createRequire, isBuiltin, registerHooks, stripTypeScriptTypes } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import fs from "node:fs";
 import path from "node:path";
@@ -232,6 +232,11 @@ function driverContext(specifier, context) {
 if (!VITEST) registerHooks({
   resolve(specifier, original, nextResolve) {
     const context = driverContext(specifier, original);
+    if (context !== original && original.conditions?.includes("require") && !isBuiltin(specifier)) {
+      // Node resolves a `require` from the real parent, whatever a hook passes on.
+      const url = pathToFileURL(createRequire(context.parentURL).resolve(specifier)).href;
+      return { url, shortCircuit: true };
+    }
     try {
       return nextResolve(specifier, context);
     } catch (error) {
