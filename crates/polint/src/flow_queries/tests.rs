@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use rayon::prelude::*;
 
+use crate::analysis_kernel::package_graphs::take_package_graph_run_stats_for_test;
 use crate::analysis_kernel::{AnalysisKernel, KernelInput};
 use crate::analysis_neutral::AnalysisHost;
 use crate::analysis_neutral::taint::ir::{FlowFunction, FlowProgram, Pos};
@@ -443,6 +444,48 @@ fn stored_package_graphs_lose_no_flow_in_silence() {
             "{has_client} {stored}"
         );
         assert_eq!(answers[0], answers[1], "{has_client} {stored}");
+    }
+}
+
+/// Only a program that imports a library whose calls get such names is analysed as a
+/// whole for them, also when only a package of it does. Any other uses the stored
+/// graphs of its packages.
+#[test]
+fn only_a_program_with_flow_names_leaves_out_its_stored_graphs() {
+    let app = "import { notes } from \"notes\";
+export async function go() { const found = await notes(); location.href = found.data.site; }
+go();\n";
+    let with_client = "import { createClient } from \"@oaiz/sdk\";
+const client = createClient({});
+export function notes() { return client.from(\"t\").select(\"a\").single(); }\n";
+    let without = "export async function notes() { return { data: { site: \"/x\" } }; }\n";
+    let manifest = r#"{"name":"notes","version":"1.0.0","type":"module","exports":"./index.js"}"#;
+    for (package, whole, expected) in [
+        (with_client, true, "conservative, open"),
+        (without, false, "none, open"),
+    ] {
+        let config =
+            "[languages.ts]\npackage_graphs = true\nentries = [\"app.ts\"]\nloader = \"node\"\n";
+        let files = [
+            (".polint.toml", config),
+            ("app.ts", app),
+            ("node_modules/notes/package.json", manifest),
+            ("node_modules/notes/index.js", package),
+        ];
+        let files = files.map(|(path, text)| (path.to_string(), text.to_string()));
+        for plan in [&["dataflow"][..], &["dataflow", "call_graph"]] {
+            let root = tempfile::tempdir().expect("a directory");
+            let cache = Cache::new(root.path().join("cache"), true);
+            let _ = take_package_graph_run_stats_for_test();
+            let db = analyze_with(root.path(), &files, &cache, plan);
+            let built = take_package_graph_run_stats_for_test().builds > 0;
+            let stores = !whole && plan.contains(&"call_graph");
+            assert_eq!(built, stores, "{package}");
+            let spec = FlowSpec::new().source(FlowSource::model("oaiz_read"));
+            let spec = spec.sink(FlowSink::model("navigation"));
+            let answer = summary(&crate::flow_queries::flows(&db, &spec));
+            assert_eq!(answer, expected, "{package}");
+        }
     }
 }
 

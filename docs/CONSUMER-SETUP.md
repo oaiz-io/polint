@@ -318,7 +318,8 @@ loader = "node"
   files. Even when `package_graphs = true`, checks that do not request
   `CallGraph<'_>` perform no package-graph lookup, compression, or stitch and do
   not create the store directory. The same holds for a check with a rule that asks for
-  flows (`DataFlow<'_>`): it analyses the selected files as one program.
+  flows (`DataFlow<'_>`) where a selected file imports React, React Router or
+  `@oaiz/sdk`: it analyses the selected files as one program.
 - **Closed package trust boundary.** Per-package graph builds never read
   `.polint.toml`, `.polint/models`, `.polint/extensions`, or start language
   sidecars inside dependency packages. Consumer-level config and repo-local

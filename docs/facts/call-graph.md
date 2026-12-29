@@ -404,9 +404,10 @@ loader = "node"
 - Loose files directly under `node_modules/` (not inside a package directory)
   and workspace-excluded files are skipped before traversal and reported via
   `polint/scope`.
-- When a rule of the same check asks for flows (`DataFlow<'_>`), the selected files are
-  analysed as one program and no stored graph is read: it does not have the names of
-  library calls flows need. The edges are the same.
+- When a rule of the same check asks for flows (`DataFlow<'_>`) and a selected file
+  imports React, React Router or `@oaiz/sdk`, the files are analysed as one program and
+  no stored graph is read: it does not have the names of library calls flows need. The
+  edges are the same.
 - Stored graphs live in the private per-user platform cache directory (or
   `$POLINT_CACHE_DIR/package-graphs/v1`) and are verified on every read; see
   [the consumer setup guide](../CONSUMER-SETUP.md) for cache trust, override,

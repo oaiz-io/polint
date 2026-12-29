@@ -144,6 +144,21 @@ pub(crate) fn embedded() -> Option<&'static Platform> {
     MODEL.get_or_init(|| parse(SOURCE).ok()).as_ref()
 }
 
+/// Whether one of the modules a program imports has rows only the data flow reads.
+/// Without one no call gets a name from them.
+pub(crate) fn names_calls_for_flows<'a>(mut modules: impl Iterator<Item = &'a str>) -> bool {
+    let app = embedded().and_then(|platform| platform.app.as_ref());
+    let factories = app.into_iter().flat_map(|app| &app.factories);
+    let callbacks = app.into_iter().flat_map(|app| &app.callbacks);
+    let names = factories.filter(|row| row.flow).map(|row| &row.names);
+    let names = names.chain(callbacks.filter(|row| row.flow).map(|row| &row.names));
+    let named: BTreeSet<&str> = names
+        .flatten()
+        .filter_map(|name| Some(name.split_once('#')?.0))
+        .collect();
+    modules.any(|module| named.contains(module))
+}
+
 fn valid_value(value: &str, calls: usize) -> bool {
     let mut parts = value.split('.');
     let root = parts.next().unwrap_or_default();
