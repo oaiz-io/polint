@@ -182,8 +182,7 @@ pub(crate) fn describe_program(
     has_node: impl Fn(usize, FlowSpan) -> bool,
     request_target: impl Fn(usize, u32) -> Option<usize>,
 ) -> Vec<Described> {
-    let mut solve = Solve::new(files, substitutions);
-    solve.flow_names = flow_names;
+    let mut solve = Solve::new(files, substitutions, flow_names);
     solve.seed(&has_node, &request_target);
     solve.run();
     solve.resolve(has_node, request_target)
@@ -196,7 +195,7 @@ pub(crate) fn find_factory_reaching(
     has_node: impl Fn(usize, FlowSpan) -> bool,
     request_target: impl Fn(usize, u32) -> Option<usize>,
 ) -> Vec<Reaching> {
-    let mut solve = Solve::new(files, &[]);
+    let mut solve = Solve::new(files, &[], false);
     solve.seed(&has_node, &request_target);
     let factories = solve.factory_tokens();
     if factories.is_empty() {
@@ -222,8 +221,7 @@ pub(crate) fn describe_or_copy<T>(
     request_target: impl Fn(usize, u32) -> Option<usize>,
     copy: impl FnOnce(Vec<Reaching>) -> Option<T>,
 ) -> Result<Vec<Described>, T> {
-    let mut solve = Solve::new(files, &[]);
-    solve.flow_names = flow_names;
+    let mut solve = Solve::new(files, &[], flow_names);
     solve.seed(&has_node, &request_target);
     let factories = solve.factory_tokens();
     if !factories.is_empty() {
@@ -911,10 +909,14 @@ struct Solve<'a> {
 }
 
 impl<'a> Solve<'a> {
-    fn new(files: &'a [&'a TsValueFlows], substitutions: &'a [Substitutions]) -> Self {
+    fn new(
+        files: &'a [&'a TsValueFlows],
+        substitutions: &'a [Substitutions],
+        flow_names: bool,
+    ) -> Self {
         let mut solve = Self {
             files,
-            flow_names: false,
+            flow_names,
             substitutions,
             functions: HashMap::new(),
             tokens: Vec::new(),
@@ -5914,7 +5916,7 @@ fold({});",
                     vec!["{}"; n].join(",")
                 ));
                 let files = [&flows];
-                let mut solve = Solve::new(&files, &[]);
+                let mut solve = Solve::new(&files, &[], false);
                 solve.seed(|_, _| true, |_, _| None);
                 solve.run();
                 let sizes = copied_sizes(&solve);
@@ -5947,7 +5949,7 @@ fold({});",
                 "function merge(a, b) {{ Object.assign(a, b); }}\n{uses}"
             ));
             let files = [&flows];
-            let mut solve = Solve::new(&files, &[]);
+            let mut solve = Solve::new(&files, &[], false);
             solve.seed(|_, _| true, |_, _| None);
             solve.run();
             flows
@@ -5978,7 +5980,7 @@ export function read(key) {{
                 objects.join(", ")
             ));
             let files = [&flows];
-            let mut solve = Solve::new(&files, &[]);
+            let mut solve = Solve::new(&files, &[], false);
             solve.seed(|_, _| true, |_, _| None);
             solve.run();
             solve.settle_and_bound_calls();
@@ -6012,7 +6014,7 @@ export function read(key) {{
         let copies: String = (0..n).map(|i| each.replace('@', &i.to_string())).collect();
         let flows = lowered(format!("{once}\n{copies}"));
         let files = [&flows];
-        let mut solve = Solve::new(&files, &[]);
+        let mut solve = Solve::new(&files, &[], false);
         solve.seed(|_, _| true, |_, _| None);
         solve.run();
         let projections = solve.settle_and_bound_calls();

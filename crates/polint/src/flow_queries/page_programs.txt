@@ -228,6 +228,30 @@ export function A(){const [to,setTo]=useState("/x"); const [name,setName]=useSta
 function useTo(){const [to,setTo]=useState(""); return {to,go:()=>setTo(page())};} export function A(){const {to,go}=useTo(); return <><button onClick={go}/><a href={to}/></>;}
 === state, by an update a function makes for each call | flow | conservative, open
 function add(end:string){return (old:string)=>old+end;} export function A(){const [to,setTo]=useState("/x"); const last=add("/y"); return <><button onClick={()=>{setTo(add(page())); setTo(last);}}/><a href={to}/></>;}
+=== state beside a handler that is bound | flow | conservative
+function run(id:any){} export function B({id}:any){return <button onClick={run.bind(null,id)}/>;} export function A(){const [to,setTo]=useState(""); return <><button onClick={()=>setTo(page())}/><a href={to}/></>;}
+=== state beside a maker of functions that gets a list | flow | conservative
+const both=[1,2] as const; function make(a:number,b:number){return (x:number)=>x*a;} const twice=make(...both); export function A(){const [to,setTo]=useState(""); return <><button onClick={()=>setTo(page())}/><a href={to}/></>;}
+=== query beside a handler that is bound | no flow | none, open
+function run(id:any){} export function B({id}:any){return <button onClick={run.bind(null,id)}/>;} export async function A(){page(); const {data}=await client.from("t").select("a").eq("a",1); open(data[0].a);}
+=== read: query beside a handler that is bound | flow | conservative, open
+function run(id:any){} export function B({id}:any){return <button onClick={run.bind(null,id)}/>;} export async function A(){page(); const {data}=await client.from("t").select("a").eq("a",1); open(data[0].a);}
+=== state with a first value beside a handler that is bound | flow | conservative
+function run(id:any){} export function B({id}:any){return <button onClick={run.bind(null,id)}/>;} export function A(){const [to]=useState(()=>page()); return <a href={to}/>;}
+=== state with a first value beside a call with a list | flow | conservative
+const both=[1,2] as const; function make(a:number,b:number){return a+b;} export const three=make(...both); export function A(){const [to]=useState(()=>page()); return <a href={to}/>;}
+=== outside store beside a handler that is bound | flow | conservative
+function run(id:any){} export function B({id}:any){return <button onClick={run.bind(null,id)}/>;} export function A(){const to=useSyncExternalStore((f)=>()=>{},()=>page()); return <a href={to}/>;}
+=== outside store beside a call with a list | flow | conservative
+const both=[1,2] as const; function make(a:number,b:number){return a+b;} export const three=make(...both); export function A(){const to=useSyncExternalStore((f)=>()=>{},()=>page()); return <a href={to}/>;}
+=== action beside a handler that is bound | flow | conservative
+function run(id:any){} export function B({id}:any){return <button onClick={run.bind(null,id)}/>;} export function A(){const [to]=useActionState(()=>page(),""); return <a href={to}/>;}
+=== action beside a call with a list | flow | conservative
+const both=[1,2] as const; function make(a:number,b:number){return a+b;} export const three=make(...both); export function A(){const [to]=useActionState(()=>page(),""); return <a href={to}/>;}
+=== read: query beside a call with a list | flow | conservative, open
+const both=[1,2] as const; function make(a:number,b:number){return a+b;} export const three=make(...both); export async function A(){page(); const {data}=await client.from("t").select("a").eq("a",1); open(data[0].a);}
+=== state beside a call with a list | flow | conservative
+const both=[1,2] as const; function make(a:number,b:number){return a+b;} export const three=make(...both); export function A(){const [to,setTo]=useState(""); return <><button onClick={()=>setTo(page())}/><a href={to}/></>;}
 === state: its function in a spread | no flow | none, open
 function Text(p:any){return <input {...p}/>;} export function A(){const [to,setTo]=useState<any>(""); page(); return <><Text onChange={setTo}/><a href={to?.target?.value}/></>;}
 === state: its function in the rest of the attributes | no flow | none, open
@@ -262,6 +286,8 @@ export function A(){const [to,setTo]=useState<any>(""); return <><button onClick
 export function A(){const [to,setTo]=useState<any>(""); return <><button onClick={()=>Reflect.apply(setTo,null,[page()])}/><a href={to}/></>;}
 === state: its function calls with other arguments | flow | none, open
 export function A(){const [to,setTo]=useState<any>(""); return <><button onClick={()=>setTo.call(null,page())}/><a href={to}/></>;}
+=== state: starts with what is not known | no flow | none, open
+export function A(){const [to]=useState(()=>outside.first); page(); return <a href={to}/>;}
 === state: set with what a call gives | no flow | none, open
 declare function load():any; export function A(){const [to,setTo]=useState<any>(""); page(); return <><button onClick={()=>setTo(load())}/><a href={to}/></>;}
 === state: called in a handler | no flow | none

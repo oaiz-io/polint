@@ -7,6 +7,7 @@ use rayon::prelude::*;
 use crate::analysis_kernel::package_graphs::take_package_graph_run_stats_for_test;
 use crate::analysis_kernel::{AnalysisKernel, KernelInput};
 use crate::analysis_neutral::AnalysisHost;
+use crate::analysis_neutral::semantic_graph::store::SemanticGraphOutput;
 use crate::analysis_neutral::taint::ir::{FlowFunction, FlowProgram, Pos};
 use crate::analysis_neutral::taint::models::Place;
 use crate::analysis_neutral::taint::solver::{self, SinkSpec, SourceSpec};
@@ -303,6 +304,35 @@ fn a_hook_is_certain_by_its_name_and_only_possible_by_its_kind() {
             assert_eq!(summary(&answer), expected, "{hook}");
         }
     }
+}
+
+/// A name can be missing for any reason. What is found or open with it is not called
+/// complete without it.
+#[test]
+fn nothing_is_lost_in_silence_when_the_library_names_are_missing() {
+    let silent: Vec<&str> = programs(PAGE_PROGRAMS, "app.tsx", PAGE_HEAD)
+        .par_iter()
+        .filter(|program| program.answer != "none")
+        .filter(|program| {
+            !["read: ", "typed: "]
+                .iter()
+                .any(|it| program.name.starts_with(it))
+        })
+        .filter(|program| {
+            let root = tempfile::tempdir().expect("a directory");
+            let mut db = analyze(root.path(), &program.files);
+            db.replace_semantic_graph_facts(SemanticGraphOutput::empty())
+                .expect("no graph");
+            assert!(db.library_calls().is_empty());
+            let spec = FlowSpec::new().source(FlowSource::model("page_url"));
+            let spec = PAGE_SINKS
+                .into_iter()
+                .fold(spec, |spec, kind| spec.sink(FlowSink::model(kind)));
+            summary(&crate::flow_queries::flows(&db, &spec)) == "none"
+        })
+        .map(|program| program.name)
+        .collect();
+    assert!(silent.is_empty(), "{}", silent.join("\n"));
 }
 
 /// A rule that reads the call graph gets the same answer whether or not another rule

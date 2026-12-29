@@ -2764,8 +2764,12 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         let stmt = self.out.stmts.len() as u32 - 1;
         self.states.extend(self.site.map(|call| (call, stmt)));
         let first = args.get(1).copied().unwrap_or(NOTHING);
-        if callbacks.is_empty() || !self.is_function(first) {
+        if !self.is_function(first) {
             self.put(state, vec![Step::Deref, value], first);
+        } else if callbacks.is_empty() {
+            // It is not known what the function gives.
+            let given = self.outside();
+            self.put(state, vec![Step::Deref, value], given);
         }
         for callback in callbacks {
             let first = self.slot();
