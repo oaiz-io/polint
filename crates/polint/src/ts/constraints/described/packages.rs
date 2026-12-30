@@ -19,6 +19,9 @@ pub(super) enum Boundary {
     Global(Rc<str>),
 }
 
+/// The method a computed name calls, for the rows that list it.
+const ANY_METHOD: &str = "[key]";
+
 fn valid_part(name: &str) -> bool {
     !name.is_empty()
         && !name.contains("..")
@@ -63,7 +66,10 @@ impl Boundary {
     }
 
     fn member(&self, field: &str, app: &App, flow: bool) -> Option<Self> {
-        let name = field.strip_prefix("exact:").filter(|p| valid_part(p))?;
+        let name = match (self, field) {
+            (Self::Client(..), super::super::CALLEE_ELEMENTS) => ANY_METHOD,
+            _ => field.strip_prefix("exact:").filter(|p| valid_part(p))?,
+        };
         // Dots in quoted exports belong to a single segment. A literal
         // percent sign is outside valid_part, so this escape is injective.
         let escaped;

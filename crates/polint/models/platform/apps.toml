@@ -146,7 +146,9 @@ methods = [
 ]
 
 # The same client where only its written type is known. Its filters have a propagator. What
-# goes into another method can come out of it.
+# goes into another method can come out of it. `[key]` is a method with a computed name:
+# the row of the filters has one, and `select` and a method the library adds later can be
+# behind it too. So its argument is not in the rows, but the answer says that it can be.
 [[app.factories]]
 flow = true
 names = ["@oaiz/sdk#OaizClient.database"]
@@ -175,12 +177,13 @@ names = [
     "@oaiz/sdk#OaizFilterBuilder.not", "@oaiz/sdk#OaizFilterBuilder.or",
     "@oaiz/sdk#OaizFilterBuilder.order", "@oaiz/sdk#OaizFilterBuilder.limit",
     "@oaiz/sdk#OaizFilterBuilder.range", "@oaiz/sdk#OaizFilterBuilder.single",
+    "@oaiz/sdk#OaizFilterBuilder.[key]",
 ]
 types = ["@oaiz/sdk#OaizFilterBuilder", "@oaiz/sdk#OaizFilters"]
 result = "@oaiz/sdk#OaizFilterBuilder"
 methods = [
     "select", "eq", "neq", "gt", "gte", "lt", "lte", "like", "ilike", "in", "is", "not",
-    "or", "order", "limit", "range", "single",
+    "or", "order", "limit", "range", "single", "[key]",
 ]
 
 # A pair: the state, and what sets it, to a value or to what a function makes of the

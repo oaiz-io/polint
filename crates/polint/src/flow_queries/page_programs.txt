@@ -489,3 +489,11 @@ import type { OaizClient } from "@oaiz/sdk"; export async function a(db:OaizClie
 import type { OaizClient } from "@oaiz/sdk"; export async function a(db:OaizClient){const {data}=await db.from("t").select("u").eq("id","1"); (data as any).link=page(); open((data as any).link);}
 === client: made in the program and given with its type | no flow | none, open
 import type { OaizClient } from "@oaiz/sdk"; async function read(db:OaizClient){const {data}=await db.from("t").select("u").eq("id",page()); return data as any;} export async function a(){open((await read(client as any)).link);}
+=== client: filter by a computed name | no flow | none, open
+import type { OaizClient } from "@oaiz/sdk"; type F={op:"eq"|"gt"; column:string; value:string}; function apply(request:any,filters:F[]){let r=request; for(const f of filters) r=r[f.op](f.column,f.value); return r;} export async function a(db:OaizClient){const {data}=await apply(db.from("t").select("u"),[{op:"eq",column:"id",value:page()}]).order("id"); open(data.link);}
+=== client: write by a computed name | flow | conservative, open
+import type { OaizClient } from "@oaiz/sdk"; export async function a(db:OaizClient,how:"insert"|"upsert"){const {data}=await (db.from("t") as any)[how]({link:page()}).select("*"); open(data.link);}
+=== client: computed name that is no filter | may flow | none, open
+import type { OaizClient } from "@oaiz/sdk"; export async function a(db:OaizClient,op:"select"|"later"){const {data}=await (db.from("t").select("u") as any)[op](page()); open(data.link);}
+=== client: computed name on an unknown object | may flow | conservative, open
+export function a(other:any,op:string){open(other[op]("id",page()));}

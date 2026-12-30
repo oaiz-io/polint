@@ -661,7 +661,9 @@ fn every_built_in_function_keeps_or_drops_the_value_as_its_model_says() {
     let mut keeps = Vec::new();
     let mut add =
         |target: &crate::analysis_neutral::taint::models::Target, given: bool, kept: bool| {
-            for name in &target.functions {
+            // A computed name can only be called on an object, as the page programs do.
+            let functions = target.functions.iter();
+            for name in functions.filter(|name| !name.ends_with(".[key]")) {
                 let at = lines.len();
                 let (import, callee) = written(name, at);
                 lines.push(format!(

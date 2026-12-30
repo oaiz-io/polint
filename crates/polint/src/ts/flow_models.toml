@@ -448,6 +448,7 @@ functions = [
     "@oaiz/sdk#OaizFilterBuilder.not", "@oaiz/sdk#OaizFilterBuilder.or",
     "@oaiz/sdk#OaizFilterBuilder.order", "@oaiz/sdk#OaizFilterBuilder.limit",
     "@oaiz/sdk#OaizFilterBuilder.range", "@oaiz/sdk#OaizFilterBuilder.single",
+    "@oaiz/sdk#OaizFilterBuilder.[key]",
 ]
 from = "receiver"
 to = "result"
