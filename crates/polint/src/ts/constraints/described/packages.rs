@@ -2,7 +2,7 @@
 //! Follow the solve's existing copy, argument, return and property links.
 //! These names never close a value or turn a possible call into an exact one.
 use super::*;
-use crate::ts::constraints::platform::{App, embedded};
+use crate::ts::constraints::platform::{App, embedded, object_of_method, object_of_type};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Boundary {
@@ -14,6 +14,8 @@ pub(super) enum Boundary {
     /// The last field of these two: only the data flow knows the name.
     Client(Rc<str>, usize, bool),
     Method(Rc<str>, bool),
+    /// An object of the program that has a library's object as this property.
+    Holder(Rc<str>, Rc<str>),
     Global(Rc<str>),
 }
 
@@ -41,6 +43,25 @@ impl Boundary {
         })
     }
 
+    /// What a value is by the type written for it, or for its property.
+    pub(super) fn typed(property: Option<&str>, ty: &str) -> Option<Self> {
+        if let Some(property) = property {
+            return Some(Self::Holder(property.into(), ty.into()));
+        }
+        Some(Self::Client(object_of_type(ty)?.into(), usize::MAX, true))
+    }
+
+    /// Whether the name comes from a type.
+    fn is_typed(&self) -> bool {
+        match self {
+            Self::Holder(..) => true,
+            Self::Client(name, ..) => {
+                object_of_method(&format!("{name}.")).is_some_and(|row| !row.types.is_empty())
+            }
+            _ => false,
+        }
+    }
+
     fn member(&self, field: &str, app: &App, flow: bool) -> Option<Self> {
         let name = field.strip_prefix("exact:").filter(|p| valid_part(p))?;
         // Dots in quoted exports belong to a single segment. A literal
@@ -53,6 +74,7 @@ impl Boundary {
             name
         };
         match self {
+            Self::Holder(property, ty) if property.as_ref() == name => Self::typed(None, ty),
             // CommonJS module.exports can itself be callable, unlike an
             // ESM namespace. Its named properties are package exports too.
             Self::Module(pkg) if name == "exports" => {
@@ -111,7 +133,10 @@ impl Boundary {
 
     /// Whether the call graph must not show the name, nor anything that comes from it.
     fn hidden(&self) -> bool {
-        matches!(self, Self::Client(_, _, true) | Self::Method(_, true))
+        matches!(
+            self,
+            Self::Client(_, _, true) | Self::Method(_, true) | Self::Holder(..)
+        )
     }
 }
 
@@ -258,6 +283,8 @@ impl Solve<'_> {
         if pending.is_empty() {
             return false;
         }
+        let typed = self.boundary.iter().any(|(_, value)| value.is_typed());
+        let unnamed = typed.then(|| self.unnamed(app));
         let universe = self.sets.len();
         let mut links = Vec::new();
         let mut writes = HashMap::<(Boundary, usize), Vec<usize>>::new();
@@ -314,6 +341,10 @@ impl Solve<'_> {
                 let FlowRow::Load { field, .. } = &self.files[load.file].rows[load.row] else {
                     continue;
                 };
+                // Another object there can have another method of that name.
+                if unnamed.as_ref().is_some_and(|it| it[node]) && value.is_typed() {
+                    continue;
+                }
                 if let Some(member) = value.member(field, app, self.flow_names) {
                     if !member.hidden() {
                         reads.push(((value.clone(), load.field), load.dst));
@@ -519,6 +550,79 @@ impl Solve<'_> {
             self.edge(src, dst);
         }
         self.edges.len() != before
+    }
+
+    /// The nodes that get what a load reads. The rows join what a computed name calls
+    /// with an unknown value, whatever object it is read from.
+    fn read_by<'b>(&'b self, load: &'b Load) -> &'b [usize] {
+        if load.field == self.callee_elements {
+            &self.successors[load.dst]
+        } else {
+            std::slice::from_ref(&load.dst)
+        }
+    }
+
+    /// The nodes that can hold an unknown value which no written type names. Another
+    /// object can be there than the types of the values beside it say.
+    fn unnamed(&self, app: &App) -> Vec<bool> {
+        let unknown = |node: usize| self.sets[node].contains(UNKNOWN);
+        let results = |node: usize| {
+            let results = self.calls_by_callee[node].iter().map(|call| call.result);
+            self.successors[node].iter().copied().chain(results)
+        };
+        let mut given = vec![false; self.sets.len()];
+        let mut joined = HashSet::<usize>::new();
+        for node in 0..self.sets.len() {
+            let loads = &self.loads_by_base[node];
+            let computed = loads.iter().filter(|it| it.field == self.callee_elements);
+            joined.extend(computed.flat_map(|load| self.read_by(load)));
+            if unknown(node) {
+                let read = loads.iter().flat_map(|load| self.read_by(load)).copied();
+                results(node).chain(read).for_each(|dst| given[dst] = true);
+            }
+        }
+        // Code outside the program calls a function with any value.
+        let called = self.outside_inputs.iter().copied().filter(|node| {
+            let var = self.vars[*node].map(|(_, var)| var);
+            matches!(
+                var,
+                Some(FlowVar::Param(..) | FlowVar::Rest(_) | FlowVar::This(_))
+            )
+        });
+        let first = (0..self.sets.len()).filter(|node| !given[*node]);
+        let mut work: Vec<usize> = first.chain(called).collect();
+        let mut typed = HashMap::<usize, Vec<&Boundary>>::new();
+        for (node, value) in self.boundary.iter().filter(|(_, value)| value.is_typed()) {
+            typed.entry(*node).or_default().push(value);
+        }
+        let mut seen = vec![false; self.sets.len()];
+        // Every read of an unknown value also reads the instances outside code can make
+        // of the program's classes. What is read from is followed itself.
+        self.outside_fields
+            .values()
+            .for_each(|node| seen[*node] = true);
+        while let Some(node) = work.pop() {
+            if !unknown(node) || std::mem::replace(&mut seen[node], true) {
+                continue;
+            }
+            // The type says what its own properties are, and nothing of the others.
+            let types = typed.get(&node).map(Vec::as_slice).unwrap_or_default();
+            let named = |load: &&Load| {
+                let row = &self.files[load.file].rows[load.row];
+                let FlowRow::Load { field, .. } = row else {
+                    return false;
+                };
+                types.iter().any(|ty| ty.member(field, app, true).is_some())
+            };
+            let loads = self.loads_by_base[node].iter();
+            let others = loads.filter(|load| !named(load));
+            work.extend(others.flat_map(|load| self.read_by(load)));
+            if types.is_empty() {
+                work.extend(results(node).filter(|dst| !joined.contains(dst)));
+            }
+        }
+        typed.keys().for_each(|node| seen[*node] = false);
+        seen
     }
 
     /// Apply reads a positional argument from a list. A list without

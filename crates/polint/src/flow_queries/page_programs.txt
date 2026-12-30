@@ -428,3 +428,64 @@ export function a(){(window.location as any).custom=page(); const at=window.loca
 export function a(next:string){window.location.href="/x#"+next; const at=window.location; open(at.hash);}
 === address of the page is written and read by a function | may flow | conservative, open
 const at=()=>window.location; export function a(next:string){at().hash=next; open(at().hash);}
+=== client: filter of a parameter | no flow | none, open
+import type { OaizClient } from "@oaiz/sdk"; export async function a(db:OaizClient){const {data}=await db.from("t").select("u").eq("id",page()); open((data as any).link);}
+=== client: filter of a property of the program's own type | no flow | none, open
+import { createContext, useContext } from "react"; import type { OaizClient } from "@oaiz/sdk"; type Data={db:OaizClient; member:string}; const Ctx=createContext<Data|null>(null);
+function useData():Data{const d=useContext(Ctx); if(d===null) throw new Error("x"); return d;} export async function a(){const {db}=useData(); const {data}=await db.from("t").select("u").eq("id",page()); open((data as any).link);}
+=== client: filter of a property of an interface | no flow | none, open
+import type { OaizClient } from "@oaiz/sdk"; interface Data{db:OaizClient} export async function a(all:Data & {on:boolean}){const {data}=await all.db.from("t").select("u").order("n").eq("id",page()); open((data as any).link);}
+=== client: filter beside a class of the program | no flow | none, open
+import type { OaizClient } from "@oaiz/sdk"; export class Refused extends Error{code:string; constructor(error:any){super(error.message); this.code=error.code;}} export async function a(db:OaizClient){const {data,error}=await db.from("t").select("u").eq("id",page()); if(error) throw new Refused(error); open((data as any).link);}
+=== client: filter that is used with then | no flow | none, open
+import type { OaizClient } from "@oaiz/sdk"; export function a(db:OaizClient){db.from("t").select("u").eq("id",page()).then((r:any)=>open(r.data.link));}
+=== client: written row comes back | flow | conservative, open
+import type { OaizClient } from "@oaiz/sdk"; export async function a(db:OaizClient){const {data}=await db.from("t").insert({link:page()} as any).select("*").single(); open((data as any).link);}
+=== client: changed row comes back after a filter | flow | conservative, open
+import type { OaizClient } from "@oaiz/sdk"; export async function a(db:OaizClient){const {data}=await db.from("t").update({link:page()} as any).eq("id","1").select("*").single(); open((data as any).link);}
+=== client: database function | flow | conservative, open
+import type { OaizClient } from "@oaiz/sdk"; export async function a(db:OaizClient){const {data}=await db.rpc("f",{link:page()} as any); open((data as any).link);}
+=== client: columns that are read | may flow | conservative, open
+import type { OaizClient } from "@oaiz/sdk"; export async function a(db:OaizClient){const {data}=await db.from("t").select(page()); open((data as any).link);}
+=== client: or an object of the program by its type | may flow | conservative, open
+import type { OaizClient } from "@oaiz/sdk"; type Mine={from(t:string):any}; export async function a(db:OaizClient|Mine){const r=await db.from("t").select("u").eq("id",page()); open((r as any).link);}
+=== client: or an unknown object | may flow | conservative, open
+import type { OaizClient } from "@oaiz/sdk"; export async function a(db:OaizClient,own:any){const q=own ?? db.from("t").select("u"); const r=await q.eq("id",page()); open(r.link);}
+=== client: or an unknown object, two filters later | may flow | conservative, open
+import type { OaizClient } from "@oaiz/sdk"; export async function a(db:OaizClient,own:any){let q=db.from("t").select("u"); if(own) q=own.from("t"); const r=await q.eq("a",1).gt("b",2).eq("id",page()); open((r as any).link);}
+=== client: or an object of the program | flow | conservative, open
+import type { OaizClient } from "@oaiz/sdk"; class Own{eq(c:string,v:string){return {link:v};}} export async function a(db:OaizClient,on:boolean){const q:any=on ? new Own() : db.from("t").select("u"); const r=await q.eq("id",page()); open(r.link);}
+=== client: the program's own type of that name | may flow | conservative, open
+type OaizClient={from(t:string):any}; export function a(db:OaizClient){open(db.from("t").select("u").eq("id",page()));}
+=== client: type of that name in a function | may flow | conservative, open
+import type { OaizClient } from "@oaiz/sdk"; export function a<OaizClient extends {from(t:string):any}>(db:OaizClient){open(db.from("t").select("u").eq("id",page()));}
+=== client: type of that name from another module | may flow | conservative, open
+import type { OaizClient } from "other-store"; export function a(db:OaizClient){open((db as any).from("t").select("u").eq("id",page()));}
+=== client: same methods, type not known | may flow | conservative, open
+export function a(){open(outside.from("t").select("u").eq("id",page()));}
+=== client: own object given for the type | flow | conservative
+import type { OaizClient } from "@oaiz/sdk"; const own:any={from:()=>own,select:()=>own,eq:(c:string,v:string)=>({link:v})}; async function read(db:OaizClient){return (await db.from("t").select("u").eq("id",page())) as any;} export async function a(){open((await read(own)).link);}
+=== client: own object with the type written for it | flow | conservative
+import type { OaizClient } from "@oaiz/sdk"; const own:any={from:()=>own,select:()=>own,eq:(c:string,v:string)=>({link:v})}; const db:OaizClient=own as unknown as OaizClient; export async function a(){const r:any=await db.from("t").select("u").eq("id",page()); open(r.link);}
+=== client: own class that implements the type | flow | conservative, open
+import type { OaizClient } from "@oaiz/sdk"; class Fake implements OaizClient{from(t:string):any{return this;} select(c:string):any{return this;} eq(c:string,v:string):any{return {link:v};}} export async function read(db:OaizClient){return (await db.from("t").select("u").eq("id",page())) as any;} export async function a(){open((await read(new Fake() as any)).link);}
+=== client: own class that extends the class | flow | conservative, open
+import { OaizClient } from "@oaiz/sdk"; class Fake extends OaizClient{from(t:string):any{return this;} select(c:string):any{return this;} eq(c:string,v:string):any{return {link:v};}} export async function read(db:OaizClient){return (await db.from("t").select("u").eq("id",page())) as any;} export async function a(){open((await read(new Fake() as any)).link);}
+=== client: own object that comes by a way that is not followed | flow | none, open
+import type { OaizClient } from "@oaiz/sdk"; const own:any={from:()=>own,select:()=>own,eq:(c:string,v:string)=>({link:v})}; outside.keep(own); export async function a(){const db:OaizClient=outside.take(); const r:any=await db.from("t").select("u").eq("id",page()); open(r.link);}
+=== client: wrapper with a type of its own | may flow | conservative, open
+import type { OaizClient } from "@oaiz/sdk"; type Wrap<T>={db:T; eq(c:string,v:string):any}; export async function a(all:Wrap<OaizClient>){open((await all.eq("id",page())).link);}
+=== client: in a wrapper of any type | may flow | conservative, open
+import type { OaizClient } from "@oaiz/sdk"; type Wrap<T>={db:T}; export async function a(all:Wrap<OaizClient>){const r:any=await all.db.from("t").select("u").eq("id",page()); open(r.link);}
+=== client: own method beside those of the client | may flow | conservative, open
+import type { OaizClient } from "@oaiz/sdk"; type Mine=OaizClient & {find:any}; export async function a(db:Mine){const r=await db.find("id",page()); open(r.link);}
+=== client: what a filter compares with is used | flow | exact, open
+import type { OaizClient } from "@oaiz/sdk"; export async function a(db:OaizClient){const id=page(); const {data}=await db.from("t").select("u").eq("id",id); if(data) open(id);}
+=== client: list a filter is given is used | flow | conservative, open
+import type { OaizClient } from "@oaiz/sdk"; export async function a(db:OaizClient){const ids=[page()]; await db.from("t").select("u").in("id",ids); open(ids[0]);}
+=== client: argument of a filter writes a variable | flow | conservative, open
+import type { OaizClient } from "@oaiz/sdk"; export async function a(db:OaizClient){let to="/x"; const v=()=>{to=page(); return to;}; await db.from("t").select("u").eq("id",v()); open(to);}
+=== client: rows that are written later | flow | conservative, open
+import type { OaizClient } from "@oaiz/sdk"; export async function a(db:OaizClient){const {data}=await db.from("t").select("u").eq("id","1"); (data as any).link=page(); open((data as any).link);}
+=== client: made in the program and given with its type | no flow | none, open
+import type { OaizClient } from "@oaiz/sdk"; async function read(db:OaizClient){const {data}=await db.from("t").select("u").eq("id",page()); return data as any;} export async function a(){open((await read(client as any)).link);}

@@ -145,6 +145,44 @@ methods = [
     "like", "ilike", "in", "is", "not", "or", "order", "limit", "range", "single",
 ]
 
+# The same client where only its written type is known. Its filters have a propagator. What
+# goes into another method can come out of it.
+[[app.factories]]
+flow = true
+names = ["@oaiz/sdk#OaizClient.database"]
+types = ["@oaiz/sdk#OaizClient", "@oaiz/sdk#OaizAppClient"]
+result = "@oaiz/sdk#OaizClient"
+methods = ["from", "database"]
+
+[[app.factories]]
+flow = true
+names = ["@oaiz/sdk#OaizClient.from"]
+types = ["@oaiz/sdk#OaizQueryBuilder"]
+result = "@oaiz/sdk#OaizQueryBuilder"
+methods = ["select", "insert", "upsert", "update", "delete"]
+
+[[app.factories]]
+flow = true
+names = [
+    "@oaiz/sdk#OaizQueryBuilder.select", "@oaiz/sdk#OaizQueryBuilder.insert",
+    "@oaiz/sdk#OaizQueryBuilder.upsert", "@oaiz/sdk#OaizQueryBuilder.update",
+    "@oaiz/sdk#OaizQueryBuilder.delete", "@oaiz/sdk#OaizFilterBuilder.select",
+    "@oaiz/sdk#OaizFilterBuilder.eq", "@oaiz/sdk#OaizFilterBuilder.neq",
+    "@oaiz/sdk#OaizFilterBuilder.gt", "@oaiz/sdk#OaizFilterBuilder.gte",
+    "@oaiz/sdk#OaizFilterBuilder.lt", "@oaiz/sdk#OaizFilterBuilder.lte",
+    "@oaiz/sdk#OaizFilterBuilder.like", "@oaiz/sdk#OaizFilterBuilder.ilike",
+    "@oaiz/sdk#OaizFilterBuilder.in", "@oaiz/sdk#OaizFilterBuilder.is",
+    "@oaiz/sdk#OaizFilterBuilder.not", "@oaiz/sdk#OaizFilterBuilder.or",
+    "@oaiz/sdk#OaizFilterBuilder.order", "@oaiz/sdk#OaizFilterBuilder.limit",
+    "@oaiz/sdk#OaizFilterBuilder.range", "@oaiz/sdk#OaizFilterBuilder.single",
+]
+types = ["@oaiz/sdk#OaizFilterBuilder", "@oaiz/sdk#OaizFilters"]
+result = "@oaiz/sdk#OaizFilterBuilder"
+methods = [
+    "select", "eq", "neq", "gt", "gte", "lt", "lte", "like", "ilike", "in", "is", "not",
+    "or", "order", "limit", "range", "single",
+]
+
 # A pair: the state, and what sets it, to a value or to what a function makes of the
 # state before.
 [[app.factories]]

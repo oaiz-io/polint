@@ -426,6 +426,9 @@ pub(crate) struct TsValueFlows {
     pub(crate) lowered: bool,
     pub(crate) requests: Vec<FlowRequest>,
     pub(crate) globals: Vec<(FlowVar, Box<str>)>,
+    /// The values whose written type is an object of a library, or has one as the
+    /// property of this name, with the type as `module#Name`.
+    pub(crate) typed: Vec<(FlowVar, Option<Box<str>>, Box<str>)>,
     pub(crate) esm: bool,
     pub(crate) rows: Vec<FlowRow>,
     pub(crate) calls: Vec<FlowCall>,
@@ -538,6 +541,9 @@ impl TsValueFlows {
         }
         for &(var, _) in &self.globals {
             check_var(var, "global")?;
+        }
+        for &(var, ..) in &self.typed {
+            check_var(var, "typed")?;
         }
         for row in &self.rows {
             match row {

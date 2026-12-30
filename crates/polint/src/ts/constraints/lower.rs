@@ -14,6 +14,7 @@ mod ordered;
 mod platform;
 mod required;
 mod wrappers;
+mod written;
 
 /// The arguments an implicit derived constructor hands to its parent one to
 /// one; any past them reach the parent through its rest array.
@@ -756,6 +757,7 @@ impl Lowerer<'_> {
                 return;
             };
             let mut value = FlowVar::Param(span, position);
+            self.typed(value, param.type_annotation.as_deref());
             if let Some(initializer) = &param.initializer {
                 let default = self.expression(initializer);
                 value = self.join(value, default);
@@ -855,6 +857,7 @@ impl Lowerer<'_> {
             },
         });
         self.suspended_return(span, function.r#async || function.generator);
+        self.typed(FlowVar::Return(span), function.return_type.as_deref());
         self.bind_params(span, &function.params);
         self.require(&function.params, &body.statements);
         self.body_statements(&body.statements);
@@ -918,6 +921,7 @@ impl Lowerer<'_> {
             returned_field: arrow.r#async.then_some("$fulfilled"),
         });
         self.suspended_return(span, arrow.r#async);
+        self.typed(FlowVar::Return(span), arrow.return_type.as_deref());
         self.bind_params(span, &arrow.params);
         self.require(&arrow.params, &arrow.body.statements);
         if arrow.expression {
@@ -1565,6 +1569,11 @@ impl Lowerer<'_> {
                 self.sink(value);
             }
             self.bind(&declarator.id, value);
+            if let BindingPattern::BindingIdentifier(id) = &declarator.id
+                && let Some(local) = self.binding_local(id.symbol_id.get())
+            {
+                self.typed(local, declarator.type_annotation.as_deref());
+            }
             if let BindingPattern::BindingIdentifier(id) = &declarator.id
                 && let Some(symbol) = id.symbol_id.get()
                 && (declarator.init.is_some() || declaration.kind != VariableDeclarationKind::Var)

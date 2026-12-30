@@ -877,6 +877,8 @@ struct Targets {
     open: bool,
     /// It only says that it did not resolve every function.
     unresolved: bool,
+    /// The callees are methods of an object only a written type says something of.
+    typed: bool,
 }
 
 /// One body being translated.
@@ -2463,7 +2465,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 || external
                     .as_ref()
                     .is_some_and(|external| !is_process_value_method(&external.name)),
-            by_name: unknown,
+            by_name: unknown || targets.typed,
             guessed,
             translated,
             implied: false,
@@ -2646,6 +2648,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 targets.callees.push(callee);
             }
         }
+        let mut typed = Vec::new();
         for call in self
             .lowering
             .library
@@ -2660,11 +2663,20 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 continue;
             }
             let callee = Callee::External(name);
-            if !targets.callees.contains(&callee) {
+            if is_typed_method(&callee) {
+                typed.push(callee);
+            } else if !targets.callees.contains(&callee) {
                 targets.callees.push(callee);
             }
         }
         targets.exact &= targets.callees.len() == 1;
+        // A type is what the program claims. It counts where nothing else says what is
+        // called, and never for certain.
+        if targets.callees.is_empty() && !typed.is_empty() {
+            targets.typed = true;
+            targets.callees = typed;
+            targets.exact = false;
+        }
         targets
     }
 
@@ -3054,16 +3066,15 @@ fn is_operation(
 /// Whether a callee is a method of an object a library gives, whose name was found by
 /// following that object.
 fn is_client_method(callee: &Callee) -> bool {
+    matches!(callee, Callee::External(name) if platform::object_of_method(name).is_some())
+}
+
+/// Whether only the type written for an object says that the callee is its method.
+fn is_typed_method(callee: &Callee) -> bool {
     let Callee::External(name) = callee else {
         return false;
     };
-    let app = platform::embedded().and_then(|platform| platform.app.as_ref());
-    app.is_some_and(|app| {
-        app.factories.iter().any(|factory| {
-            let method = name.strip_prefix(&factory.result);
-            method.is_some_and(|method| method.starts_with('.'))
-        })
-    })
+    platform::object_of_method(name).is_some_and(|row| !row.types.is_empty())
 }
 
 /// Whether a platform method's result can be, or hold, a part of an argument.

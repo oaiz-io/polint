@@ -440,6 +440,14 @@ functions = [
     "@oaiz/sdk#query.is", "@oaiz/sdk#query.not", "@oaiz/sdk#query.or",
     "@oaiz/sdk#query.order", "@oaiz/sdk#query.limit", "@oaiz/sdk#query.range",
     "@oaiz/sdk#query.single",
+    "@oaiz/sdk#OaizFilterBuilder.eq", "@oaiz/sdk#OaizFilterBuilder.neq",
+    "@oaiz/sdk#OaizFilterBuilder.gt", "@oaiz/sdk#OaizFilterBuilder.gte",
+    "@oaiz/sdk#OaizFilterBuilder.lt", "@oaiz/sdk#OaizFilterBuilder.lte",
+    "@oaiz/sdk#OaizFilterBuilder.like", "@oaiz/sdk#OaizFilterBuilder.ilike",
+    "@oaiz/sdk#OaizFilterBuilder.in", "@oaiz/sdk#OaizFilterBuilder.is",
+    "@oaiz/sdk#OaizFilterBuilder.not", "@oaiz/sdk#OaizFilterBuilder.or",
+    "@oaiz/sdk#OaizFilterBuilder.order", "@oaiz/sdk#OaizFilterBuilder.limit",
+    "@oaiz/sdk#OaizFilterBuilder.range", "@oaiz/sdk#OaizFilterBuilder.single",
 ]
 from = "receiver"
 to = "result"
