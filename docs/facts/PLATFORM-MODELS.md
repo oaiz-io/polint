@@ -43,7 +43,11 @@ same-named user functions.
 
 `models/platform/apps.toml` has the same kind of data for application libraries, under
 `[app]`. `[[app.factories]]` lists the calls (`names`) whose result has methods that go
-by the name in `result`; without `methods` the result is a function of that name.
+by the name in `result`; without `methods` the result is a function of that name. With
+`types` a value also goes by that name when one of these types is written for it. Only the
+data flow reads types, and only as a claim: where the call graph names what is called, or
+the value can be another object too, the type says nothing. The method `[key]` stands for a
+call with a computed name.
 `[[app.callbacks]]` lists the calls that run a function: `param` is the argument that is
 the function, or with `paths` the object that has it. `value` says what the function
 gets and what the call gives back, in the vocabulary of `[[methods]]`, and may store
