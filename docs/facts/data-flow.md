@@ -708,7 +708,7 @@ How many warnings that leaves, read one by one:
 | | Warnings | Right | Wrong | Unclear |
 |---|---|---|---|---|
 | Five small test apps, the kinds alone | 14 | 10 | 4 | 0 |
-| The same, this rule without a helper named | 1 | 0 | 1 | 0 |
+| The same, this rule without a helper named | 3 | 0 | 3 | 0 |
 | One large test app, the kinds alone | 200 | 166 | 33 | 1 |
 | The same, this rule with one helper named | 112 | 97 | 14 | 1 |
 | The same, this rule with 20 helpers named | 88 | 78 | 9 | 1 |
