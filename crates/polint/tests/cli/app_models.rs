@@ -8637,7 +8637,6 @@ export function Note() {
   };
   return <p onClick={read}>
     <Link to={noteHref(id!)}>Note</Link>
-    <a href={`#${id}`}>Top</a>
     <a href={`/notes/${id}/parts`} title="x">Parts</a>
     <a href={URL.createObjectURL(new Blob([id!]))}>File</a>
   </p>;
@@ -8664,6 +8663,10 @@ export function hidden(path: string) {
   window.open("/start".replace("/start", part()));
   window.open(`/start`.replace("/start", part()));
   window.open(`/${part()}`);
+  (document as any).querySelector(`#row-${path}`).href = part();
+  window.open(`/wait`)!.location.href = part();
+  location.href = `/start`
+    .replace("/start", part());
   const here = window.location;
   here.href = part();
 }
@@ -8693,13 +8696,17 @@ export function hidden(path: string) {
     assert_eq!(
         lines,
         [
+            "(document as any).querySelector(`#row-${path}`).href = part();",
+            r#"<a href={`/notes/${id}/parts`} title="x">Parts</a>"#,
             r##"document.querySelector<HTMLAnchorElement>("#back")!.href = part();"##,
             "here.href = part();",
+            "location.href = `/start`",
             "return <button onClick={() => navigate(next)}>Go on</button>;",
             r#"window.open("/home" === path ? part() : "/");"#,
             r#"window.open("/start".replace("/start", part()));"#,
             "window.open(`/${part()}`);",
             r#"window.open(`/start`.replace("/start", part()));"#,
+            "window.open(`/wait`)!.location.href = part();",
             "window.open(address);"
         ]
     );

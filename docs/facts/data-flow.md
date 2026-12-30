@@ -529,9 +529,8 @@ no tracked value leaves the program. Test a rule on a flow you know.
 - A class has the static properties of the class it extends. One the child
   replaces still counts, as a possible flow.
 - What is written to the location of the page by a name that is not followed (a parameter,
-  one of two) is `LeavesProgram`. One case is neither followed nor reported when the page's
-  own address is written to it: a location that is a property of an object
-  (`at.page.search = x`).
+  one of two, a property of an object, a state) is `LeavesProgram`. A location that is put
+  into a state opens the answer also where nothing is written to it.
 - `x.prototype.constructor` is a value of unknown origin. `x[key]` is not seen to be
   the class when the key is `"constructor"`, unless the program also reads a
   property by that name.
@@ -670,32 +669,6 @@ fn is_history(written: &str) -> bool {
     ["history.pushState(", "history.replaceState("].iter().any(|it| written.starts_with(it))
 }
 
-/// Whether the whole value is one template with a fixed beginning: `to={`/notes/${id}`}`,
-/// `navigate(`/notes/${id}`)`, `location.href = `#${id}`;`.
-fn begins_fixed(written: &str) -> bool {
-    let mut parts = written.splitn(3, '`');
-    let (Some(place), Some(text), Some(after)) = (parts.next(), parts.next(), parts.next()) else {
-        return false;
-    };
-    let name = |place: &str| place.chars().all(|it| it.is_alphanumeric() || "._-$".contains(it));
-    let ends = match (place.strip_suffix("={"), place.strip_suffix('('), place.strip_suffix(" = ")) {
-        (Some(place), ..) => name(place) && after.starts_with('}'),
-        (_, Some(place), _) => name(place) && after.starts_with([')', ',']),
-        (.., Some(place)) => name(place) && matches!(after.trim_end(), "" | ";"),
-        _ => false,
-    };
-    // A template inside of the template ends the text too early.
-    let whole = text.matches('{').count() == text.matches('}').count();
-    let mut text = text.chars();
-    let fixed = match (text.next(), text.next()) {
-        (Some('?' | '#'), _) => true,
-        // `//` and `/\` begin another site.
-        (Some('/'), Some(next)) => next.is_ascii_alphanumeric(),
-        _ => false,
-    };
-    ends && whole && fixed
-}
-
 #[polint::rule(id = "local/page-address", description = "The address of the page decides where a link or a navigation goes", severity = "warning")]
 pub(crate) fn page_address(ctx: &mut RuleCtx<'_>, flow: DataFlow<'_>, files: SourceFiles<'_>) -> RuleResult {
     let mut spec = FlowSpec::new()
@@ -712,8 +685,7 @@ pub(crate) fn page_address(ctx: &mut RuleCtx<'_>, flow: DataFlow<'_>, files: Sou
         let line = file.and_then(|file| file.source.lines().nth(found.sink.line as usize - 1));
         let written = line.unwrap_or_default().chars();
         let written: String = written.skip(found.sink.column as usize - 1).collect();
-        let first = found.sink_argument == Some(0);
-        if !is_history(&written) && !(first && begins_fixed(&written)) {
+        if !is_history(&written) {
             let message = "the address of the page decides where this goes";
             ctx.report(found.diagnostic(ctx.rule_id(), message));
         }
@@ -751,9 +723,8 @@ of the 88 are return addresses, which only a check keeps on the site.
   reported too. That is a place to read.
 - Writes to `history` are left out: the page can only write an address of its own site
   there, and most write its own address back. To see them, take `is_history` out.
-- Beside those it leaves out only a value that is one template with a fixed beginning, as
-  in ``to={`/notes/${id}`}``. Every other value is reported, also `"/notes/" + id`: use a
-  template or a named helper.
+- Every other place is reported, also a link that is built in place, as in
+  ``to={`/notes/${id}`}``: put it into a named helper, or accept the warning.
 - Only the site is read from a location that went through a state, a ref, a prop or a field
   (`at.host`): that can be reported too, because the parts are not told apart there.
 - A function that adds filters to a query and is exported (`export function narrow(query:
