@@ -1975,3 +1975,32 @@ fn the_site_of_the_page_is_found_by_its_name() {
         assert_eq!(summary(&ask(&files, source, sink())), expected);
     }
 }
+
+/// Putting the location back, as a test of a page does, gives the address to no one
+/// who has the window.
+#[test]
+fn the_window_does_not_hand_the_address_on() {
+    let files = [
+        (
+            "a.ts",
+            "export function a(fake: any) { const kept = window.location; \
+             (window as any).location = { ...kept, replace: fake }; \
+             (window as any).location = kept; }\n",
+        ),
+        (
+            "b.ts",
+            "export class Browser { get native() { return window as any; } } \
+             export function b(from: Browser) { open(from.native.name); }\n",
+        ),
+    ];
+    let files = files.map(|(path, text)| (path.to_string(), text.to_string()));
+    let sink = FlowSink::model("navigation");
+    let answer = ask(&files, FlowSource::model("page_url"), sink);
+    let at: Vec<_> = answer
+        .flows
+        .iter()
+        .map(|it| it.sink.path.as_str())
+        .collect();
+    assert_eq!(at, ["a.ts", "a.ts"]);
+    assert!(!answer.is_complete());
+}

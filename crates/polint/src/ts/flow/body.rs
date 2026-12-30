@@ -1903,7 +1903,30 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         if let PlaceProjection::Property(name) | PlaceProjection::IndexKnown(name) = last {
             self.bind(value, name);
         }
-        let base = self.read_part(place, before.len());
+        if self.is_location(&place.root, &place.projections) {
+            // It is read from here too.
+            let location = self.cell("global#location".to_string());
+            self.put(Operand::Slot(location), vec![Step::Deref], value);
+        } else {
+            self.write_property(place, last, value);
+        }
+        if let PlaceProjection::Property(name) = last {
+            self.name_written(place, before, name, value);
+        }
+        // Any property can be the one with a name that is not read. The address can
+        // be read by another name than the one it is written with.
+        if let Some(page) = self.page_object(&place.root, before)
+            && (!matches!(last, PlaceProjection::Property(_))
+                || self.is_location(&place.root, before)
+                || self.is_location(&place.root, &place.projections))
+        {
+            self.open_call(None, &format!("{page}[...]="), vec![NOTHING, value]);
+        }
+    }
+
+    /// Gives the object before the last projection of a place a property.
+    fn write_property(&mut self, place: &PlaceFact, last: &PlaceProjection, value: Operand) {
+        let base = self.read_part(place, place.projections.len() - 1);
         let (step, certain) = self.step(last);
         let field = match step {
             Step::Field(name) => Some(name),
@@ -1927,18 +1950,6 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             self.put_at(base, path, value);
         } else {
             self.put(base, path, value);
-        }
-        if let PlaceProjection::Property(name) = last {
-            self.name_written(place, before, name, value);
-        }
-        // Any property can be the one with a name that is not read. The address can
-        // be read by another name than the one it is written with.
-        if let Some(page) = self.page_object(&place.root, before)
-            && (!matches!(last, PlaceProjection::Property(_))
-                || self.is_location(&place.root, before)
-                || self.is_location(&place.root, &place.projections))
-        {
-            self.open_call(None, &format!("{page}[...]="), vec![NOTHING, value]);
         }
     }
 

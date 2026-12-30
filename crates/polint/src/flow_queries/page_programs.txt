@@ -418,6 +418,8 @@ export class S{at:any; get location(){return this.at;}}
 export const back=window.location.href.slice(1);
 --- b.ts
 export class Browser{get native(){return window as any;}} export function a(from:Browser){open(from.native.name);}
+=== location of the window that is replaced | flow | conservative, open
+export function a(){(window as any).location={custom:page()};} export function b(){open((window as any).location.custom);}
 === page that only loads again | no flow | none
 export function a(){page(); window.location.reload(); location.reload();}
 === the page's own location as text of its own | flow | conservative, open
