@@ -61,6 +61,9 @@ impl Boundary {
             Self::Client(name, ..) => {
                 object_of_method(&format!("{name}.")).is_some_and(|row| !row.types.is_empty())
             }
+            Self::Method(name, _) => {
+                object_of_method(name).is_some_and(|row| !row.types.is_empty())
+            }
             _ => false,
         }
     }
@@ -291,6 +294,10 @@ impl Solve<'_> {
         }
         let typed = self.boundary.iter().any(|(_, value)| value.is_typed());
         let unnamed = typed.then(|| self.unnamed(app));
+        // Another object or function there can be what is called.
+        let other = |node: usize, value: &Boundary| {
+            unnamed.as_ref().is_some_and(|it| it[node]) && value.is_typed()
+        };
         let universe = self.sets.len();
         let mut links = Vec::new();
         let mut writes = HashMap::<(Boundary, usize), Vec<usize>>::new();
@@ -347,8 +354,7 @@ impl Solve<'_> {
                 let FlowRow::Load { field, .. } = &self.files[load.file].rows[load.row] else {
                     continue;
                 };
-                // Another object there can have another method of that name.
-                if unnamed.as_ref().is_some_and(|it| it[node]) && value.is_typed() {
+                if other(node, &value) {
                     continue;
                 }
                 if let Some(member) = value.member(field, app, self.flow_names) {
@@ -359,7 +365,7 @@ impl Solve<'_> {
                 }
             }
             for call in &self.calls_by_callee[node] {
-                let Some((label, origin)) = value.label() else {
+                let Some((label, origin)) = value.label().filter(|_| !other(node, &value)) else {
                     continue;
                 };
                 let (file, index) = call.origin;

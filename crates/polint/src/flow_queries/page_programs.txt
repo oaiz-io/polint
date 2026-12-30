@@ -455,6 +455,8 @@ import type { OaizClient } from "@oaiz/sdk"; type Mine={from(t:string):any}; exp
 import type { OaizClient } from "@oaiz/sdk"; export async function a(db:OaizClient,own:any){const q=own ?? db.from("t").select("u"); const r=await q.eq("id",page()); open(r.link);}
 === client: or an unknown object, two filters later | may flow | conservative, open
 import type { OaizClient } from "@oaiz/sdk"; export async function a(db:OaizClient,own:any){let q=db.from("t").select("u"); if(own) q=own.from("t"); const r=await q.eq("a",1).gt("b",2).eq("id",page()); open((r as any).link);}
+=== client: filter or an unknown function | may flow | conservative, open
+import type { OaizFilterBuilder } from "@oaiz/sdk"; export async function a(q:OaizFilterBuilder,other:any){const run=other ?? q.eq; const r=await run("id",page()); open(r.link);}
 === client: or an object of the program | flow | conservative, open
 import type { OaizClient } from "@oaiz/sdk"; class Own{eq(c:string,v:string){return {link:v};}} export async function a(db:OaizClient,on:boolean){const q:any=on ? new Own() : db.from("t").select("u"); const r=await q.eq("id",page()); open(r.link);}
 === client: the program's own type of that name | may flow | conservative, open

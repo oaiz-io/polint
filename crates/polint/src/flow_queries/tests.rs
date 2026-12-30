@@ -2004,3 +2004,79 @@ fn the_window_does_not_hand_the_address_on() {
     assert_eq!(at, ["a.ts", "a.ts"]);
     assert!(!answer.is_complete());
 }
+
+/// One source and one sink, and nothing beside them that leaves the answer open.
+#[test]
+fn a_value_written_to_the_location_by_any_name_is_found_or_the_answer_is_open() {
+    let ask = |text: &str, source: FlowSource| {
+        let files = [("app.tsx".to_string(), format!("{text}\n"))];
+        summary(&ask(&files, source, FlowSink::model("navigation")))
+    };
+    let x = "const x = () => location.search.slice(1); ";
+    let found = [
+        "export function a() { const l = window.location; l.href = x(); }",
+        "export function a() { const l = window.location; l[\"href\"] = x(); }",
+        "export function a() { const l = document.location; l.href = x(); }",
+        "export function a() { const l = location; l.assign(x()); }",
+        "export function a() { const { location } = window; location.href = x(); }",
+        "const l = window.location; export function a() { l.href = x(); }",
+        "export function a() { const w = window; const l = w.location; l.href = x(); }",
+        "export function a() { window[\"location\"].href = x(); }",
+        "export function a() { window[\"location\"][\"href\"] = x(); }",
+        "export function a() { const w = window; w.location.hash = x(); open(window.location.hash); }",
+        "export function a() { const w = window; window.location.hash = x(); open(w.location.hash); }",
+        "export function a() { window[\"location\"].hash = x(); open(window.location.hash); }",
+        "export function a() { window.location.hash = x(); open(window[\"location\"].hash); }",
+    ];
+    for text in found {
+        let answer = ask(&format!("{x}{text}"), FlowSource::call_result("x"));
+        assert!(!answer.starts_with("none"), "{text}: {answer}");
+    }
+    let open = [
+        "export function a(k: string) { const l: any = window.location; l[k] = x(); }",
+        "export function a() { const l = window.location; l.search = x(); }",
+        "export function a() { const { location } = window; location.search = x(); }",
+        "function set(l: Location, v: string) { l.search = v; } export function a() { set(window.location, x()); }",
+        "function set(l: Location, v: string) { l.href = v; } export function a() { set(window.location, x()); }",
+        "const l = document.location; export function a() { l.pathname = x(); }",
+        "export function a() { const l: any = window.location; for (const k of [\"hash\", \"search\"]) l[k] = x(); }",
+        "export function a(own: any) { let l = window.location; if (own) l = own; l.search = x(); }",
+    ];
+    for text in open {
+        for source in [FlowSource::call_result("x"), FlowSource::model("page_url")] {
+            let answer = ask(&format!("{x}{text}"), source);
+            assert!(answer.ends_with(", open"), "{text}: {answer}");
+        }
+    }
+    // Which of its values a variable has is not certain, so neither is the flow.
+    let possible = [
+        "export function a(on: boolean) { let l: any; if (on) l = window.location; l.href = x(); }",
+        "export function a(on: boolean) { if (on) { var l: any = window.location; } l.href = x(); }",
+        "export function a(rows: any[]) { let l: any; for (const r of rows) { if (l) l.href = x(); l = window.location; } }",
+        "export function a(code: string) { const l = window.location; eval(code); l.href = x(); }",
+    ];
+    for text in possible {
+        let answer = ask(&format!("{x}{text}"), FlowSource::call_result("x"));
+        assert_eq!(answer, "conservative, open", "{text}");
+    }
+    let complete = [
+        ("const l = window.location; open(l.hash);", "conservative"),
+        (
+            "window.location.reload(); const l = location; l.assign(\"/\");",
+            "none",
+        ),
+        (
+            "const [at] = useState(window.location); return <a href={at.hash}/>;",
+            "none",
+        ),
+    ];
+    for (text, expected) in complete {
+        let import = "import { useState } from \"react\";";
+        let text = format!("{import} export function A() {{ {text} }}");
+        assert_eq!(
+            ask(&text, FlowSource::model("page_url")),
+            expected,
+            "{text}"
+        );
+    }
+}
