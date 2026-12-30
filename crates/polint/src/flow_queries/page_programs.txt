@@ -18,6 +18,14 @@ export function a(){location.href=page();}
 export function a(){window.location.href="/x?back="+page();}
 === the page itself is written | flow | exact, open
 export function a(){window.location=page() as any;}
+=== property of the page with a name that is not read | flow | none, open
+const key="href"; export function a(){location[key]=page();}
+=== properties of the page from a list | flow | none, open
+export function a(){for (const [key,value] of Object.entries({href:page()})) (window.location as any)[key]=value;}
+=== property of the window with a name that is not read | may flow | none, open
+export function a(key:string){(window as any)[key]=page();}
+=== property of the program's own object with a name that is not read | no flow | none
+export function a(key:string){const row:any={}; row[key]=page(); return row[key]==="a";}
 === address of another window | flow | heuristic
 export function a(){const tab=window.open("/x"); tab!.location.href=page();}
 === address of an element | flow | heuristic, open

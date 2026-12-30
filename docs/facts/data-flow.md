@@ -440,7 +440,7 @@ Functions and values outside the program are named like this, in `FlowSource`,
 | `import { exec } from "node:child_process"`, `cp.exec` of an imported or required module | `child_process#exec` |
 | A global: `fetch`, `console.log`, `new Function` | `fetch`, `console.log`, `Function` |
 | A value read from a global or a module: `process.argv` | `process.argv`, as if it were a call |
-| A property that is written: `location.href = x` | `location.href=`, with `x` as argument 0. `(?).href=` where the object is not a global or a module |
+| A property that is written: `location.href = x` | `location.href=`, with `x` as argument 0. `(?).href=` where the object is not a global or a module. `location[key] = x` is reported as `LeavesProgram` |
 | An attribute of a tag: `<a href={x}>` | `jsx#a.href=`, or `(jsx).href=` for any tag |
 | An attribute of a component of a package: `<Link to={x}>` | `react-router-dom#Link.to=` |
 | A method of an object a library gives: a step of a query, a call for files or runs, the function `useState` or `useNavigate` gives | `@oaiz/sdk#query.insert`, `@oaiz/sdk#client.files.get`, `react#state.1`, `react-router#navigate`. The object is followed when a rule asks for flows; the call graph does not name these |

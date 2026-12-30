@@ -1921,6 +1921,26 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         }
         if let PlaceProjection::Property(name) = last {
             self.name_written(place, before, name, value);
+        } else if let Some(page) = self.page_object(&place.root, before) {
+            // Any of its properties can be the one that is written.
+            self.open_call(None, &format!("{page}[...]="), vec![NOTHING, value]);
+        }
+    }
+
+    /// The window, the document or the location of the page, by the name it is written with.
+    fn page_object(&self, root: &PlaceRoot, before: &[PlaceProjection]) -> Option<String> {
+        let (PlaceRoot::Unknown { evidence: name } | PlaceRoot::Global { name, .. }) = root else {
+            return None;
+        };
+        let global = matches!(self.file.binding(self.at, name), Binding::Global);
+        let window = WINDOW.contains(&name.as_str());
+        match before {
+            _ if !global => None,
+            [] if window || name == "location" => Some(name.clone()),
+            [PlaceProjection::Property(member)] if window && member == "location" => {
+                Some(format!("{name}.location"))
+            }
+            _ => None,
         }
     }
 
