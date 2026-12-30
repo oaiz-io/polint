@@ -440,7 +440,7 @@ Functions and values outside the program are named like this, in `FlowSource`,
 | `import { exec } from "node:child_process"`, `cp.exec` of an imported or required module | `child_process#exec` |
 | A global: `fetch`, `console.log`, `new Function` | `fetch`, `console.log`, `Function` |
 | A value read from a global or a module: `process.argv` | `process.argv`, as if it were a call |
-| A property that is written: `location.href = x` | `location.href=`, with `x` as argument 0. `(?).href=` where the object is not a global or a module. `location[key] = x` is reported as `LeavesProgram` |
+| A property that is written: `location.href = x`, also through a variable that holds only the window or its location | `location.href=`, with `x` as argument 0. `(?).href=` where the object is not a global or a module. `location[key] = x` is reported as `LeavesProgram` |
 | An attribute of a tag: `<a href={x}>` | `jsx#a.href=`, or `(jsx).href=` for any tag |
 | An attribute of a component of a package: `<Link to={x}>` | `react-router-dom#Link.to=` |
 | A method of an object a library gives: a step of a query, a call for files or runs, the function `useState` or `useNavigate` gives | `@oaiz/sdk#query.insert`, `@oaiz/sdk#client.files.get`, `react#state.1`, `react-router#navigate`. The object is followed when a rule asks for flows; the call graph does not name these |
@@ -528,6 +528,10 @@ no tracked value leaves the program. Test a rule on a flow you know.
   possible flow, whether or not the key names data of the client.
 - A class has the static properties of the class it extends. One the child
   replaces still counts, as a possible flow.
+- What is written to the location of the page by a name that is not followed (a parameter,
+  one of two) is `LeavesProgram`. One case is neither followed nor reported when the page's
+  own address is written to it: a location that is a property of an object
+  (`at.page.search = x`).
 - `x.prototype.constructor` is a value of unknown origin. `x[key]` is not seen to be
   the class when the key is `"constructor"`, unless the program also reads a
   property by that name.
@@ -641,7 +645,9 @@ imported by name from `@oaiz/sdk`. Such a type only says what a filter does: wha
 gets is also `LeavesProgram`, and the rows have an unknown origin. The type gives no source
 and no sink. Name such a call yourself: `FlowSink::call_argument("upload", 1)`. A type of
 another file of the program is not followed, and a value that can be another object too has
-no name: what goes into its methods can come out of them.
+no name: what goes into its methods can come out of them. A type that is written for
+something else, as in `const next: OaizFilterBuilder = other ?? query` or for a `Proxy`
+around a test double, is believed: what goes into its filters is only `LeavesProgram`.
 
 #### A rule for the address of the page
 
@@ -658,24 +664,36 @@ fn names(ctx: &RuleCtx<'_>, key: &str) -> Vec<String> {
     names.map(String::from).collect()
 }
 
-/// Whether a place writes the page's own history, or an address with a fixed beginning:
-/// `to={`/notes/${id}`}`, `href={"#" + id}`.
-fn stays_on_site(written: &str) -> bool {
-    if written.trim_start_matches("window.").starts_with("history.") {
-        return true;
-    }
-    let value = written.split_once(['=', '(']).map_or("", |(_, value)| value);
-    let value = value.trim_start().trim_start_matches('{').trim_start();
-    let Some(text) = value.strip_prefix(['"', '\'', '`']) else {
+/// Whether a place writes the page's own history, which takes only an address of this site.
+fn is_history(written: &str) -> bool {
+    let written = written.trim_start_matches("window.");
+    ["history.pushState(", "history.replaceState("].iter().any(|it| written.starts_with(it))
+}
+
+/// Whether the whole value is one template with a fixed beginning: `to={`/notes/${id}`}`,
+/// `navigate(`/notes/${id}`)`, `location.href = `#${id}`;`.
+fn begins_fixed(written: &str) -> bool {
+    let mut parts = written.splitn(3, '`');
+    let (Some(place), Some(text), Some(after)) = (parts.next(), parts.next(), parts.next()) else {
         return false;
     };
+    let name = |place: &str| place.chars().all(|it| it.is_alphanumeric() || "._-$".contains(it));
+    let ends = match (place.strip_suffix("={"), place.strip_suffix('('), place.strip_suffix(" = ")) {
+        (Some(place), ..) => name(place) && after.starts_with('}'),
+        (_, Some(place), _) => name(place) && after.starts_with([')', ',']),
+        (.., Some(place)) => name(place) && matches!(after.trim_end(), "" | ";"),
+        _ => false,
+    };
+    // A template inside of the template ends the text too early.
+    let whole = text.matches('{').count() == text.matches('}').count();
     let mut text = text.chars();
-    match (text.next(), text.next()) {
+    let fixed = match (text.next(), text.next()) {
         (Some('?' | '#'), _) => true,
         // `//` and `/\` begin another site.
         (Some('/'), Some(next)) => next.is_ascii_alphanumeric(),
         _ => false,
-    }
+    };
+    ends && whole && fixed
 }
 
 #[polint::rule(id = "local/page-address", description = "The address of the page decides where a link or a navigation goes", severity = "warning")]
@@ -694,7 +712,8 @@ pub(crate) fn page_address(ctx: &mut RuleCtx<'_>, flow: DataFlow<'_>, files: Sou
         let line = file.and_then(|file| file.source.lines().nth(found.sink.line as usize - 1));
         let written = line.unwrap_or_default().chars();
         let written: String = written.skip(found.sink.column as usize - 1).collect();
-        if !stays_on_site(&written) {
+        let first = found.sink_argument == Some(0);
+        if !is_history(&written) && !(first && begins_fixed(&written)) {
             let message = "the address of the page decides where this goes";
             ctx.report(found.diagnostic(ctx.rule_id(), message));
         }
@@ -712,7 +731,7 @@ id = "local/page-address"
 address_helpers = ["noteHref", "searchHref"]
 ```
 
-How many warnings that leaves, with every one read by hand:
+How many warnings that leaves, read one by one:
 
 | | Warnings | Right | Wrong | Unclear |
 |---|---|---|---|---|
@@ -731,10 +750,15 @@ of the 88 are return addresses, which only a check keeps on the site.
   check in between (`isOwnPath(next)`) is not seen, so a return address that is checked is
   reported too. That is a place to read.
 - Writes to `history` are left out: the page can only write an address of its own site
-  there, and most write its own address back. To see them, take the first `if` out of
-  `stays_on_site`.
-- It reads the text of the line a place begins on. An address that is written on the next
-  line, or put together in a variable, is reported.
+  there, and most write its own address back. To see them, take `is_history` out.
+- Beside those it leaves out only a value that is one template with a fixed beginning, as
+  in ``to={`/notes/${id}`}``. Every other value is reported, also `"/notes/" + id`: use a
+  template or a named helper.
+- Only the site is read from a location that went through a state, a ref, a prop or a field
+  (`at.host`): that can be reported too, because the parts are not told apart there.
+- A function that adds filters to a query and is exported (`export function narrow(query:
+  any)`) can get any object from code outside the program, so what it is given still counts
+  as part of the rows.
 - What [React](#react) and [the limits](#limits-in-typescript-and-javascript) leave out is
   not seen, and `flows` says where in `unknowns`.
 - A function of a package without a model can give back what it gets, so the answer to
@@ -822,7 +846,7 @@ For a page and for `@oaiz/sdk` they are:
 
 | Kind | |
 |---|---|
-| source `page_url` | `location.search`, `.hash`, `.href` and `.pathname`, also of a location with another name (`(next ?? window.location).href`), `document.URL`, `document.referrer`, and `useSearchParams`, `useParams`, and `pathname`, `search` and `hash` of `useLocation` of React Router |
+| source `page_url` | `location.search`, `.hash`, `.href` and `.pathname`, also of a location that is one of two (`(next ?? window.location).href`), or that a variable, a parameter or a module holds, `document.URL`, `document.referrer`, and `useSearchParams`, `useParams`, and `pathname`, `search` and `hash` of `useLocation` of React Router |
 | source `form_input` | `target`, `currentTarget`, `dataTransfer` and `clipboardData` of the event of a handler, and a `FormData` parameter |
 | source `oaiz_read` | rows (`select`), and what `rpc`, `auth.getUser`, `listUsers`, a bucket, a run, a tool, a model or a conversation gives |
 | sink `link` | `href` of `<a>`, `to` of `Link` and `NavLink`, and a written `href` |

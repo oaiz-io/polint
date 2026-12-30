@@ -8637,7 +8637,8 @@ export function Note() {
   };
   return <p onClick={read}>
     <Link to={noteHref(id!)}>Note</Link>
-    <a href={"#" + id}>Top</a>
+    <a href={`#${id}`}>Top</a>
+    <a href={`/notes/${id}/parts`} title="x">Parts</a>
     <a href={URL.createObjectURL(new Blob([id!]))}>File</a>
   </p>;
 }
@@ -8653,6 +8654,18 @@ export function clean(later: URL | null) {
   const address = new URL((later ?? window.location).href);
   window.history.replaceState(null, "", address);
   window.open(address);
+}
+
+const part = () => window.location.hash.slice(1);
+
+export function hidden(path: string) {
+  document.querySelector<HTMLAnchorElement>("#back")!.href = part();
+  window.open("/home" === path ? part() : "/");
+  window.open("/start".replace("/start", part()));
+  window.open(`/start`.replace("/start", part()));
+  window.open(`/${part()}`);
+  const here = window.location;
+  here.href = part();
 }
 "##;
     write_file(&root.join("src/main.tsx"), app);
@@ -8680,7 +8693,13 @@ export function clean(later: URL | null) {
     assert_eq!(
         lines,
         [
+            r##"document.querySelector<HTMLAnchorElement>("#back")!.href = part();"##,
+            "here.href = part();",
             "return <button onClick={() => navigate(next)}>Go on</button>;",
+            r#"window.open("/home" === path ? part() : "/");"#,
+            r#"window.open("/start".replace("/start", part()));"#,
+            "window.open(`/${part()}`);",
+            r#"window.open(`/start`.replace("/start", part()));"#,
             "window.open(address);"
         ]
     );
