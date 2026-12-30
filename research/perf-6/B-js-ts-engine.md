@@ -34,7 +34,7 @@ Read before profiling:
 - **Workload**: all 15 pinned packages in `tests/js-analysis-bench/inputs.toml` (7 tune, 8 held-out; 484 files, 3,637.9 KB shipped source), staged via `report.stage()` and `report.stage_typed()` with `eval::js_bench::tests::dump_js_bench_facts`.
   - `base`: `syntax,call_graph,symbols,references`
   - `refined`: `syntax,calls,control_flow,dataflow,call_graph,symbols,references`
-  - `typed`: `refined` + `[languages.ts] type_sidecar = true` with `typescript@5.9.3` (`/srv/workspace/malmostad/node_modules/typescript`).
+  - `typed`: `refined` + `[languages.ts] type_sidecar = true` with `typescript@5.9.3`.
 - **Host constraints**: `ax102` (AMD Ryzen 9 7950X3D, 32 logical CPUs), load average **23–173** during runs. `kernel.perf_event_paranoid = 4` blocks `perf stat`/`perf record`; `valgrind` is not installed.
 - **Timing metric**: process CPU seconds (`ru_utime + ru_stime` from `wait4`, matching `scripts/bench-runner/bench_matrix.py`). Every comparative run interleaves variants across repeated rounds (`n = 3` for the 15-package matrix, `n = 5` for A/B branch comparisons). Noise bands report `(max - min) / (2 * median)` as `±%`.
 - **Function & phase profiling**: a custom `LD_PRELOAD` `SIGPROF` (`ITIMER_PROF`, 997 µs CPU interval, 64-frame FP stack walk, unsetting `LD_PRELOAD` before child `node` spawns) ran on a `debuginfo=1 -C force-frame-pointers=yes` release build at `RAYON_NUM_THREADS=1`. At 1 thread, `ITIMER_PROF` samples every CPU millisecond uniformly (~980 samples/CPU-s, zero dropped samples), avoiding Linux's multi-thread `ITIMER_PROF` under-sampling bias on parallel stages. Provider sub-steps come from `RUST_LOG=polint::kernel::stage=debug,polint::points_to=info`.
