@@ -712,6 +712,19 @@ id = "local/page-address"
 address_helpers = ["noteHref", "searchHref"]
 ```
 
+How many warnings that leaves, with every one read by hand:
+
+| | Warnings | Right | Wrong | Unclear |
+|---|---|---|---|---|
+| Five small test apps, the kinds alone | 14 | 10 | 4 | 0 |
+| The same, this rule without a helper named | 1 | 0 | 1 | 0 |
+| One large test app, the kinds alone | 200 | 166 | 33 | 1 |
+| The same, this rule with one helper named | 112 | 97 | 14 | 1 |
+| The same, this rule with 20 helpers named | 88 | 78 | 9 | 1 |
+
+In none of them could the address choose another site: it chose a path or a parameter. 8
+of the 88 are return addresses, which only a check keeps on the site.
+
 - Only name a function that always begins with a fixed path. One that gives a whole
   address on (`next ?? "/"`) hides what the rule looks for.
 - A warning says that the address decides where this goes, not that it is dangerous. A
