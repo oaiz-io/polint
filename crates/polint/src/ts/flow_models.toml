@@ -69,11 +69,12 @@ functions = [
 ]
 
 # The location as an object, which can have another name or be one of two:
-# `(next ?? window.location).href`.
+# `(next ?? window.location).href`. `$given.href` is what `href` holds before the program
+# writes to it.
 [[source]]
 kind = "page_url"
 functions = ["location", "window.location", "document.location"]
-fields = ["href", "search", "hash", "pathname"]
+fields = ["$given.href", "$given.search", "$given.hash", "$given.pathname"]
 
 # With a router that keeps its pages in memory this is not the address of the page.
 

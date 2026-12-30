@@ -811,8 +811,6 @@ pub(crate) struct Solver<'p> {
     reaching_calls: Vec<bool>,
     /// Whether the query asks for values of unknown origin.
     origins: bool,
-    /// Whether code outside the program keeps an object that a call gives.
-    keeps: bool,
     /// Whether frames being computed record their facts' origins.
     tracing: bool,
     traced_tops: FxHashMap<usize, usize>,
@@ -920,16 +918,6 @@ impl<'p> Solver<'p> {
             sink_reaching: Vec::new(),
             reaching_calls: Vec::new(),
             origins: query.sources.contains(&SourceSpec::UnknownOrigin),
-            keeps: program.functions.iter().any(|function| {
-                let shapes = &function.unsure.calls;
-                let gives = |call: u32| {
-                    let kind = &function.stmts[call as usize].kind;
-                    matches!(kind, StmtKind::Call { dst: Some(_), .. })
-                };
-                shapes
-                    .iter()
-                    .any(|(call, shape)| shape.kept && gives(*call))
-            }),
             tracing: false,
             traced_tops: FxHashMap::default(),
             traced_summaries: FxHashMap::default(),
@@ -2161,7 +2149,7 @@ impl<'p> Solver<'p> {
         let mut covered: FxHashMap<Fact, u32> = FxHashMap::default();
         for (fact, written) in &start {
             if let Some(line) = *written {
-                self.report_write(frame, function_id, *fact, None, line, true, false);
+                self.report_write(frame, function_id, *fact, None, line);
             }
         }
         let mut work: VecDeque<Fact> = start.into_iter().map(|(fact, _)| fact).collect();
@@ -2291,21 +2279,16 @@ impl<'p> Solver<'p> {
                 let written = (!self.tracing)
                     .then(|| self.written(function_id, fact, origin))
                     .flatten()
-                    .and_then(|(line, stmt)| {
-                        let new =
-                            !self.came_with(frame, fact) || writes_to_part(body, function, origin);
-                        // A source can have put such a value there before. Who keeps the
-                        // object outside gets this one too.
-                        let kept = self.keeps && is_store(function, origin);
-                        (new || kept).then_some((line, stmt, new, kept))
+                    .filter(|_| {
+                        !self.came_with(frame, fact) || writes_to_part(body, function, origin)
                     });
                 let added = self.add(frame, fact, origin);
                 if added {
                     work.push_back(fact);
                 }
                 self.keep_captured_write(frame, fact, origin, added);
-                if let Some((line, stmt, new, kept)) = written {
-                    self.report_write(frame, function_id, fact, stmt, line, new, kept);
+                if let Some((line, stmt)) = written {
+                    self.report_write(frame, function_id, fact, stmt, line);
                     // A write behind an object goes to all of its names by itself.
                     let behind =
                         matches!(origin, Origin::Move { from, .. } if from.path.behind().is_some());
@@ -2687,18 +2670,7 @@ impl<'p> Solver<'p> {
 
     /// Reports a write of a fact below an object that another place can hold,
     /// where the fact is not followed. `by` is the call that wrote it.
-    /// `kept` is for the objects code outside the program keeps, and `new` for all others.
-    #[expect(clippy::too_many_arguments, reason = "what is known of one write")]
-    fn report_write(
-        &mut self,
-        frame: usize,
-        id: FnId,
-        fact: Fact,
-        by: Option<u32>,
-        line: u32,
-        new: bool,
-        kept: bool,
-    ) {
+    fn report_write(&mut self, frame: usize, id: FnId, fact: Fact, by: Option<u32>, line: u32) {
         let index = self.index;
         let shared = &index.shared_objects;
         let body = &index.bodies[id as usize];
@@ -2710,13 +2682,8 @@ impl<'p> Solver<'p> {
             if !seen.insert(fact) {
                 continue;
             }
-            if kept {
-                self.write_to_kept(frame, id, fact.slot, line);
-            }
-            if new {
-                self.write_to_results(shared, frame, id, fact, by, line);
-                self.write_below_arguments(shared, frame, id, fact, line);
-            }
+            self.write_to_results(shared, frame, id, fact, by, line);
+            self.write_below_arguments(shared, frame, id, fact, line);
             for edge in &body.by_dst[fact.slot as usize] {
                 let edge = &body.edges[*edge as usize];
                 if edge.alias
@@ -2725,16 +2692,6 @@ impl<'p> Solver<'p> {
                 {
                     work.push(Fact::new(edge.src, path));
                 }
-            }
-        }
-    }
-
-    /// Reports a write to an object that a call gave and code outside the program keeps.
-    fn write_to_kept(&mut self, frame: usize, id: FnId, slot: Slot, line: u32) {
-        let function = self.program.function(id);
-        for call in &self.index.bodies[id as usize].results[slot as usize] {
-            if function.call_shape(*call).kept {
-                self.frames[frame].leaves.insert((line, Some(*call)));
             }
         }
     }
@@ -2774,7 +2731,7 @@ impl<'p> Solver<'p> {
                 continue;
             }
             let shape = function.call_shape(*stmt);
-            if Some(*stmt) == by || shape.translated || shape.kept {
+            if Some(*stmt) == by || shape.translated {
                 continue;
             }
             let kept = callees.iter().any(|callee| {
@@ -4294,21 +4251,6 @@ fn captured_write(path: &Path, k: usize) -> Option<CapturedWrite> {
 fn is_external(callees: &[Callee]) -> bool {
     let external = |callee: &Callee| matches!(callee, Callee::External(_));
     callees.is_empty() || callees.iter().any(external)
-}
-
-/// Whether a fact comes from a statement or a call that writes a value, and not from an
-/// object that holds it having another name or being stored itself.
-fn is_store(function: &FlowFunction, origin: Origin) -> bool {
-    match origin {
-        Origin::Move { from, stmt } => {
-            matches!(function.stmts[stmt as usize].kind, StmtKind::Store { .. })
-                && !from.path.has_memory_step()
-        }
-        Origin::CallReturn { from, .. } | Origin::External { from, .. } => {
-            !from.path.has_memory_step()
-        }
-        _ => false,
-    }
 }
 
 /// Whether a call can reach a function without a body, beside those that stop a

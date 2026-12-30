@@ -736,7 +736,10 @@ fn every_built_in_source_is_recognised() {
                 add("", format!("{name}{call}.x"));
             }
             for field in &source.fields {
-                add("", format!("{name}().{field}"));
+                match field.strip_prefix("$given.") {
+                    Some(field) => add("", format!("{name}.{field}")),
+                    None => add("", format!("{name}().{field}")),
+                }
             }
         }
     }
@@ -2032,19 +2035,36 @@ fn a_value_written_to_the_location_by_any_name_is_found_or_the_answer_is_open() 
         let answer = ask(&format!("{x}{text}"), FlowSource::call_result("x"));
         assert!(!answer.starts_with("none"), "{text}: {answer}");
     }
+    // The value is made where it is written, and given to who writes it.
     let open = [
         "export function a(k: string) { const l: any = window.location; l[k] = x(); }",
         "export function a() { const l = window.location; l.search = x(); }",
         "export function a() { const { location } = window; location.search = x(); }",
-        "function set(l: Location, v: string) { l.search = v; } export function a() { set(window.location, x()); }",
-        "function set(l: Location, v: string) { l.href = v; } export function a() { set(window.location, x()); }",
         "const l = document.location; export function a() { l.pathname = x(); }",
         "export function a() { const l: any = window.location; for (const k of [\"hash\", \"search\"]) l[k] = x(); }",
         "export function a(own: any) { let l = window.location; if (own) l = own; l.search = x(); }",
+        "function set(l: Location, v: string) { l.search = v; } export function a() { set(window.location, x()); }",
+        "function set(l: Location, v: string) { l.href = v; } export function a() { set(window.location, x()); }",
+        "function set(l: any) { l.search = x(); } export function a() { set(window.location); }",
+        "function set(l: any) { l[\"href\"] = x(); } export function a() { set(window.location); }",
+        "function set(l: any, k: string) { l[k] = x(); } export function a() { set(window.location, \"href\"); }",
+        "function set(l: any = window.location) { l.hash = x(); } export function a() { set(); }",
+        "const l: any = typeof window !== \"undefined\" ? window.location : null; export function a() { l.search = x(); }",
+        "export function a(up: boolean) { const l = up ? window.location : document.location; l.search = x(); }",
+        "let l: any; function start() { l = window.location; } export function a() { start(); l.search = x(); }",
+        "const at = () => window.location; export function a() { at().search = x(); }",
+        "const at = { l: window.location }; export function a() { at.l.search = x(); }",
+        "export function a() { const [l] = useState(window.location); l.search = x(); }",
     ];
+    let import = "import { useState } from \"react\"; ";
+    let inputs = "const x = () => process.argv[2]; ";
     for text in open {
-        for source in [FlowSource::call_result("x"), FlowSource::model("page_url")] {
-            let answer = ask(&format!("{x}{text}"), source);
+        for (x, source) in [
+            (x, FlowSource::call_result("x")),
+            (x, FlowSource::model("page_url")),
+            (inputs, FlowSource::model("process_input")),
+        ] {
+            let answer = ask(&format!("{import}{x}{text}"), source);
             assert!(answer.ends_with(", open"), "{text}: {answer}");
         }
     }
@@ -2065,14 +2085,9 @@ fn a_value_written_to_the_location_by_any_name_is_found_or_the_answer_is_open() 
             "window.location.reload(); const l = location; l.assign(\"/\");",
             "none",
         ),
-        (
-            "const [at] = useState(window.location); return <a href={at.hash}/>;",
-            "none",
-        ),
     ];
     for (text, expected) in complete {
-        let import = "import { useState } from \"react\";";
-        let text = format!("{import} export function A() {{ {text} }}");
+        let text = format!("export function a() {{ {text} }}");
         assert_eq!(
             ask(&text, FlowSource::model("page_url")),
             expected,

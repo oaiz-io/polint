@@ -53,6 +53,13 @@ const STATE: &str = "$state";
 /// The globals that are the window, whose members are the page's own.
 const WINDOW: &[&str] = &["window", "self", "globalThis", "document"];
 
+/// The parts of a location that hold what whoever makes a link to the page chooses.
+const ADDRESS: &[&str] = &["href", "search", "hash", "pathname"];
+
+/// Before the name of such a part: the property the source is in. A program cannot write
+/// it, so what it writes to the part itself is seen to be new.
+const GIVEN_PART: &str = "$given.";
+
 /// The methods that go to a page, which take nothing of the address the page had.
 const GOES: &[&str] = &["assign", "replace", "reload"];
 
@@ -1661,12 +1668,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
     fn location(&mut self) -> Operand {
         let location = self.foreign("global#location".to_string());
         let page = Callee::External("window.location[...]=".to_string());
-        let stmt = self.call(location.slot(), vec![page], Algorithm::Static, Vec::new());
-        let shape = CallShape {
-            kept: true,
-            ..CallShape::default()
-        };
-        self.out.unsure.calls.insert(stmt, shape);
+        self.call(location.slot(), vec![page], Algorithm::Static, Vec::new());
         location
     }
 
@@ -1814,6 +1816,17 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         } else {
             self.maybe(load)
         };
+        if let PlaceProjection::Property(name) | PlaceProjection::IndexKnown(name) = projection
+            && ADDRESS.contains(&name.as_str())
+        {
+            // The program can have written another value to the part.
+            let step = self.key(&format!("{GIVEN_PART}{name}"));
+            self.maybe(StmtKind::Load {
+                dst,
+                base: object,
+                step,
+            });
+        }
         if matches!(projection, PlaceProjection::IndexUnknown { evidence } if evidence.starts_with(YIELDED))
         {
             self.positions.push((object, dst, self.pos));
