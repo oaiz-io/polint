@@ -529,8 +529,10 @@ no tracked value leaves the program. Test a rule on a flow you know.
 - A class has the static properties of the class it extends. One the child
   replaces still counts, as a possible flow.
 - What is written to the location of the page by a name that is not followed (a parameter,
-  one of two, a property of an object, a state) is `LeavesProgram`. A location that is put
-  into a state opens the answer also where nothing is written to it.
+  one of two, a property of an object, a state) is `LeavesProgram`. One form is neither
+  found nor reported: a function that gets the location as a parameter and writes a part of
+  it back to it, `l["href"] = l.hash.slice(1)`. A location that is put into a state opens the
+  answer also where nothing is written to it.
 - `x.prototype.constructor` is a value of unknown origin. `x[key]` is not seen to be
   the class when the key is `"constructor"`, unless the program also reads a
   property by that name.
