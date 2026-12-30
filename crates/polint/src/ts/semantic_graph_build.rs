@@ -39,7 +39,7 @@ use crate::analysis_neutral::semantic_graph::constraints::ConstraintKind;
 #[cfg(all(test, feature = "lang-typescript"))]
 use crate::analysis_neutral::semantic_graph::facts::SemanticPrecision;
 use crate::analysis_neutral::semantic_graph::facts::{EdgeKind, NodeKind};
-use crate::analysis_neutral::semantic_graph::store::SemanticGraphOutput;
+use crate::analysis_neutral::semantic_graph::store::{LibraryCall, SemanticGraphOutput};
 use crate::analysis_neutral::stable_key::semantic_stable_key;
 use crate::internal_core::{FileId, FunctionId, ResolvedImportId, StableKeyInterner};
 use crate::ts::binding::direct::{
@@ -1023,6 +1023,7 @@ fn collect_ts_direct_bindings_from_analyses<A: TsDirectBindingAnalysis>(
 #[derive(Default)]
 struct GraphBuilder {
     inner: crate::analysis_neutral::semantic_graph::build::SemanticGraphBuilder,
+    library_calls: Vec<LibraryCall>,
 }
 
 struct FunctionPlaces {
@@ -1408,7 +1409,10 @@ impl GraphBuilder {
     }
 
     fn into_output(self) -> SemanticGraphOutput {
-        self.inner.into_output()
+        SemanticGraphOutput {
+            library_calls: self.library_calls,
+            ..self.inner.into_output()
+        }
     }
 }
 

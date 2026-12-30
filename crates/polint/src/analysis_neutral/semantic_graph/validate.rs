@@ -343,6 +343,7 @@ mod tests {
     #[test]
     fn valid_graph_produces_no_diagnostics() {
         let output = SemanticGraphOutput {
+            library_calls: Vec::new(),
             nodes: vec![
                 node(
                     NodeKind::Function(FunctionId::from_raw(1)),
@@ -382,6 +383,7 @@ mod tests {
         // A derived node claiming the exact-equivalent precision tier
         // (ResolvedStatic) must produce a precision-ceiling diagnostic.
         let output = SemanticGraphOutput {
+            library_calls: Vec::new(),
             nodes: vec![node(
                 NodeKind::Function(FunctionId::from_raw(1)),
                 SemanticPrecision::ResolvedStatic,

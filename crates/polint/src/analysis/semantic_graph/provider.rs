@@ -935,6 +935,10 @@ fn semantic_graph_output_digest(
         format!("ts_direct_binding_output={ts_direct_binding_output_digest}"),
         format!("adaptation_model_input={adaptation_model_input_digest}"),
         format!(
+            "flow_names={}",
+            crate::analysis_neutral::AnalysisHost::reads_flow_names(db)
+        ),
+        format!(
             "ts_direct_binding_parameters={}",
             ts_direct_binding_provider_parameter_digest()
         ),

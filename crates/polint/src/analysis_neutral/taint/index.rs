@@ -116,6 +116,14 @@ pub(crate) struct BodyIndex {
 }
 
 impl BodyIndex {
+    /// Leaves out the moves of statements a frontend found not to happen.
+    pub(crate) fn forget(&mut self, stmts: &std::collections::HashSet<u32>) {
+        let edges = &self.edges;
+        for uses in self.by_src.iter_mut().chain(&mut self.by_dst) {
+            uses.retain(|edge| !stmts.contains(&edges[*edge as usize].stmt));
+        }
+    }
+
     pub(crate) fn new(function: &FlowFunction, global_ids: &BTreeMap<String, u32>) -> BodyIndex {
         let slots = function.slots as usize;
         let mut index = BodyIndex {
@@ -687,6 +695,9 @@ pub(crate) struct ProgramIndex {
     /// The bodies that say what a library function's calls can come to, each with
     /// one of the functions it names.
     pub(crate) guesses: Vec<(FnId, FnId)>,
+    /// Some statement reads or writes a property whose name is not known, which
+    /// covers those with a name.
+    pub(crate) unnamed_properties: bool,
     /// Which objects more than one place can hold.
     pub(crate) shared_objects: SharedObjects,
 }
@@ -961,6 +972,7 @@ impl ProgramIndex {
                 .map(|function| unit_ids[&function.unit])
                 .collect(),
             units,
+            unnamed_properties: false,
             shared_objects: SharedObjects::default(),
         };
         index.shared_objects = SharedObjects::new(program, &index.bodies);
@@ -980,6 +992,12 @@ impl ProgramIndex {
                                     .push((caller as FnId, stmt_index as u32));
                             }
                         }
+                    }
+                    StmtKind::Load { step, .. } => {
+                        index.unnamed_properties |= *step == Step::Property;
+                    }
+                    StmtKind::Store { path, .. } => {
+                        index.unnamed_properties |= path.contains(&Step::Property);
                     }
                     StmtKind::Closure {
                         function: Some(Callee::Body(closure)),

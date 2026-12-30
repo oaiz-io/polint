@@ -7,8 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use oxc_ast::ast::{
     ArrowFunctionExpression, AssignmentExpression, AssignmentTarget, CallExpression, Class,
     ClassElement, ExportDefaultDeclaration, ExportDefaultDeclarationKind, Expression,
-    FormalParameters, Function, IdentifierReference, ImportExpression, MethodDefinitionKind,
-    NewExpression, ObjectProperty, Program, PropertyKey, PropertyKind, Statement, TSType,
+    FormalParameters, Function, IdentifierReference, ImportExpression, JSXAttribute,
+    JSXAttributeItem, JSXAttributeName, JSXChild, JSXElement, JSXElementName, JSXOpeningElement,
+    JSXOpeningFragment, JSXSpreadAttribute, MethodDefinitionKind, NewExpression, ObjectProperty,
+    Program, PropertyKey, PropertyKind, ReturnStatement, Statement, StaticMemberExpression, TSType,
     TSTypeName, TaggedTemplateExpression, UpdateExpression, VariableDeclaration,
     VariableDeclarator,
 };
@@ -34,8 +36,18 @@ pub(crate) const SPREAD_ARGUMENT: &str = "spread argument";
 pub(crate) const NAMES: &str = "property name";
 /// The projection of an iterable that stands for each value it yields.
 pub(crate) const ITERATED: &str = "iterator element";
+/// What the projection of an iterable starts with that stands for the value it
+/// yields at one position, which follows.
+pub(crate) const YIELDED: &str = "iterator element ";
 /// The projection of a class that stands for what it inherits from its parent.
 pub(crate) const INHERITED: &str = "inherited properties";
+
+/// What the projection of an object starts with that stands for either of two
+/// properties: `o[c ? "a" : "b"]`. Their names follow, with [`OR`] between them.
+pub(crate) const EITHER: &str = "either property ";
+pub(crate) const OR: char = '\n';
+/// What the name of a plain tag starts with, as the root of a place.
+pub(crate) const TAG: &str = "jsx#";
 
 /// A source span as byte offsets, the key bodies are found by.
 pub(crate) type Bytes = (u32, u32);
@@ -104,6 +116,21 @@ pub(crate) struct FileSyntax {
     pub(crate) constructions: BTreeSet<CallSiteId>,
     /// Method calls on text, a regular expression or an array.
     pub(crate) plain_receivers: BTreeSet<CallSiteId>,
+    /// The attributes of tags, by name, or [`SPREAD`] for `{...value}`. The lowering
+    /// gives each one with a value a call: the callee is the tag, and the argument
+    /// the value.
+    pub(crate) attributes: BTreeMap<CallSiteId, String>,
+    /// The attributes a page certainly gets as they are written: nothing later in
+    /// the tag can replace one, and nothing else gets the tag, which could change it.
+    pub(crate) unchanged: BTreeSet<CallSiteId>,
+    /// The tags. The lowering gives one that runs a component or a handler a call
+    /// with the object of its attributes and children.
+    pub(crate) elements: BTreeSet<CallSiteId>,
+    /// The functions the file's tags can call to make an element.
+    pub(crate) factories: Vec<String>,
+    /// The file names `Symbol.iterator`: an object of the program can say itself
+    /// what iterating it gives.
+    pub(crate) iterates: bool,
     /// Every call and callable written in the file, to find what was not lowered.
     pub(crate) calls: BTreeMap<CallSiteId, Span>,
 }
@@ -119,6 +146,8 @@ pub(super) fn read_syntax(program: &Program<'_>, source: &str) -> FileSyntax {
     };
     reader.visit_program(program);
     reader.out.plain_receivers = plain_receivers(program, source);
+    let runtime = crate::ts::jsx::Runtime::read(program, source);
+    reader.out.factories = runtime.factories.iter().map(ToString::to_string).collect();
     reader.out
 }
 
@@ -191,10 +220,77 @@ impl Reader<'_> {
         }
     }
 
+    /// Notes the attributes of a tag a function returns, by itself or inside of
+    /// plain tags. A component can change its children, and a call its arguments.
+    fn returned(&mut self, value: &Expression<'_>) {
+        match value.get_inner_expression() {
+            Expression::JSXElement(element) => self.returned_tag(element),
+            Expression::JSXFragment(fragment) => self.returned_children(&fragment.children),
+            Expression::ConditionalExpression(choice) => {
+                self.returned(&choice.consequent);
+                self.returned(&choice.alternate);
+            }
+            Expression::LogicalExpression(choice) => {
+                self.returned(&choice.left);
+                self.returned(&choice.right);
+            }
+            _ => {}
+        }
+    }
+
+    fn returned_tag(&mut self, element: &JSXElement<'_>) {
+        let tag = &element.opening_element;
+        let plain = matches!(
+            tag.name,
+            JSXElementName::Identifier(_) | JSXElementName::NamespacedName(_)
+        );
+        if !plain {
+            return;
+        }
+        let mut later = BTreeSet::new();
+        for attribute in tag.attributes.iter().rev() {
+            match attribute {
+                JSXAttributeItem::Attribute(attribute) => {
+                    if later.insert(attribute_name(&attribute.name)) {
+                        let site = call_site_for_span(attribute.span);
+                        self.out.unchanged.insert(site);
+                    }
+                }
+                // It can hold any of those before it.
+                JSXAttributeItem::SpreadAttribute(_) => break,
+            }
+        }
+        self.returned_children(&element.children);
+    }
+
+    fn returned_children(&mut self, children: &[JSXChild<'_>]) {
+        for child in children {
+            match child {
+                JSXChild::Element(element) => self.returned_tag(element),
+                JSXChild::Fragment(fragment) => self.returned_children(&fragment.children),
+                JSXChild::ExpressionContainer(container) => {
+                    if let Some(value) = container.expression.as_expression() {
+                        self.returned(value);
+                    }
+                }
+                JSXChild::Spread(_) | JSXChild::Text(_) => {}
+            }
+        }
+    }
+
     fn call(&mut self, span: Span) -> CallSiteId {
         let site = call_site_for_span(span);
         self.out.calls.insert(site, span);
         site
+    }
+}
+
+fn attribute_name(name: &JSXAttributeName<'_>) -> String {
+    match name {
+        JSXAttributeName::Identifier(name) => name.name.to_string(),
+        JSXAttributeName::NamespacedName(name) => {
+            format!("{}:{}", name.namespace.name, name.name.name)
+        }
     }
 }
 
@@ -230,8 +326,18 @@ impl<'a> Visit<'a> for Reader<'_> {
         let shape = self.enter(function.span, Some(&function.params));
         shape.arrow = true;
         shape.asynchronous = function.r#async;
+        if let Some(value) = function.get_expression() {
+            self.returned(value);
+        }
         walk::walk_arrow_function_expression(self, function);
         self.functions.pop();
+    }
+
+    fn visit_return_statement(&mut self, statement: &ReturnStatement<'a>) {
+        if let Some(value) = &statement.argument {
+            self.returned(value);
+        }
+        walk::walk_return_statement(self, statement);
     }
 
     fn visit_variable_declarator(&mut self, declarator: &VariableDeclarator<'a>) {
@@ -407,6 +513,34 @@ impl<'a> Visit<'a> for Reader<'_> {
     fn visit_tagged_template_expression(&mut self, tagged: &TaggedTemplateExpression<'a>) {
         self.call(normalized_tagged_template_span(tagged));
         walk::walk_tagged_template_expression(self, tagged);
+    }
+
+    fn visit_static_member_expression(&mut self, member: &StaticMemberExpression<'a>) {
+        let name = member.property.name.as_str();
+        self.out.iterates |= matches!(name, "iterator" | "asyncIterator");
+        walk::walk_static_member_expression(self, member);
+    }
+
+    fn visit_jsx_opening_element(&mut self, tag: &JSXOpeningElement<'a>) {
+        self.out.elements.insert(call_site_for_span(tag.span));
+        walk::walk_jsx_opening_element(self, tag);
+    }
+
+    fn visit_jsx_opening_fragment(&mut self, tag: &JSXOpeningFragment) {
+        self.out.elements.insert(call_site_for_span(tag.span));
+    }
+
+    fn visit_jsx_spread_attribute(&mut self, spread: &JSXSpreadAttribute<'a>) {
+        let site = call_site_for_span(spread.span);
+        self.out.attributes.insert(site, SPREAD.to_string());
+        walk::walk_jsx_spread_attribute(self, spread);
+    }
+
+    fn visit_jsx_attribute(&mut self, attribute: &JSXAttribute<'a>) {
+        let name = attribute_name(&attribute.name);
+        let site = call_site_for_span(attribute.span);
+        self.out.attributes.insert(site, name);
+        walk::walk_jsx_attribute(self, attribute);
     }
 
     fn visit_import_expression(&mut self, import: &ImportExpression<'a>) {

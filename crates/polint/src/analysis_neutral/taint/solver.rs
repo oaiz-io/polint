@@ -20,6 +20,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, VecDeque, btree_map};
+use std::ops::Range;
 use std::time::Instant;
 
 use crate::analysis_neutral::taint::held::{
@@ -277,6 +278,10 @@ pub(crate) enum Given {
 #[derive(Clone, Debug)]
 pub(crate) struct Query {
     pub(crate) sources: Vec<SourceSpec>,
+    /// The sources that need not be what the question means by them.
+    pub(crate) uncertain: BTreeSet<usize>,
+    /// The properties of a call's result that are the source, where not all of it is.
+    pub(crate) parts: BTreeMap<usize, Vec<String>>,
     pub(crate) sinks: Vec<SinkSpec>,
     /// Callees whose result is clean whatever goes in (query barriers).
     pub(crate) sanitizers: Vec<Matcher>,
@@ -299,6 +304,8 @@ impl Default for Query {
     fn default() -> Self {
         Query {
             sources: Vec::new(),
+            uncertain: BTreeSet::new(),
+            parts: BTreeMap::new(),
             sinks: Vec::new(),
             sanitizers: Vec::new(),
             k: 2,
@@ -1589,7 +1596,7 @@ impl<'p> Solver<'p> {
             for source in &call.sources {
                 let function = self.program.function(*id);
                 let facts = self.call_source_facts(*id, *stmt, *source);
-                if call.possible_sources.contains(source) {
+                if call.possible_sources.contains(source) || self.query.uncertain.contains(source) {
                     possible.extend(facts);
                     continue;
                 }
@@ -1628,6 +1635,16 @@ impl<'p> Solver<'p> {
                 }
             }
         }
+        for source in &self.query.uncertain {
+            let source = &self.query.sources[*source];
+            if !matches!(source, SourceSpec::Parameter { .. }) {
+                continue;
+            }
+            for (id, function) in self.program.functions.iter().enumerate() {
+                let facts = self.body_source_facts(id as FnId, function, source);
+                possible.extend(facts.into_iter().map(|fact| (id as FnId, fact)));
+            }
+        }
         possible.retain(|fact| !certain.contains(fact));
         possible
     }
@@ -1647,7 +1664,13 @@ impl<'p> Solver<'p> {
                         Some(position) => Path::limited([Step::Result(*position)], k),
                         None => Path::EMPTY,
                     };
-                    out.push((function_id, Fact::new(*dst, path)));
+                    match self.query.parts.get(&source) {
+                        None => out.push((function_id, Fact::new(*dst, path))),
+                        Some(fields) => {
+                            let facts = self.field_facts(*dst, fields);
+                            out.extend(facts.map(|fact| (function_id, fact)));
+                        }
+                    }
                 }
             }
             SourceSpec::CallArgumentPointee { argument, .. } => {
@@ -1795,6 +1818,17 @@ impl<'p> Solver<'p> {
         hidden
     }
 
+    /// The facts for these properties of the object in a slot.
+    fn field_facts(&self, slot: Slot, fields: &[String]) -> impl Iterator<Item = Fact> {
+        fields.iter().map(move |field| {
+            let field = self.program.known_symbol(field).unwrap_or(UNUSED_NAME);
+            Fact::new(
+                slot,
+                Path::limited([Step::Deref, Step::Field(field)], self.query.k),
+            )
+        })
+    }
+
     /// The facts a parameter or named source seeds in one body.
     fn body_source_facts(
         &self,
@@ -1839,11 +1873,7 @@ impl<'p> Solver<'p> {
                         }
                         // What takes the parameter as a whole, or a field by a
                         // computed name, gets those no path names too.
-                        for field in fields {
-                            let field = self.program.known_symbol(field).unwrap_or(UNUSED_NAME);
-                            let path = Path::limited([Step::Deref, Step::Field(field)], k);
-                            out.push(Fact::new(*slot, path));
-                        }
+                        out.extend(self.field_facts(*slot, fields));
                     }
                 }
             }
@@ -1883,7 +1913,7 @@ impl<'p> Solver<'p> {
                         continue;
                     }
                     out.extend(dst.map(Fact::whole));
-                    if found.is_some_and(|call| call.known) {
+                    if shape.by_model || found.is_some_and(|call| call.known) {
                         continue;
                     }
                     // An unknown callee can also fill an object it is given, and
@@ -2140,8 +2170,12 @@ impl<'p> Solver<'p> {
                 self.fill_behind(frame, fact, value, &mut derived);
             }
             // Moves out of the fact's slot.
+            let settled = fact.path.steps().first() == Some(&Step::Settled);
             for edge_id in body.by_src[slot].iter().filter(|_| behind.is_none()) {
                 let edge = &body.edges[*edge_id as usize];
+                if settled && function.unsure.awaited.contains(&edge.stmt) {
+                    continue;
+                }
                 if let Some(mut path) =
                     forward(&fact.path, edge.src_path.steps(), edge.dst_path.steps(), k)
                 {
@@ -2745,7 +2779,7 @@ impl<'p> Solver<'p> {
             self.share_with_arguments(id, fact, &mut derived);
             let unseen = derived
                 .drain(..)
-                .any(|(fact, _)| !text.contains(&fact.slot) && !self.holds(frame, fact));
+                .any(|(fact, _)| !text.contains(&fact.slot) && !self.may_hold(frame, fact));
             if unseen {
                 first = Some(first.map_or(line, |first| first.min(line)));
             }
@@ -3330,7 +3364,9 @@ impl<'p> Solver<'p> {
                 }
             }
         }
+        let said = own_result || !propagators.is_empty() || !cleaning.is_empty();
         if (unmodelled || (propagators.is_empty() && !own_result))
+            && !(shape.by_model && said)
             && let Some(dst) = dst
             && position.is_some()
         {
@@ -3761,8 +3797,29 @@ impl<'p> Solver<'p> {
     /// Whether a frame holds a fact, or a shorter path that covers it.
     fn holds(&self, frame: usize, fact: Fact) -> bool {
         let facts = &self.frames[frame].facts;
-        (0..=fact.path.len())
-            .any(|len| facts.contains(&Fact::new(fact.slot, fact.path.prefix(len))))
+        let covered = |path: Path| {
+            (0..=path.len()).any(|len| facts.contains(&Fact::new(fact.slot, path.prefix(len))))
+        };
+        covered(fact.path) || self.unnamed(fact).is_some_and(covered)
+    }
+
+    /// Whether a frame holds a fact, or one on a property that a step of any name can
+    /// mean: the value was read from there.
+    fn may_hold(&self, frame: usize, fact: Fact) -> bool {
+        self.holds(frame, fact)
+            || fact.path.steps().contains(&Step::Property)
+                && self.frames[frame].facts.iter().any(|held| {
+                    held.slot == fact.slot
+                        && held.path.len() <= fact.path.len()
+                        && same_steps(held.path.steps(), fact.path.steps())
+                })
+    }
+
+    /// The path of a fact without the names of its properties, in a program where a
+    /// fact on a property of any name can cover it.
+    fn unnamed(&self, fact: Fact) -> Option<Path> {
+        let unnamed = self.index.unnamed_properties;
+        unnamed.then(|| fact.path.unnamed()).flatten()
     }
 
     /// A fact's origin in a traced frame, with the batch it was derived in: its
@@ -3773,11 +3830,17 @@ impl<'p> Solver<'p> {
         if let Some((origin, batch)) = origins.get(&fact) {
             return Some((fact, *origin, *batch));
         }
-        (0..fact.path.len()).find_map(|len| {
-            let prefix = Fact::new(fact.slot, fact.path.prefix(len));
-            origins
-                .get(&prefix)
-                .map(|(origin, batch)| (prefix, *origin, *batch))
+        let covering = |path: Path, lens: Range<usize>| {
+            lens.into_iter().find_map(|len| {
+                let prefix = Fact::new(fact.slot, path.prefix(len));
+                origins
+                    .get(&prefix)
+                    .map(|(origin, batch)| (prefix, *origin, *batch))
+            })
+        };
+        covering(fact.path, 0..fact.path.len()).or_else(|| {
+            let path = self.unnamed(fact)?;
+            covering(path, 0..path.len() + 1)
         })
     }
 

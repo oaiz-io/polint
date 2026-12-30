@@ -54,7 +54,9 @@ use crate::analysis::refined_calls::provider::REFINED_CALLS_PROVIDER_ID;
 use crate::analysis::refined_calls::store::{RefinedCallOutput, RefinedCallStore};
 use crate::analysis::semantic_graph::constraints::ConstraintFact;
 use crate::analysis::semantic_graph::facts::{SemanticEdgeFact, SemanticNodeFact};
-use crate::analysis::semantic_graph::store::{SemanticGraphOutput, SemanticGraphStore};
+use crate::analysis::semantic_graph::store::{
+    LibraryCall, SemanticGraphOutput, SemanticGraphStore,
+};
 use crate::analysis::solver::budget::BudgetStatus;
 use crate::analysis::solver::facts::DerivedEdgeFact;
 use crate::analysis::solver::store::{SolverOutput, SolverStore};
@@ -224,6 +226,9 @@ pub struct AnalysisDb {
     deferred_metric_metadata: bool,
     /// The TypeScript data-flow models, when the run's plan reads data flow.
     ts_flow_models: Option<Arc<crate::flow_models::FlowModels>>,
+    /// A rule of the run asks for flows over TypeScript, so the graph keeps the names
+    /// of library calls the call graph does not show.
+    reads_flow_names: bool,
     corrected_calls: Option<Arc<CorrectedCalls>>,
     corrections_report: Option<Arc<crate::corrections::Report>>,
     defer_syntax_metadata: bool,
@@ -259,6 +264,7 @@ impl Clone for AnalysisDb {
             deferred_syntax_metadata: self.deferred_syntax_metadata.clone(),
             deferred_metric_metadata: self.deferred_metric_metadata,
             ts_flow_models: self.ts_flow_models.clone(),
+            reads_flow_names: self.reads_flow_names,
             corrected_calls: self.corrected_calls.clone(),
             corrections_report: self.corrections_report.clone(),
             defer_syntax_metadata: self.defer_syntax_metadata,
@@ -400,6 +406,7 @@ impl Default for AnalysisDb {
             changeset: None,
             deferred_syntax_metadata: Vec::new(),
             ts_flow_models: None,
+            reads_flow_names: false,
             corrected_calls: None,
             corrections_report: None,
             deferred_metric_metadata: false,
@@ -1753,6 +1760,10 @@ impl AnalysisDb {
 
     pub(crate) fn semantic_edges(&self) -> &[SemanticEdgeFact] {
         self.semantic_graph_store_inner().edges()
+    }
+
+    pub(crate) fn set_reads_flow_names(&mut self, reads: bool) {
+        self.reads_flow_names = reads;
     }
 
     pub(crate) fn semantic_constraints(&self) -> &[ConstraintFact] {
@@ -7551,6 +7562,14 @@ impl crate::analysis_neutral::AnalysisHost for AnalysisDb {
 
     fn skip_in_memory_digests(&self) -> bool {
         self.skip_in_memory_digests
+    }
+
+    fn reads_flow_names(&self) -> bool {
+        self.reads_flow_names
+    }
+
+    fn library_calls(&self) -> &[LibraryCall] {
+        self.semantic_graph_store_inner().library_calls()
     }
 
     fn skip_deep_fact_metadata(&self) -> bool {

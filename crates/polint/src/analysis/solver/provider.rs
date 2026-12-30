@@ -404,6 +404,7 @@ mod tests {
         let mut db = AnalysisDb::new();
         let interner = db.stable_key_interner();
         let graph = SemanticGraphOutput {
+            library_calls: Vec::new(),
             nodes: vec![
                 node(&interner, 0, "node|function|a"),
                 node(&interner, 1, "node|function|b"),

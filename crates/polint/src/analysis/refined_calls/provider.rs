@@ -602,6 +602,7 @@ mod solver_projection_tests {
         })
         .expect("valid calls");
         db.replace_semantic_graph_facts(SemanticGraphOutput {
+            library_calls: Vec::new(),
             nodes: vec![
                 semantic_node(
                     &db,
@@ -701,6 +702,7 @@ mod solver_projection_tests {
         })
         .expect("valid calls");
         db.replace_semantic_graph_facts(SemanticGraphOutput {
+            library_calls: Vec::new(),
             nodes: vec![
                 semantic_node(
                     &db,
@@ -925,6 +927,7 @@ mod solver_projection_tests {
         })
         .expect("valid calls");
         db.replace_semantic_graph_facts(SemanticGraphOutput {
+            library_calls: Vec::new(),
             nodes: vec![
                 semantic_node(
                     &db,

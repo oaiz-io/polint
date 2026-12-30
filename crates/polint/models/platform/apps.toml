@@ -12,28 +12,81 @@ jsx_runtime = ["react#createElement", "react#default.createElement"]
 
 # @oaiz/sdk 0.1.4649, createClient overloads and OaizAuth
 [[app.factories]]
-name = "@oaiz/sdk#createClient"
+names = ["@oaiz/sdk#createClient"]
 result = "@oaiz/sdk#client"
 methods = ["from", "rpc", "auth.signIn", "auth.signOut", "auth.getUser", "auth.getSession", "auth.onSignOut", "events.publish"]
 
 # @types/react 19.3.3. useCallback preserves identity. Its callback may
 # run later through a consumer, never as part of memoizing the function.
 [[app.callbacks]]
-names = [
-    "react#useEffect", "react#useMemo",
-    "react#default.useEffect", "react#default.useMemo",
-    "react#default.default.useEffect", "react#default.default.useMemo",
-]
+names = ["react#useEffect", "react#default.useEffect", "react#default.default.useEffect"]
 paths = [""]
+
+[[app.callbacks]]
+names = ["react#useMemo", "react#default.useMemo", "react#default.default.useMemo"]
+paths = [""]
+[app.callbacks.value]
+calls = [{ param = 0 }]
+returns = ["$call0"]
+
+[[app.callbacks]]
+flow = true
+names = ["react#useState", "react#default.useState", "react#default.default.useState"]
+paths = [""]
+value = { operation = "state" }
+
+# The action gets the state before it and what was submitted.
+[[app.callbacks]]
+flow = true
+names = ["react#useActionState", "react#default.useActionState", "react#default.default.useActionState"]
+paths = [""]
+[app.callbacks.value]
+allocate = "array"
+calls = [
+    { param = 0, args = ["$param1", "$open"] },
+    { param = 0, args = ["$call0", "$open"] },
+    { param = 0, args = ["$call0.$fulfilled", "$open"] },
+]
+stores = [
+    { base = "$result", field = "0", value = "$param1" },
+    { base = "$result", field = "0", value = "$call0" },
+    { base = "$result", field = "0", value = "$call0.$fulfilled" },
+    { base = "$result", field = "0", value = "$call2" },
+    { base = "$result", field = "0", value = "$call2.$fulfilled" },
+    { base = "$result", field = "1", value = "$open" },
+]
+
+[[app.callbacks]]
+flow = true
+names = ["react#useSyncExternalStore", "react#default.useSyncExternalStore", "react#default.default.useSyncExternalStore"]
+paths = [""]
+param = 1
+[app.callbacks.value]
+calls = [{ param = 1 }]
+returns = ["$call0"]
 
 [[app.callbacks]]
 names = ["react#useCallback", "react#default.useCallback", "react#default.default.useCallback"]
 paths = []
 identity = true
 
-# @tanstack/react-query and @tanstack/query-core 5.108.7
+# @tanstack/react-query and @tanstack/query-core 5.109.0. The function gets the key
+# and the meta of the options. Another query of the same key, or code that sets its
+# data, can give the result too.
 [[app.callbacks]]
-names = ["@tanstack/react-query#useQuery", "@tanstack/react-query#useSuspenseQuery", "@tanstack/react-query#useInfiniteQuery", "@tanstack/react-query#useSuspenseInfiniteQuery"]
+names = ["@tanstack/react-query#useQuery", "@tanstack/react-query#useSuspenseQuery"]
+paths = ["queryFn"]
+[app.callbacks.value]
+allocate = "object"
+calls = [{ param = 0, args = ["$param0"] }, { param = 0, args = ["$open"] }]
+returns = ["$open"]
+stores = [
+    { base = "$result", field = "data", value = "$call0" },
+    { base = "$result", field = "data", value = "$call0.$fulfilled" },
+]
+
+[[app.callbacks]]
+names = ["@tanstack/react-query#useInfiniteQuery", "@tanstack/react-query#useSuspenseInfiniteQuery"]
 paths = ["queryFn"]
 
 [[app.callbacks]]
@@ -50,3 +103,65 @@ descend = "$elements.children"
 [[app.callbacks]]
 names = ["react-router-dom#Route", "react-router#Route"]
 paths = ["loader", "Component"]
+
+# Rows with `flow` are for the data flow only. They are read when a rule asks for
+# flows, and the call graph does not show what they add.
+
+# @oaiz/sdk 0.1.5030, OaizAppClient and OaizClient
+[[app.factories]]
+flow = true
+names = ["@oaiz/sdk#client.database"]
+result = "@oaiz/sdk#client"
+methods = [
+    "bucket", "database", "listUsers", "files.upload", "files.get", "files.download",
+    "eventFiles.upload", "eventFiles.blob", "eventFiles.download",
+    "runs.start", "runs.follow", "runs.get", "runs.list", "tools.run", "llm.call",
+    "chat.send", "chat.approve", "chat.decline", "chat.sessions.get", "chat.sessions.list",
+    "conversations.send", "conversations.history", "conversations.follow",
+]
+
+# OaizBucket
+[[app.factories]]
+flow = true
+names = ["@oaiz/sdk#client.bucket"]
+result = "@oaiz/sdk#client.bucket"
+methods = ["upload", "list", "get", "download", "remove", "search", "text"]
+
+# OaizQueryBuilder and the builders its methods give: each gives a builder again.
+[[app.factories]]
+flow = true
+names = [
+    "@oaiz/sdk#client.from", "@oaiz/sdk#query.select", "@oaiz/sdk#query.insert",
+    "@oaiz/sdk#query.upsert", "@oaiz/sdk#query.update", "@oaiz/sdk#query.delete",
+    "@oaiz/sdk#query.eq", "@oaiz/sdk#query.neq", "@oaiz/sdk#query.gt", "@oaiz/sdk#query.gte",
+    "@oaiz/sdk#query.lt", "@oaiz/sdk#query.lte", "@oaiz/sdk#query.like", "@oaiz/sdk#query.ilike",
+    "@oaiz/sdk#query.in", "@oaiz/sdk#query.is", "@oaiz/sdk#query.not", "@oaiz/sdk#query.or",
+    "@oaiz/sdk#query.order", "@oaiz/sdk#query.limit", "@oaiz/sdk#query.range",
+    "@oaiz/sdk#query.single",
+]
+result = "@oaiz/sdk#query"
+methods = [
+    "select", "insert", "upsert", "update", "delete", "eq", "neq", "gt", "gte", "lt", "lte",
+    "like", "ilike", "in", "is", "not", "or", "order", "limit", "range", "single",
+]
+
+# A pair: the state, and what sets it, to a value or to what a function makes of the
+# state before.
+[[app.factories]]
+flow = true
+names = ["react#useState", "react#default.useState", "react#default.default.useState"]
+result = "react#state"
+methods = ["1"]
+
+[[app.callbacks]]
+flow = true
+names = ["react#state.1"]
+paths = [""]
+value = { operation = "set_state" }
+
+# react-router 6.30.6, NavigateFunction
+[[app.factories]]
+flow = true
+names = ["react-router-dom#useNavigate", "react-router#useNavigate"]
+result = "react-router#navigate"
+methods = []

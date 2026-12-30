@@ -1599,7 +1599,11 @@ impl AnalysisKernel {
         let prepared_ts_package_projection = if use_package_graphs
             && enabled_providers.contains("polint.semantic_graph")
             && let Some(selected) = selected_ts.as_ref()
-        {
+            // A stored graph does not have the names of library calls flows read.
+            && !(provider::graph_data_flow_requested(input.plan, &db)
+                && crate::ts::constraints::platform::names_calls_for_flows(
+                    selected.resolved_requests.keys().map(|(_, module, _)| module.as_str()),
+                )) {
             let solver_budget = provider::solver_budget_from_loaded(input.loaded);
             package_graphs::prepare_ts_package_graph_projection(
                 input.loaded,

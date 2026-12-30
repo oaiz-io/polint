@@ -59,16 +59,18 @@ impl Repo {
     }
 
     fn analyse(&self) -> AnalysisDb {
+        self.analyse_for(
+            &["calls", "control_flow", "dataflow", "call_graph"],
+            &Cache::new("", false),
+        )
+    }
+
+    fn analyse_for(&self, capabilities: &[&str], cache: &Cache) -> AnalysisDb {
         let loaded = load_config(self.0.path()).expect("config loads");
-        let plan = AnalysisPlan::from_capability_names_for_test(&[
-            "calls",
-            "control_flow",
-            "dataflow",
-            "call_graph",
-        ]);
+        let plan = AnalysisPlan::from_capability_names_for_test(capabilities);
         AnalysisKernel::run(KernelInput {
             loaded: &loaded,
-            cache: &Cache::new("", false),
+            cache,
             config_digest: "config",
             rule_digest: "rules",
             plan: &plan,
@@ -468,6 +470,70 @@ fn a_rejected_call_is_no_sink_by_its_written_name() {
     let call = ("member", "table.save(input())");
     repo.review(Vec::new(), vec![repo.edge(call, "save")]);
     assert_eq!(flows(&repo.analyse()), 0);
+}
+
+/// Flows read more names of library calls than the call graph shows. A correction
+/// works the same beside them: with and without a rule that asks for flows, where the
+/// run may use stored graphs of packages, and from a warm cache.
+#[test]
+fn corrections_stand_beside_the_library_names_flows_read() {
+    let repo = Repo::new();
+    let source = "\
+const { createClient } = require('@oaiz/sdk');
+const client = createClient({});
+function input() { return 'x'; }
+function save(value) { return client.from('notes').select('text').insert(value); }
+function load(value) { return value; }
+function direct(value) { return save(value); }
+module.exports = { go() { return direct(input()); } };
+";
+    repo.install("node_modules/dep", "1.0.0", source);
+    repo.write("src/main.js", "require('dep').go();\n");
+    let flows = |db: &AnalysisDb| {
+        let spec = FlowSpec::new()
+            .source(FlowSource::call_result("input"))
+            .sink(FlowSink::model("oaiz_write"));
+        let answer = crate::flow_queries::flows(db, &spec);
+        (answer.flows.len(), answer.is_complete())
+    };
+    let said = |db: &AnalysisDb| {
+        let report = db.corrections_report();
+        let said = report
+            .map(|report| report.diagnostics())
+            .unwrap_or_default();
+        said.into_iter().map(|it| it.message).collect::<Vec<_>>()
+    };
+    let calls = ["call_graph"];
+    let both = ["call_graph", "dataflow"];
+    let edge = |target| repo.edge(DIRECT, target);
+    let (save, load) = (edge("save"), edge("load"));
+    for stored in [false, true] {
+        repo.write(
+            ".polint.toml",
+            &format!("[languages.ts]\npackage_graphs = {stored}\nentries = [\"src/main.js\"]\nloader = \"node\"\n"),
+        );
+        let _ = std::fs::remove_dir_all(repo.0.path().join(".polint/corrections"));
+        let kept = tempfile::tempdir().expect("tempdir");
+        let cache = Cache::new(kept.path(), true);
+        let engine = edges(&repo.analyse_for(&calls, &cache));
+        assert_eq!(edges(&repo.analyse_for(&both, &cache)), engine);
+        assert_eq!(flows(&repo.analyse_for(&both, &cache)).0, 1);
+        for (added, rejected, found) in [
+            (Vec::new(), vec![save.clone()], 0),
+            (vec![load.clone()], Vec::new(), 1),
+        ] {
+            repo.review(added, rejected);
+            let beside = repo.analyse_for(&both, &cache);
+            let alone = repo.analyse_for(&calls, &cache);
+            assert_eq!(outcomes(&beside), [(State::Applied, None)], "{stored}");
+            assert_eq!(outcomes(&alone), outcomes(&beside));
+            assert_eq!(said(&alone), said(&beside));
+            assert_eq!(edges(&alone), edges(&beside));
+            assert_ne!(edges(&beside), engine);
+            assert_eq!(engine_edges(&beside), engine);
+            assert_eq!(flows(&beside), (found, false), "{stored}");
+        }
+    }
 }
 
 /// One of two targets is rejected at a call that is written with its name.

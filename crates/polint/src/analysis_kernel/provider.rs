@@ -935,6 +935,8 @@ impl Provider for SemanticGraphProvider {
                 )
             });
         let go_points_to = !isolated_package_build && go_points_to;
+        let flows = !isolated_package_build && graph_data_flow_requested(&ctx.plan, ctx.db);
+        ctx.db.set_reads_flow_names(flows);
         let derivation =
             crate::analysis::semantic_graph::provider::derive_semantic_graph_with_options(
                 ctx.db,

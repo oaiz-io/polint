@@ -45,7 +45,7 @@ See: `.planning/PROJECT.md` (updated 2026-07-10)
 Phase: 65
 Plan: 02 (R2 only)
 Status: R1 and R2 complete and code-review clean; broader Phase 65 remains open for R3-R6
-Last activity: 2026-12-26 - Completed quick task 261226-r58: Never save an empty cache entry from the GitHub Action
+Last activity: 2026-12-29 - Completed quick task 261229-icv: Answer `flows()` for React apps
 
 ### Active Milestone Phase Progress
 
@@ -63,6 +63,7 @@ Quick task **261116-bgb** fixes all three PR #138 review findings on `perf/js-ca
 
 | # | Description | Date | Commit | Directory |
 |---|-------------|------|--------|-----------|
+| 261229-icv | Answer `flows()` for React apps: values followed through props, state, hooks, queries and generators; sources and sinks of the browser, React Router and `@oaiz/sdk`; fewer false flows at `await` and in lists; Go answers unchanged | 2026-12-29 | pending | [261229-icv-react-data-flow](./quick/261229-icv-react-data-flow/) |
 | 261226-r58 | Never save an empty cache entry from the GitHub Action, and retire the ones already stored; checked on hosted Linux, macOS and Windows runners | 2026-12-26 | 296937cf | [261226-r58-never-save-an-empty-cache-entry-from-the](./quick/261226-r58-never-save-an-empty-cache-entry-from-the/) |
 | 261226-ndp | Leave `research/` out of GitHub's source archive so the GitHub Action downloads faster; archive 108.9 → 9.5 MB, no other file changed | 2026-12-26 | 4dcf49c3 | [261226-ndp-leave-research-out-of-the-source-archive](./quick/261226-ndp-leave-research-out-of-the-source-archive/) |
 | 261214-g9f | Share validated Go and TS/JS syntax across Git worktrees with automatic soft retention; verify concurrent reads, crash recovery and 75-checkout rotation | 2026-12-14 | pending | [261214-g9f-share-validated-syntax-across-git-worktr](./quick/261214-g9f-share-validated-syntax-across-git-worktr/) |

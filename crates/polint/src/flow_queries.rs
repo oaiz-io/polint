@@ -6,9 +6,7 @@ mod go_tests;
 #[cfg(all(test, feature = "lang-typescript"))]
 mod tests;
 
-use std::collections::BTreeMap;
-#[cfg(feature = "lang-typescript")]
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 use crate::analysis_neutral::taint::ir::{FlowProgram, FnId, Pos, ValueKinds};
@@ -91,6 +89,8 @@ fn ts_flows(db: &AnalysisDb, spec: &FlowSpec, answer: &mut FlowAnswer) {
 
     let origins = Query {
         sources: vec![SourceSpec::UnknownOrigin],
+        uncertain: BTreeSet::new(),
+        parts: BTreeMap::new(),
         // What the question calls a returned value is one its source's own
         // body returns, so it has no sink without a source.
         sinks: query
@@ -287,11 +287,20 @@ fn solve(
 /// The solver's query for a question.
 fn query(spec: &FlowSpec, models: Option<&Models>, deadline: Instant) -> Query {
     let mut sources = Vec::new();
+    let mut uncertain = BTreeSet::new();
+    let mut parts = BTreeMap::new();
     for source in &spec.sources {
         match &source.kind {
             FlowSourceKind::Model(kind) => {
-                if let Some(models) = models {
-                    sources.extend(models.sources_of_kind(kind));
+                let found = models.map(|models| models.sources_of_kind(kind));
+                for (source, model) in found.into_iter().flatten() {
+                    if model.certain == Some(false) {
+                        uncertain.insert(sources.len());
+                    }
+                    if !model.fields.is_empty() {
+                        parts.insert(sources.len(), model.fields.clone());
+                    }
+                    sources.push(source);
                 }
             }
             FlowSourceKind::CallResult(function) => sources.push(SourceSpec::CallResult {
@@ -352,6 +361,8 @@ fn query(spec: &FlowSpec, models: Option<&Models>, deadline: Instant) -> Query {
     });
     Query {
         sources,
+        uncertain,
+        parts,
         sinks,
         sanitizers: spec
             .sanitizers

@@ -21,6 +21,7 @@ use crate::analysis_neutral::entrypoints::facts::{EntrypointKind, EntrypointPrec
 use crate::analysis_neutral::ids::CallSiteId;
 use crate::analysis_neutral::lowering_index::LoweringIndex;
 use crate::analysis_neutral::refined_calls::facts::RefinedCallEdgeFact;
+use crate::analysis_neutral::semantic_graph::store::LibraryCall;
 use crate::analysis_neutral::taint::index::ProgramIndex;
 use crate::analysis_neutral::taint::ir::{
     Algorithm, CallMode, Callee, FlowFunction, FlowProgram, FnId, Operand, Pos, Slot, Step, Stmt,
@@ -71,6 +72,14 @@ impl TsFlowProgram {
     }
 }
 
+/// What a slot holds, where it is written there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// A constant that is written out, or a variable of the environment.
+    Plain,
+    Function,
+}
+
 /// What every body's translation reads, and what it leaves for the end.
 struct Lowering<'db> {
     program: FlowProgram,
@@ -87,6 +96,8 @@ struct Lowering<'db> {
     by_span: HashMap<(FileId, Bytes), FunctionId>,
     /// The call graph's rows for each call, by where the call is written.
     edges: HashMap<(FileId, Bytes, FunctionId), Vec<&'db RefinedCallEdgeFact>>,
+    /// The library functions a call can be that the call graph does not show.
+    library: HashMap<(FileId, Bytes), Vec<&'db LibraryCall>>,
     /// The modules a file requests, by where the specifier is written.
     requests: HashMap<(FileId, u32), Module<'db>>,
     /// The names a file imports.
@@ -97,18 +108,43 @@ struct Lowering<'db> {
     /// Reads of what another file exports, with the cell.
     loaded: Vec<(FnId, Slot, String)>,
     handlers: HashMap<FunctionId, Handler>,
+    /// The functions a plain tag runs with an event.
+    handled: Vec<String>,
     accessors: Accessors,
     /// Bodies code outside the program can always call.
     outside_calls: Vec<String>,
     reads: Vec<PropertyRead>,
     writes: Vec<PropertyWrite>,
     lengths: Vec<(FnId, Length)>,
+    /// Array patterns' reads: the object, the result, and where it is written.
+    positions: Vec<(FnId, (Operand, Slot, Pos))>,
+    /// Slots that hold a constant or a function written there.
+    held: HashMap<(FnId, Slot), Held>,
+    /// Writes of an element to any position of a list, which count only when code the
+    /// program does not show gets the list.
+    anywhere: Vec<(FnId, Slot, u32)>,
+    /// Writes of an unknown value to a state, by the call that gives it, and the states
+    /// whose function is used other than to call it.
+    /// A call site is only told apart from the others of its file.
+    states: Vec<(FnId, (FileId, CallSiteId), u32)>,
+    used_states: HashSet<(FileId, CallSiteId)>,
+    /// Slots with text only, below which nothing can be written.
+    plain: HashSet<(FnId, Slot)>,
+    /// The functions given to hooks, each with the slot for what the hook gives if
+    /// it is another function than the call graph names.
+    others: Vec<(FnId, Slot, Slot)>,
+    /// The components of tags, each with the call for what else the tag can be.
+    tags: Vec<(FnId, Slot, u32)>,
     created: Vec<(FnId, Created)>,
     /// Properties some statement assigns, so a read may see the new value.
     assigned: BTreeSet<Sym>,
     /// Each class's methods, by the class's name.
     methods: BTreeMap<String, Vec<String>>,
     unread: Vec<Unread>,
+    /// Some object of the program can say itself what iterating it gives.
+    iterates: bool,
+    /// The files with code that is run from text, which can write any variable.
+    unseen_writers: HashSet<String>,
 }
 
 /// A requested module: its specifier without `node:`, and the scanned file it
@@ -250,6 +286,13 @@ impl<'db> Lowering<'db> {
                 edges.entry(*site).or_default().push(edge);
             }
         }
+        let mut library: HashMap<_, Vec<_>> = HashMap::new();
+        for call in db.library_calls() {
+            library
+                .entry((call.file, call.span))
+                .or_default()
+                .push(call);
+        }
         let scripts: HashMap<_, _> = db
             .module_nodes()
             .iter()
@@ -351,21 +394,33 @@ impl<'db> Lowering<'db> {
             bindings: Vec::new(),
             by_span,
             edges,
+            library,
             requests,
             imports,
             declared,
             exported,
             loaded: Vec::new(),
             handlers,
+            handled: Vec::new(),
             accessors: Accessors::default(),
             outside_calls: Vec::new(),
             reads: Vec::new(),
             writes: Vec::new(),
             lengths: Vec::new(),
+            positions: Vec::new(),
+            held: HashMap::new(),
+            anywhere: Vec::new(),
+            states: Vec::new(),
+            used_states: HashSet::new(),
+            plain: HashSet::new(),
+            others: Vec::new(),
+            tags: Vec::new(),
             created: Vec::new(),
             assigned: BTreeSet::new(),
             methods: BTreeMap::new(),
             unread: Vec::new(),
+            iterates: false,
+            unseen_writers: HashSet::new(),
         }
     }
 
@@ -414,16 +469,38 @@ impl<'db> Lowering<'db> {
         }
     }
 
+    /// Takes the unknown value from the states that only calls polint follows set.
+    fn close_states(&mut self) {
+        for (id, call, stmt) in std::mem::take(&mut self.states) {
+            let function = &mut self.program.functions[id as usize];
+            let kind = &mut function.stmts[stmt as usize].kind;
+            if let StmtKind::Store {
+                value: Operand::Slot(unknown),
+                ..
+            } = *kind
+                && !self.used_states.contains(&call)
+            {
+                function.unsure.outside.remove(&unknown);
+                let (dst, src) = (unknown, Operand::Const(0));
+                *kind = StmtKind::Copy { dst, src };
+            }
+        }
+    }
+
     fn finish(mut self) -> TsFlowProgram {
         self.mark_unwritten();
+        self.settle_variables();
+        self.read_positions();
         self.read_lengths();
         self.name_constructors();
         self.call_accessors();
+        self.close_states();
         self.state_facts();
+        self.type_events();
         self.program.link();
-        let index = ProgramIndex::new(&self.program);
+        let mut index = ProgramIndex::new(&self.program);
         names::settle(&mut self, &index);
-        exposure::settle(&mut self, &index);
+        exposure::settle(&mut self, &mut index);
         self.unread.sort();
         self.unread.dedup();
         TsFlowProgram {
@@ -437,7 +514,7 @@ impl<'db> Lowering<'db> {
     /// argument of each call, and a value refers to an object. The language has no
     /// address of a variable; only the cells of shared variables hold one here.
     fn state_facts(&mut self) {
-        for function in &mut self.program.functions {
+        for (id, function) in self.program.functions.iter_mut().enumerate() {
             function.receiver = true;
             for (at, stmt) in function.stmts.iter().enumerate() {
                 if matches!(stmt.kind, StmtKind::Call { .. }) {
@@ -447,13 +524,121 @@ impl<'db> Lowering<'db> {
             }
             let cells = &function.globals;
             let class = |slot| {
-                if cells.contains_key(&slot) {
+                if self.plain.contains(&(id as FnId, slot)) {
+                    b't'
+                } else if cells.contains_key(&slot) {
                     b'.'
                 } else {
                     b'o'
                 }
             };
             function.classes = (0..function.slots).map(class).collect();
+        }
+    }
+
+    /// A variable every body only gives constants holds one too: nothing can be
+    /// written below it. Its value is still followed, since a question can ask for it
+    /// by the variable's name. One they only give functions of the program holds no
+    /// other.
+    fn settle_variables(&mut self) {
+        let held = std::mem::take(&mut self.held);
+        let mut cells: HashMap<String, Option<Held>> = HashMap::new();
+        for (id, function) in self.program.functions.iter().enumerate() {
+            let mut copies = None;
+            for stmt in &function.stmts {
+                if let StmtKind::Store {
+                    target: Operand::Slot(target),
+                    path,
+                    value,
+                } = &stmt.kind
+                    && path.as_slice() == [Step::Deref]
+                    && let Some(cell) = function.globals.get(target)
+                {
+                    let seen = !self.unseen_writers.contains(&function.unit);
+                    let slot = value.slot().filter(|_| seen);
+                    let copies = copies.get_or_insert_with(|| copies_into(function));
+                    let known = |slot| held.get(&(id as FnId, slot)).copied();
+                    let now = slot.and_then(|slot| held_by(slot, copies, &known, 0));
+                    let before = cells.entry(cell.clone()).or_insert(now);
+                    if *before != now {
+                        *before = None;
+                    }
+                }
+            }
+        }
+        let others = std::mem::take(&mut self.others);
+        let tags = std::mem::take(&mut self.tags);
+        // The functions of hooks and tags that a shared variable holds.
+        let mut asked: HashMap<(FnId, Slot), bool> = HashMap::new();
+        asked.extend(others.iter().map(|(id, given, _)| ((*id, *given), false)));
+        asked.extend(tags.iter().map(|(id, given, _)| ((*id, *given), false)));
+        for (id, function) in self.program.functions.iter_mut().enumerate() {
+            for stmt in &function.stmts {
+                let StmtKind::Load {
+                    dst,
+                    base: Operand::Slot(base),
+                    step: Step::Deref,
+                } = stmt.kind
+                else {
+                    continue;
+                };
+                let cell = function.globals.get(&base);
+                match cell.and_then(|cell| cells.get(cell)).copied().flatten() {
+                    Some(Held::Plain) => {
+                        function.unsure.text.insert(dst);
+                        self.plain.insert((id as FnId, dst));
+                    }
+                    Some(Held::Function) => {
+                        if let Some(known) = asked.get_mut(&(id as FnId, dst)) {
+                            *known = true;
+                        }
+                    }
+                    None => {}
+                }
+            }
+        }
+        for (id, given, other) in others {
+            if asked[&(id, given)] {
+                let function = &mut self.program.functions[id as usize];
+                function.unsure.outside.remove(&other);
+            }
+        }
+        for (id, component, other) in tags {
+            if asked[&(id, component)] {
+                let function = &mut self.program.functions[id as usize];
+                function.unsure.open.remove(&other);
+                let (dst, src) = (component, Operand::Const(0));
+                function.stmts[other as usize].kind = StmtKind::Copy { dst, src };
+            }
+        }
+    }
+
+    /// An array pattern reads the elements at its positions. In a program that
+    /// has an iterator of its own, any property can be what it yields.
+    fn read_positions(&mut self) {
+        let positions = std::mem::take(&mut self.positions);
+        if !self.iterates {
+            return;
+        }
+        for (function, (base, dst, pos)) in positions {
+            let function = &mut self.program.functions[function as usize];
+            function.unsure.may.insert(function.stmts.len() as u32);
+            let step = Step::Property;
+            let kind = StmtKind::Load { dst, base, step };
+            function.stmts.push(Stmt { kind, pos });
+        }
+    }
+
+    /// The first parameter of a handler of a tag is an event, unless its written
+    /// type says more.
+    fn type_events(&mut self) {
+        for name in std::mem::take(&mut self.handled) {
+            if let Some(id) = self.program.by_name.get(&name) {
+                let types = &mut self.program.functions[*id as usize].param_types;
+                if let Some(event) = types.get_mut(1).filter(|written| written.is_empty()) {
+                    *event = "react#Event".to_string();
+                }
+            }
         }
     }
 
@@ -610,6 +795,51 @@ impl<'db> Lowering<'db> {
             ..FlowFunction::default()
         });
     }
+}
+
+/// The slots each slot is a copy of, and none for one that gets a value another way.
+fn copies_into(function: &FlowFunction) -> HashMap<Slot, Option<Vec<Slot>>> {
+    let mut copies: HashMap<Slot, Option<Vec<Slot>>> = HashMap::new();
+    for stmt in &function.stmts {
+        match stmt.kind {
+            StmtKind::Copy {
+                dst,
+                src: Operand::Slot(src),
+            } => {
+                let sources = copies.entry(dst).or_insert_with(|| Some(Vec::new()));
+                if let Some(sources) = sources {
+                    sources.push(src);
+                }
+            }
+            StmtKind::Load { dst, .. }
+            | StmtKind::Alloc { dst }
+            | StmtKind::Alias { dst, .. }
+            | StmtKind::Closure { dst, .. }
+            | StmtKind::Call { dst: Some(dst), .. } => {
+                copies.insert(dst, None);
+            }
+            _ => {}
+        }
+    }
+    copies
+}
+
+/// What a slot holds, through a few copies: one side of `a || b` is a copy.
+fn held_by(
+    slot: Slot,
+    copies: &HashMap<Slot, Option<Vec<Slot>>>,
+    known: &impl Fn(Slot) -> Option<Held>,
+    depth: usize,
+) -> Option<Held> {
+    if let Some(held) = known(slot) {
+        return Some(held);
+    }
+    let sources = copies.get(&slot)?.as_ref().filter(|_| depth < 8)?;
+    let mut held = sources
+        .iter()
+        .map(|source| held_by(*source, copies, known, depth + 1));
+    let first = held.next()??;
+    held.all(|next| next == Some(first)).then_some(first)
 }
 
 /// The shared bodies for the accessors of one kind.

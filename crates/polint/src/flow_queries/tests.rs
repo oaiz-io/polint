@@ -1,10 +1,15 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Instant;
 
 use rayon::prelude::*;
 
+use crate::analysis_kernel::package_graphs::take_package_graph_run_stats_for_test;
 use crate::analysis_kernel::{AnalysisKernel, KernelInput};
+use crate::analysis_neutral::AnalysisHost;
+use crate::analysis_neutral::semantic_graph::store::SemanticGraphOutput;
 use crate::analysis_neutral::taint::ir::{FlowFunction, FlowProgram, Pos};
+use crate::analysis_neutral::taint::models::Place;
 use crate::analysis_neutral::taint::solver::{self, SinkSpec, SourceSpec};
 use crate::analysis_plan::AnalysisPlan;
 use crate::cache::Cache;
@@ -26,6 +31,33 @@ export function input(): string { return process.argv[2]; }
 declare const outside: any;
 ";
 
+/// The same for pages, asked which text of the page's address reaches a place of
+/// the page. A program of one file starts with [`PAGE_HEAD`].
+const PAGE_PROGRAMS: &str = include_str!("page_programs.txt");
+
+const PAGE_HEAD: &str =
+    "import { useActionState, useMemo, useState, useSyncExternalStore } from \"react\";
+import { useQuery } from \"@tanstack/react-query\";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from \"react-router-dom\";
+import { createClient } from \"@oaiz/sdk\";
+const client = createClient({ app: \"a\", database: \"d\" });
+const page = () => location.hash;
+declare const outside: any;
+";
+
+/// The kinds of the places a page puts a value in.
+const PAGE_SINKS: [&str; 9] = [
+    "link",
+    "navigation",
+    "resource",
+    "html",
+    "download",
+    "storage",
+    "oaiz_write",
+    "oaiz_event",
+    "oaiz_action",
+];
+
 struct Program {
     name: &'static str,
     truth: &'static str,
@@ -34,9 +66,9 @@ struct Program {
     files: Vec<(String, String)>,
 }
 
-fn programs() -> Vec<Program> {
+fn programs(table: &'static str, first_file: &'static str, head: &'static str) -> Vec<Program> {
     let mut programs: Vec<Program> = Vec::new();
-    for line in PROGRAMS.lines() {
+    for line in table.lines() {
         if let Some(title) = line.strip_prefix("=== ") {
             let parts: Vec<_> = title.split(" | ").collect();
             let [name, truth, answer, detail @ ..] = &parts[..] else {
@@ -57,7 +89,7 @@ fn programs() -> Vec<Program> {
             continue;
         }
         if files.is_empty() {
-            files.push(("app.ts".to_string(), HEAD.to_string()));
+            files.push((first_file.to_string(), head.to_string()));
         }
         let (_, text) = files.last_mut().expect("a file");
         text.push_str(line);
@@ -67,16 +99,27 @@ fn programs() -> Vec<Program> {
 }
 
 fn analyze(root: &Path, files: &[(String, String)]) -> AnalysisDb {
+    analyze_with(root, files, &Cache::new("", false), &["dataflow"])
+}
+
+fn analyze_with(
+    root: &Path,
+    files: &[(String, String)],
+    cache: &Cache,
+    capabilities: &[&str],
+) -> AnalysisDb {
     for (path, text) in files {
-        std::fs::write(root.join(path), text).expect("write a file");
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().expect("a folder")).expect("make a folder");
+        std::fs::write(path, text).expect("write a file");
     }
     let loaded = load_config(root).expect("config");
     AnalysisKernel::run(KernelInput {
         loaded: &loaded,
-        cache: &Cache::new("", false),
+        cache,
         config_digest: "config",
         rule_digest: "rules",
-        plan: &AnalysisPlan::from_capability_names_for_test(&["dataflow"]),
+        plan: &AnalysisPlan::from_capability_names_for_test(capabilities),
         parallel: false,
     })
     .expect("the kernel runs")
@@ -129,7 +172,7 @@ fn summary(answer: &FlowAnswer) -> String {
 
 #[test]
 fn every_program_gets_its_answer_and_no_flow_is_lost_in_silence() {
-    let wrong: Vec<String> = programs()
+    let wrong: Vec<String> = programs(PROGRAMS, "app.ts", HEAD)
         .par_iter()
         .filter_map(|program| {
             let source =
@@ -152,30 +195,361 @@ fn every_program_gets_its_answer_and_no_flow_is_lost_in_silence() {
                     .then_some("sanitize")
             };
             let answer = ask_cleaned(&program.files, source, FlowSink::model("exec"), sanitizer);
-            let summary = summary(&answer);
-            let honest = match program.truth {
-                "flow" | "may flow" => summary != "none",
-                "no flow" => answer.flows.is_empty(),
-                truth => panic!("unknown truth `{truth}`"),
-            };
-            let detail = answer.flows.first().map(detail).unwrap_or_default();
-            let expected = program.detail.is_none_or(|expected| expected == detail);
-            (summary != program.answer || !honest || !expected).then(|| {
-                format!(
-                    "{}: expected {} {}, got {summary} {detail}",
-                    program.name,
-                    program.answer,
-                    program.detail.unwrap_or_default()
-                )
-            })
+            differs(program, &answer)
         })
         .collect();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// What is wrong with a program's answer, if anything.
+fn differs(program: &Program, answer: &FlowAnswer) -> Option<String> {
+    let summary = summary(answer);
+    let honest = match program.truth {
+        "flow" | "may flow" => summary != "none",
+        "no flow" => answer.flows.is_empty(),
+        truth => panic!("unknown truth `{truth}`"),
+    };
+    let detail = answer.flows.first().map(detail).unwrap_or_default();
+    let expected = program.detail.is_none_or(|expected| expected == detail);
+    (summary != program.answer || !honest || !expected).then(|| {
+        format!(
+            "{}: expected {} {}, got {summary} {detail}",
+            program.name,
+            program.answer,
+            program.detail.unwrap_or_default()
+        )
+    })
+}
+
+#[test]
+fn every_page_gets_its_answer_and_no_flow_is_lost_in_silence() {
+    let wrong: Vec<String> = programs(PAGE_PROGRAMS, "app.tsx", PAGE_HEAD)
+        .par_iter()
+        .filter_map(|program| {
+            let root = tempfile::tempdir().expect("a directory");
+            let db = analyze(root.path(), &program.files);
+            // What the client of a program reads, or the address of the page.
+            let source = match program.name.starts_with("read: ") {
+                true => "oaiz_read",
+                false if program.name.starts_with("typed: ") => "form_input",
+                false => "page_url",
+            };
+            let spec = FlowSpec::new().source(FlowSource::model(source));
+            let spec = PAGE_SINKS
+                .into_iter()
+                .fold(spec, |spec, kind| spec.sink(FlowSink::model(kind)));
+            differs(program, &crate::flow_queries::flows(&db, &spec))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// One kind of source and one of sink, so that no other sink can hide the answer.
+#[test]
+fn what_can_be_replaced_or_comes_from_a_hook_is_never_certain() {
+    let exact = [
+        "<a href={location.hash}/>",
+        "<a {...rest} href={location.hash}/>",
+        "<p><a href={location.hash} title=\"x\"/></p>",
+    ];
+    let possible = [
+        "<a href={location.hash} {...rest}/>",
+        "<a href={location.hash} href=\"/safe\"/>",
+        "<a href={useParams().to}/>",
+        "<a href={useSearchParams() as any}/>",
+        "<a href={useLocation().hash}/>",
+        "<a href={useLocation().pathname}/>",
+    ];
+    let other = [
+        "<a href={useLocation().state.to}/>",
+        "<a href={useLocation().key}/>",
+    ];
+    let ask = |tag: &str| {
+        let text = format!("{PAGE_HEAD}export function A(rest: any) {{ page(); return {tag}; }}\n");
+        let files = [("app.tsx".to_string(), text)];
+        let answer = ask(
+            &files,
+            FlowSource::model("page_url"),
+            FlowSink::model("link"),
+        );
+        summary(&answer)
+    };
+    for (tags, expected) in [
+        (&exact[..], "exact"),
+        (&possible, "conservative"),
+        (&other, "none, open"),
+    ] {
+        for tag in tags {
+            assert_eq!(ask(tag), expected, "{tag}");
+        }
+    }
+}
+
+/// What a call of a hook gives is certain. That it is the address of the page is not.
+#[test]
+fn a_hook_is_certain_by_its_name_and_only_possible_by_its_kind() {
+    for hook in ["useParams", "useSearchParams", "useLocation"] {
+        let read = match hook {
+            "useLocation" => "useLocation().hash".to_string(),
+            _ => format!("{hook}() as any"),
+        };
+        let text =
+            format!("{PAGE_HEAD}export function A() {{ page(); return <a href={{{read}}}/>; }}\n");
+        let files = [("app.tsx".to_string(), text)];
+        for (source, expected) in [
+            (FlowSource::call_result(hook), "exact"),
+            (FlowSource::model("page_url"), "conservative"),
+        ] {
+            let answer = ask(&files, source, FlowSink::model("link"));
+            assert_eq!(summary(&answer), expected, "{hook}");
+        }
+    }
+}
+
+/// A name can be missing for any reason. What is found or open with it is not called
+/// complete without it.
+#[test]
+fn nothing_is_lost_in_silence_when_the_library_names_are_missing() {
+    let silent: Vec<&str> = programs(PAGE_PROGRAMS, "app.tsx", PAGE_HEAD)
+        .par_iter()
+        .filter(|program| program.answer != "none")
+        .filter(|program| {
+            !["read: ", "typed: "]
+                .iter()
+                .any(|it| program.name.starts_with(it))
+        })
+        .filter(|program| {
+            let root = tempfile::tempdir().expect("a directory");
+            let mut db = analyze(root.path(), &program.files);
+            db.replace_semantic_graph_facts(SemanticGraphOutput::empty())
+                .expect("no graph");
+            assert!(db.library_calls().is_empty());
+            let spec = FlowSpec::new().source(FlowSource::model("page_url"));
+            let spec = PAGE_SINKS
+                .into_iter()
+                .fold(spec, |spec, kind| spec.sink(FlowSink::model(kind)));
+            summary(&crate::flow_queries::flows(&db, &spec)) == "none"
+        })
+        .map(|program| program.name)
+        .collect();
+    assert!(silent.is_empty(), "{}", silent.join("\n"));
+}
+
+/// A rule that reads the call graph gets the same answer whether or not another rule
+/// asks for flows, also from a cache the other run wrote, and the other way round.
+#[test]
+fn flow_names_do_not_change_the_call_graph() {
+    let text = format!(
+        "{PAGE_HEAD}export function A() {{
+            const [row, setRow] = useState<any>(() => first());
+            const go = useNavigate();
+            const load = async () => {{
+                setRow((old: any) => next(old));
+                const found = await client.from(\"t\").select(\"a\").eq(\"a\", 1).single();
+                await client.files.upload(\"a\", found.data);
+                (client.files as any).mine = first; (client.files as any).mine();
+                go(page()); setRow(found.data);
+            }};
+            return <><input onChange={{setRow}} onClick={{load}}/><a href={{row.site}}/></>;
+        }}
+        function first() {{ return {{}}; }} function next(old: any) {{ return old; }}\n"
+    );
+    let calls = |db: &AnalysisDb| {
+        let key = |id| db.resolve_stable_key(id).to_string();
+        let sites = db.call_sites().iter();
+        let sites: BTreeMap<_, _> = sites.map(|site| (site.id, key(site.stable_key))).collect();
+        let functions = db.functions().iter();
+        let names: BTreeMap<_, _> = functions.map(|it| (it.id, it.name.clone())).collect();
+        let mut rows: Vec<_> = db
+            .refined_call_edges()
+            .iter()
+            .map(|edge| {
+                let function = edge.target_function.map(|id| names[&id].clone());
+                let target = function.or(edge.synthetic_target.clone());
+                let target = target.unwrap_or_default();
+                let site = sites[&edge.site].clone();
+                let why = (edge.reason, edge.precision, edge.status);
+                (site, target, edge.evidence.clone(), why)
+            })
+            .collect();
+        rows.sort_by(|a, b| (&a.0, &a.1, &a.2).cmp(&(&b.0, &b.1, &b.2)));
+        rows.dedup();
+        rows
+    };
+    let flows = |db: &AnalysisDb| {
+        let ask = |source, sink| {
+            let spec = FlowSpec::new().source(FlowSource::model(source));
+            let spec = spec.sink(FlowSink::model(sink));
+            crate::flow_queries::flows(db, &spec).flows.len()
+        };
+        [ask("oaiz_read", "link"), ask("page_url", "navigation")]
+    };
+    let mut seen = Vec::new();
+    for (stored, order) in [
+        (false, [false, true, false, true]),
+        (false, [true, false, true, false]),
+        (true, [false, true, false, true]),
+    ] {
+        let config = format!("[languages.ts]\npackage_graphs = {stored}\n");
+        let files = [
+            (".polint.toml".to_string(), config),
+            ("app.tsx".to_string(), text.clone()),
+        ];
+        let root = tempfile::tempdir().expect("a directory");
+        let cache = Cache::new(root.path().join("cache"), true);
+        for asks in order {
+            let plan: &[&str] = if asks {
+                &["call_graph", "dataflow"]
+            } else {
+                &["call_graph"]
+            };
+            let db = analyze_with(root.path(), &files, &cache, plan);
+            assert_eq!(!db.library_calls().is_empty(), asks);
+            if asks {
+                assert_eq!(flows(&db), [1, 1]);
+            }
+            seen.push(calls(&db));
+        }
+    }
+    assert!(seen[0].iter().any(|row| row.1.ends_with("client.from")));
+    assert!(!seen[0].iter().any(|row| row.1.starts_with("react#state")));
+    for other in &seen[1..] {
+        assert_eq!(&seen[0], other);
+    }
+}
+
+/// The same where the run may use stored graphs of packages, which do not have the
+/// names. Whether a call-graph rule runs too decides which files are read then, but no
+/// flow may be missing from an answer that calls itself complete.
+#[test]
+fn stored_package_graphs_lose_no_flow_in_silence() {
+    let text = format!(
+        "{PAGE_HEAD}export function A() {{
+            const [row, setRow] = useState<any>(null);
+            const load = async () => {{
+                const found = await client.from(\"t\").select(\"a\").eq(\"a\", 1).single();
+                setRow(found.data);
+            }};
+            page();
+            return <button onClick={{load}}><a href={{row.site}}/></button>;
+        }}\n"
+    );
+    let client = "class Query { select() { return this; } eq() { return this; }
+        async single() { return { data: (await fetch('/q')).json() }; } }
+        export function createClient() { return { from: () => new Query() }; }\n";
+    let manifest =
+        r#"{"name":"@oaiz/sdk","version":"1.0.0","type":"module","exports":"./index.js"}"#;
+    let installed = [
+        (
+            "node_modules/@oaiz/sdk/package.json".to_string(),
+            manifest.to_string(),
+        ),
+        (
+            "node_modules/@oaiz/sdk/index.js".to_string(),
+            client.to_string(),
+        ),
+    ];
+    for (has_client, stored) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut files = vec![
+            (
+                ".polint.toml".to_string(),
+                format!("[languages.ts]\npackage_graphs = {stored}\n"),
+            ),
+            ("app.tsx".to_string(), text.clone()),
+        ];
+        if has_client {
+            files.extend(installed.clone());
+        }
+        let mut answers = Vec::new();
+        for plan in [&["dataflow"][..], &["dataflow", "call_graph"]] {
+            let root = tempfile::tempdir().expect("a directory");
+            let cache = Cache::new(root.path().join("cache"), true);
+            let db = analyze_with(root.path(), &files, &cache, plan);
+            let spec = FlowSpec::new().source(FlowSource::model("oaiz_read"));
+            let spec = spec.sink(FlowSink::model("link"));
+            answers.push(summary(&crate::flow_queries::flows(&db, &spec)));
+        }
+        assert!(
+            !answers.contains(&"none".to_string()),
+            "{has_client} {stored}"
+        );
+        assert_eq!(answers[0], answers[1], "{has_client} {stored}");
+    }
+}
+
+/// Only a program that imports a library whose calls get such names is analysed as a
+/// whole for them, also when only a package of it does. Any other uses the stored
+/// graphs of its packages.
+#[test]
+fn only_a_program_with_flow_names_leaves_out_its_stored_graphs() {
+    let app = "import { notes } from \"notes\";
+export async function go() { const found = await notes(); location.href = found.data.site; }
+go();\n";
+    let with_client = "import { createClient } from \"@oaiz/sdk\";
+const client = createClient({});
+export function notes() { return client.from(\"t\").select(\"a\").single(); }\n";
+    let without = "export async function notes() { return { data: { site: \"/x\" } }; }\n";
+    let manifest = r#"{"name":"notes","version":"1.0.0","type":"module","exports":"./index.js"}"#;
+    for (package, whole, expected) in [
+        (with_client, true, "conservative, open"),
+        (without, false, "none, open"),
+    ] {
+        let config =
+            "[languages.ts]\npackage_graphs = true\nentries = [\"app.ts\"]\nloader = \"node\"\n";
+        let files = [
+            (".polint.toml", config),
+            ("app.ts", app),
+            ("node_modules/notes/package.json", manifest),
+            ("node_modules/notes/index.js", package),
+        ];
+        let files = files.map(|(path, text)| (path.to_string(), text.to_string()));
+        for plan in [&["dataflow"][..], &["dataflow", "call_graph"]] {
+            let root = tempfile::tempdir().expect("a directory");
+            let cache = Cache::new(root.path().join("cache"), true);
+            let _ = take_package_graph_run_stats_for_test();
+            let db = analyze_with(root.path(), &files, &cache, plan);
+            let built = take_package_graph_run_stats_for_test().builds > 0;
+            let stores = !whole && plan.contains(&"call_graph");
+            assert_eq!(built, stores, "{package}");
+            let spec = FlowSpec::new().source(FlowSource::model("oaiz_read"));
+            let spec = spec.sink(FlowSink::model("navigation"));
+            let answer = summary(&crate::flow_queries::flows(&db, &spec));
+            assert_eq!(answer, expected, "{package}");
+        }
+    }
+}
+
+/// A state that is only called stays closed whatever another file has at the same
+/// place in its text.
+#[test]
+fn a_state_does_not_depend_on_what_stands_at_its_place_in_another_file() {
+    let call = "useState(\"/x\")";
+    let app = format!(
+        "import {{ useState }} from \"react\";
+export function A() {{ const [to, setTo] = {call};
+    return <button onClick={{() => setTo(\"/y\")}}><a href={{to}}/></button>; }}
+export const page = () => location.hash; page();\n"
+    );
+    let at = app.find(call).expect("the call");
+    let read = "export const got = ";
+    let other = format!("{}{read}load(\"/abcde\").b;\n", " ".repeat(at - read.len()));
+    assert_eq!(other.find("load"), Some(at));
+    assert_eq!(other.find(".b"), Some(at + call.len()));
+    let ask = |other: Option<String>| {
+        let mut files = vec![("a.tsx".to_string(), app.clone())];
+        files.extend(other.map(|text| ("b.ts".to_string(), text)));
+        let source = FlowSource::model("page_url");
+        summary(&ask(&files, source, FlowSink::model("link")))
+    };
+    assert_eq!(ask(None), "none");
+    assert_eq!(ask(Some(other.clone())), "none");
+    assert_eq!(ask(Some(format!(" {other}"))), "none");
+}
+
 /// How a program calls a function a model names, and the import it needs.
 fn written(name: &str, at: usize) -> (String, String) {
     match name.split_once('#') {
+        Some(("jsx", place)) => (String::new(), place.to_string()),
         Some((module, member)) => (
             format!("import * as m{at} from \"node:{module}\";"),
             format!("m{at}.{member}"),
@@ -188,7 +562,7 @@ fn written(name: &str, at: usize) -> (String, String) {
 fn lines_with_a_flow(lines: &[String], sink: FlowSink) -> Vec<usize> {
     let text = format!("{HEAD}{}\n", lines.join("\n"));
     let answer = ask(
-        &[("app.ts".to_string(), text)],
+        &[("app.tsx".to_string(), text)],
         FlowSource::call_result("input"),
         sink,
     );
@@ -208,7 +582,27 @@ fn every_built_in_sink_gets_each_of_its_arguments() {
     let models = crate::ts::flow::load_flow_models(root.path()).models;
     let mut kinds: Vec<&str> = models.sinks.iter().map(|sink| sink.kind.as_str()).collect();
     kinds.dedup();
-    assert_eq!(kinds, ["exec", "code", "file", "url", "log"]);
+    kinds.sort_unstable();
+    kinds.dedup();
+    assert_eq!(
+        kinds,
+        [
+            "code",
+            "download",
+            "exec",
+            "file",
+            "html",
+            "link",
+            "log",
+            "navigation",
+            "oaiz_action",
+            "oaiz_event",
+            "oaiz_write",
+            "resource",
+            "storage",
+            "url"
+        ]
+    );
     for kind in kinds {
         let mut lines = Vec::new();
         for sink in models.sinks.iter().filter(|sink| sink.kind == kind) {
@@ -217,14 +611,36 @@ fn every_built_in_sink_gets_each_of_its_arguments() {
             } else {
                 sink.arguments.clone()
             };
-            for name in &sink.target.functions {
+            let methods = sink.target.methods.iter().flat_map(|method| {
+                let receivers = sink.target.receivers.iter();
+                receivers.map(move |receiver| match receiver.as_str() {
+                    "jsx" => format!("jsx#div.{method}"),
+                    _ => format!("(outside() as any).{method}"),
+                })
+            });
+            for name in sink.target.functions.iter().cloned().chain(methods) {
                 for position in &positions {
                     let at = lines.len();
-                    let (import, callee) = written(name, at);
+                    let (import, callee) = written(&name, at);
                     let before = "\"x\", ".repeat(usize::from(*position));
-                    lines.push(format!(
-                        "{import} export function a{at}() {{ {callee}({before}input()); }}"
-                    ));
+                    let use_ = match callee.strip_suffix('=') {
+                        // An attribute of a tag is named with the tag.
+                        Some(place) if import.is_empty() && !name.contains('#') => {
+                            if *position > 0 {
+                                continue;
+                            }
+                            format!("{place} = input();")
+                        }
+                        Some(place) => {
+                            if *position > 0 {
+                                continue;
+                            }
+                            let (tag, attribute) = place.rsplit_once('.').expect("a tag");
+                            format!("return <{tag} {attribute}={{input()}} />;")
+                        }
+                        None => format!("{callee}({before}input());"),
+                    };
+                    lines.push(format!("{import} export function a{at}() {{ {use_} }}"));
                 }
             }
         }
@@ -243,31 +659,34 @@ fn every_built_in_function_keeps_or_drops_the_value_as_its_model_says() {
     let models = crate::ts::flow::load_flow_models(root.path()).models;
     let mut lines = Vec::new();
     let mut keeps = Vec::new();
-    let mut add = |target: &crate::analysis_neutral::taint::models::Target, kept: bool| {
-        for name in &target.functions {
-            let at = lines.len();
-            let (import, callee) = written(name, at);
-            lines.push(format!(
-                "{import} export function a{at}() {{ exec(String({callee}(input()))); }}"
-            ));
-            keeps.push(kept);
-        }
-        if target.receivers.contains("?") {
-            for method in &target.methods {
+    let mut add =
+        |target: &crate::analysis_neutral::taint::models::Target, given: bool, kept: bool| {
+            for name in &target.functions {
                 let at = lines.len();
+                let (import, callee) = written(name, at);
                 lines.push(format!(
-                    "export function a{at}() {{ exec(String(input().{method}(\"x\"))); }}"
+                    "{import} export function a{at}() {{ exec(String({callee}(input()))); }}"
                 ));
-                keeps.push(kept);
+                keeps.push(given);
             }
-        }
-    };
+            if target.receivers.contains("?") {
+                for method in &target.methods {
+                    let at = lines.len();
+                    lines.push(format!(
+                        "export function a{at}() {{ exec(String(input().{method}(\"x\"))); }}"
+                    ));
+                    keeps.push(kept);
+                }
+            }
+        };
     for propagator in &models.propagators {
-        add(&propagator.target, true);
+        // A function that keeps its receiver drops what it is given.
+        let receiver = Place::Named("receiver".to_string());
+        add(&propagator.target, propagator.from != receiver, true);
     }
     let opaque = models.opaque.iter().map(|model| &model.target);
     for target in models.sanitizers.iter().chain(opaque) {
-        add(target, false);
+        add(target, false, false);
     }
     let kept: Vec<usize> = (0..lines.len()).filter(|at| keeps[*at]).collect();
     assert_eq!(lines_with_a_flow(&lines, FlowSink::model("exec")), kept);
@@ -279,7 +698,10 @@ fn every_built_in_source_is_recognised() {
     let models = crate::ts::flow::load_flow_models(root.path()).models;
     let mut lines = vec![
         "import { exec } from \"child_process\"; import * as express from \"express\"; \
-         import * as http from \"node:http\"; import * as process_ from \"node:process\";"
+         import * as http from \"node:http\"; import * as process_ from \"node:process\"; \
+         import * as router from \"react-router-dom\"; import * as router_ from \"react-router\"; \
+         import * as sdk from \"@oaiz/sdk\"; \
+         import * as react from \"react\";"
             .to_string(),
     ];
     for source in &models.sources {
@@ -290,12 +712,10 @@ fn every_built_in_source_is_recognised() {
             ));
         };
         let typed = |ty: &str| format!("q: {}", ty.replace('#', "."));
-        for field in &source.fields {
-            let ty = source
-                .parameter_type
-                .as_deref()
-                .expect("fields have a type");
-            add(&typed(ty), format!("q.{field}"));
+        if let Some(ty) = &source.parameter_type {
+            for field in &source.fields {
+                add(&typed(ty), format!("q.{field}"));
+            }
         }
         for ty in &source.target.receivers {
             for method in &source.target.methods {
@@ -303,7 +723,19 @@ fn every_built_in_source_is_recognised() {
             }
         }
         for name in &source.target.functions {
-            add("", format!("{}.x", name.replace("process#", "process_.")));
+            let name = name.replace("process#", "process_.");
+            let name = name.replace("@oaiz/sdk#", "sdk.");
+            let name = name.replace("react-router-dom#", "router.");
+            let name = name.replace("react-router#", "router_.");
+            // A value that is read, or what a call gives.
+            let called = name.starts_with("sdk.") || name == "FormData";
+            let call = if called { "()" } else { "" };
+            if source.fields.is_empty() {
+                add("", format!("{name}{call}.x"));
+            }
+            for field in &source.fields {
+                add("", format!("{name}().{field}"));
+            }
         }
     }
     let every: Vec<u32> = (2..=lines.len() as u32).collect();
@@ -315,6 +747,9 @@ fn every_built_in_source_is_recognised() {
             &FlowSpec::new()
                 .source(FlowSource::model("http_request"))
                 .source(FlowSource::model("process_input"))
+                .source(FlowSource::model("page_url"))
+                .source(FlowSource::model("oaiz_read"))
+                .source(FlowSource::model("form_input"))
                 .sink(FlowSink::model("exec")),
         )
     };
@@ -358,6 +793,25 @@ export function byGlobal() { new Store().find(process.argv[2]); }
         [3]
     );
     assert!(lines(FlowSource::named(["text"]), FlowSink::returned()).contains(&2));
+}
+
+/// A secret that is written out is one wherever its variable is read.
+#[test]
+fn a_constant_is_found_by_the_name_of_its_variable() {
+    for text in [
+        "const password = \"x\"; export function a() { exec(password); }",
+        "let password = \"x\"; export function a() { exec(\"y\" + password); }",
+        "export function a() { const password = \"x\"; return () => exec(password); }",
+        "const password = process.env.WORD || \"x\"; export function a() { exec(password); }",
+    ] {
+        let files = [("app.ts".to_string(), format!("{HEAD}{text}\n"))];
+        let answer = ask(
+            &files,
+            FlowSource::named(["password"]),
+            FlowSink::model("exec"),
+        );
+        assert_eq!(answer.flows.len(), 1, "{text}");
+    }
 }
 
 /// Functions that call each other in one cycle, each writing a module variable
@@ -451,21 +905,67 @@ fn self_recursive(cases: usize) -> Vec<(String, String)> {
     vec![("app.ts".to_string(), text)]
 }
 
+/// The work of one question about a program, and how many flows it finds.
+fn work(files: &[(String, String)]) -> (u64, usize) {
+    let root = tempfile::tempdir().expect("a directory");
+    let db = analyze(root.path(), files);
+    let spec = FlowSpec::new()
+        .source(FlowSource::call_result("input"))
+        .sink(FlowSink::model("exec"));
+    let models = db.ts_flow_models().map(|loaded| &loaded.models);
+    let external = models.map(Models::external).unwrap_or_default();
+    let lowered = db.ts_flow_program();
+    let query = query(&spec, models, Instant::now() + DEADLINE);
+    let output = solve(lowered.program(), lowered.index(), &external, &query);
+    (output.steps + output.visits, output.flows.len())
+}
+
+/// One component with many attributes that every page uses, and components that each
+/// pass all they get to the next one.
+#[test]
+fn work_grows_no_faster_than_the_tags() {
+    let row = |tags: usize| {
+        let names: Vec<String> = (0..20).map(|at| format!("part{at}")).collect();
+        let mut text = format!(
+            "{HEAD}function Row({{ {} }}: any) {{ exec(part0); return <p>{{part1}}</p>; }}\n",
+            names.join(", ")
+        );
+        for tag in 0..tags {
+            let given: Vec<String> = names.iter().map(|it| format!("{it}={{input()}}")).collect();
+            let given = given.join(" ");
+            text.push_str(&format!(
+                "export function Page{tag}() {{ return <Row {given} />; }}\n"
+            ));
+        }
+        vec![("app.tsx".to_string(), text)]
+    };
+    let chain = |links: usize| {
+        let mut text = format!("{HEAD}function Link0(props: any) {{ exec(props.to); }}\n");
+        for link in 1..=links {
+            let next = link - 1;
+            text.push_str(&format!(
+                "function Link{link}(props: any) {{ return <Link{next} {{...props}} />; }}\n"
+            ));
+        }
+        text.push_str(&format!(
+            "export function Page() {{ return <Link{links} to={{input()}} name=\"n\" />; }}\n"
+        ));
+        vec![("app.tsx".to_string(), text)]
+    };
+    type Files = dyn Fn(usize) -> Vec<(String, String)>;
+    let shapes: [(&str, &Files); 2] = [("one component", &row), ("a chain of components", &chain)];
+    for (shape, files) in shapes {
+        let ((small, _), (large, found)) = (work(&files(25)), work(&files(100)));
+        assert_eq!(found, 1, "{shape}");
+        assert!(
+            large < 5 * small,
+            "{shape}: {small} for 25 tags, {large} for 100"
+        );
+    }
+}
+
 #[test]
 fn work_grows_no_faster_than_the_program() {
-    let work = |files: &[(String, String)]| {
-        let root = tempfile::tempdir().expect("a directory");
-        let db = analyze(root.path(), files);
-        let spec = FlowSpec::new()
-            .source(FlowSource::call_result("input"))
-            .sink(FlowSink::model("exec"));
-        let models = db.ts_flow_models().map(|loaded| &loaded.models);
-        let external = models.map(Models::external).unwrap_or_default();
-        let lowered = db.ts_flow_program();
-        let query = query(&spec, models, Instant::now() + DEADLINE);
-        let output = solve(lowered.program(), lowered.index(), &external, &query);
-        (output.steps + output.visits, output.flows.len())
-    };
     // Each shape with the flows each of its cases has.
     type Shape = (&'static str, fn(usize) -> Vec<(String, String)>, usize);
     let shapes: [Shape; 6] = [

@@ -75,6 +75,10 @@ pub(crate) enum ExternalOrigin {
     Invocation,
 }
 
+/// What a call can be by the rows of the platform model only the data flow reads: a
+/// function of a library, or, with a token, a function of the program that one runs.
+pub(crate) type Library = BTreeSet<(String, Option<Token>)>;
+
 /// Reading the original variable or field during projection preserves
 /// the evidence behind a modeled value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -142,6 +146,8 @@ pub(crate) struct Described {
     pub(crate) element_reads: BTreeSet<(usize, Token)>,
     pub(crate) external: BTreeMap<usize, BTreeMap<(String, ExternalOrigin), ArgumentPaths>>,
     pub(crate) callbacks: BTreeMap<usize, BTreeSet<(String, Token)>>,
+    /// By call; no edge and no open answer comes from these.
+    pub(crate) library: BTreeMap<usize, Library>,
     pub(crate) identities: BTreeSet<usize>,
     pub(crate) captured_identities: BTreeMap<usize, BTreeSet<Capture>>,
     pub(crate) capture_sources: BTreeSet<FlowVar>,
@@ -172,10 +178,11 @@ pub(crate) struct Described {
 pub(crate) fn describe_program(
     files: &[&TsValueFlows],
     substitutions: &[Substitutions],
+    flow_names: bool,
     has_node: impl Fn(usize, FlowSpan) -> bool,
     request_target: impl Fn(usize, u32) -> Option<usize>,
 ) -> Vec<Described> {
-    let mut solve = Solve::new(files, substitutions);
+    let mut solve = Solve::new(files, substitutions, flow_names);
     solve.seed(&has_node, &request_target);
     solve.run();
     solve.resolve(has_node, request_target)
@@ -188,7 +195,7 @@ pub(crate) fn find_factory_reaching(
     has_node: impl Fn(usize, FlowSpan) -> bool,
     request_target: impl Fn(usize, u32) -> Option<usize>,
 ) -> Vec<Reaching> {
-    let mut solve = Solve::new(files, &[]);
+    let mut solve = Solve::new(files, &[], false);
     solve.seed(&has_node, &request_target);
     let factories = solve.factory_tokens();
     if factories.is_empty() {
@@ -209,11 +216,12 @@ pub(crate) fn find_factory_reaching(
 /// call a platform model makes is none.
 pub(crate) fn describe_or_copy<T>(
     files: &[&TsValueFlows],
+    flow_names: bool,
     has_node: impl Fn(usize, FlowSpan) -> bool,
     request_target: impl Fn(usize, u32) -> Option<usize>,
     copy: impl FnOnce(Vec<Reaching>) -> Option<T>,
 ) -> Result<Vec<Described>, T> {
-    let mut solve = Solve::new(files, &[]);
+    let mut solve = Solve::new(files, &[], flow_names);
     solve.seed(&has_node, &request_target);
     let factories = solve.factory_tokens();
     if !factories.is_empty() {
@@ -229,7 +237,7 @@ pub(crate) fn describe_or_copy<T>(
 
 #[cfg(test)]
 pub(crate) fn describe(flows: &TsValueFlows, has_node: impl Fn(FlowSpan) -> bool) -> Described {
-    describe_program(&[flows], &[], |_, span| has_node(span), |_, _| None)
+    describe_program(&[flows], &[], false, |_, span| has_node(span), |_, _| None)
         .pop()
         .unwrap_or_default()
 }
@@ -684,6 +692,8 @@ impl Call {
 
 struct Solve<'a> {
     files: &'a [&'a TsValueFlows],
+    /// Read the rows of the platform model that only the data flow needs.
+    flow_names: bool,
     /// By file; empty when no copies were made.
     substitutions: &'a [Substitutions],
     functions: HashMap<(u32, FlowSpan), u8>,
@@ -899,9 +909,14 @@ struct Solve<'a> {
 }
 
 impl<'a> Solve<'a> {
-    fn new(files: &'a [&'a TsValueFlows], substitutions: &'a [Substitutions]) -> Self {
+    fn new(
+        files: &'a [&'a TsValueFlows],
+        substitutions: &'a [Substitutions],
+        flow_names: bool,
+    ) -> Self {
         let mut solve = Self {
             files,
+            flow_names,
             substitutions,
             functions: HashMap::new(),
             tokens: Vec::new(),
@@ -5901,7 +5916,7 @@ fold({});",
                     vec!["{}"; n].join(",")
                 ));
                 let files = [&flows];
-                let mut solve = Solve::new(&files, &[]);
+                let mut solve = Solve::new(&files, &[], false);
                 solve.seed(|_, _| true, |_, _| None);
                 solve.run();
                 let sizes = copied_sizes(&solve);
@@ -5934,7 +5949,7 @@ fold({});",
                 "function merge(a, b) {{ Object.assign(a, b); }}\n{uses}"
             ));
             let files = [&flows];
-            let mut solve = Solve::new(&files, &[]);
+            let mut solve = Solve::new(&files, &[], false);
             solve.seed(|_, _| true, |_, _| None);
             solve.run();
             flows
@@ -5965,7 +5980,7 @@ export function read(key) {{
                 objects.join(", ")
             ));
             let files = [&flows];
-            let mut solve = Solve::new(&files, &[]);
+            let mut solve = Solve::new(&files, &[], false);
             solve.seed(|_, _| true, |_, _| None);
             solve.run();
             solve.settle_and_bound_calls();
@@ -5999,7 +6014,7 @@ export function read(key) {{
         let copies: String = (0..n).map(|i| each.replace('@', &i.to_string())).collect();
         let flows = lowered(format!("{once}\n{copies}"));
         let files = [&flows];
-        let mut solve = Solve::new(&files, &[]);
+        let mut solve = Solve::new(&files, &[], false);
         solve.seed(|_, _| true, |_, _| None);
         solve.run();
         let projections = solve.settle_and_bound_calls();

@@ -1,8 +1,8 @@
 mod control;
 
 use super::values::{
-    FileSyntax, INHERITED, ITERATED, NAMES, Role, SPREAD, SPREAD_ARGUMENT, ValueMir, assigns,
-    hoisted_names, property_name, read_syntax,
+    EITHER, FileSyntax, INHERITED, ITERATED, NAMES, OR, Role, SPREAD, SPREAD_ARGUMENT, TAG,
+    ValueMir, YIELDED, assigns, hoisted_names, property_name, read_syntax,
 };
 use control::{Control, Label, Step};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2786,8 +2786,11 @@ impl<'source> FunctionLowering<'source> {
             BindingPattern::ArrayPattern(array) => {
                 // Opening, advancing and closing the iterator can all throw.
                 self.implicit_throw(interner, operations, array.span);
-                for element in array.elements.iter().flatten() {
-                    let value = self.part(places, source.as_ref(), iterated());
+                for (at, element) in array.elements.iter().enumerate() {
+                    let Some(element) = element else {
+                        continue;
+                    };
+                    let value = self.part(places, source.as_ref(), yielded(at));
                     self.lower_binding_pattern_expressions(
                         interner,
                         element,
@@ -3577,6 +3580,13 @@ impl<'source> FunctionLowering<'source> {
                         false,
                     )
                 });
+                // `yield*` yields what its operand does.
+                let each = self.values && yield_expression.delegate;
+                let shape = if each {
+                    self.part(places, shape.as_ref(), iterated())
+                } else {
+                    shape
+                };
                 self.push_operation(
                     interner,
                     operations,
@@ -3721,12 +3731,10 @@ impl<'source> FunctionLowering<'source> {
             ),
             Expression::JSXElement(element) => {
                 self.lower_jsx_element(interner, element, places, operations, unsupported);
-                self.untracked(interner, operations, unsupported, element.span, "jsx");
                 Some(self.temporary_shape(places, element.span))
             }
             Expression::JSXFragment(fragment) => {
                 self.lower_jsx_fragment(interner, fragment, places, operations, unsupported);
-                self.untracked(interner, operations, unsupported, fragment.span, "jsx");
                 Some(self.temporary_shape(places, fragment.span))
             }
             Expression::V8IntrinsicExpression(intrinsic) => {
@@ -4827,7 +4835,7 @@ impl<'source> FunctionLowering<'source> {
         // Looking up the factory and Fragment precedes the children.
         // Invoking the factory can then fail after the children ran.
         self.implicit_property_effect(interner, places, operations, fragment.opening_fragment.span);
-        self.lower_jsx_children(
+        let children = self.lower_jsx_children(
             interner,
             &fragment.children,
             places,
@@ -4835,6 +4843,15 @@ impl<'source> FunctionLowering<'source> {
             unsupported,
         );
         if (self.bindings.local_factory)(&fragment.node_id) {
+            if let Some(tag) = self
+                .lower_identifier(TAG, places, false)
+                .filter(|_| self.values)
+            {
+                let props = children.map(|children| (Some("children".to_string()), children));
+                let given = (fragment.opening_fragment.span, props.into_iter().collect());
+                self.call_tag(interner, &tag, given, places, operations);
+                return;
+            }
             self.emit_call(
                 interner,
                 places,
@@ -4898,11 +4915,42 @@ impl<'source> FunctionLowering<'source> {
         } else {
             Vec::new()
         };
+        let tag = self.jsx_tag(&element.opening_element.name, places);
+        let mut props: Vec<(Option<String>, ValueDraft)> = Vec::new();
         for (index, attribute) in attributes.iter().enumerate() {
             if let Some(boundary) = boundaries.get(index) {
                 self.jsx_order_boundary(interner, operations, attribute.span(), boundary);
             }
             match attribute {
+                oxc_ast::ast::JSXAttributeItem::Attribute(attribute) if self.values => {
+                    let value = self.lower_jsx_attribute(
+                        interner,
+                        tag.as_ref(),
+                        attribute,
+                        places,
+                        operations,
+                        unsupported,
+                    );
+                    // The runtime keeps the key.
+                    if let JSXAttributeName::Identifier(name) = &attribute.name
+                        && name.name != "key"
+                    {
+                        props.push((Some(name.name.to_string()), value));
+                    }
+                }
+                oxc_ast::ast::JSXAttributeItem::SpreadAttribute(spread) if self.values => {
+                    let argument = &spread.argument;
+                    let value = self
+                        .lower_value(interner, argument, places, operations, unsupported)
+                        .unwrap_or_else(|| unknown("spread attributes"));
+                    let given = (spread.span, value);
+                    let held = self.give_to_tag(interner, tag.as_ref(), given, places, operations);
+                    let value = ValueDraft::PlaceKey(held);
+                    let span = argument.span();
+                    let value = self.spread(places, operations, interner, span, value);
+                    props.push((None, value));
+                    self.implicit_property_effect(interner, places, operations, spread.span);
+                }
                 oxc_ast::ast::JSXAttributeItem::Attribute(attribute) => {
                     if let Some(value) = &attribute.value {
                         self.lower_jsx_attribute_value(
@@ -4938,7 +4986,9 @@ impl<'source> FunctionLowering<'source> {
                 boundary,
             );
         }
-        self.lower_jsx_children(interner, &element.children, places, operations, unsupported);
+        let children =
+            self.lower_jsx_children(interner, &element.children, places, operations, unsupported);
+        props.extend(children.map(|children| (Some("children".to_string()), children)));
         if let Some(boundary) = boundaries.get(steps) {
             self.jsx_order_boundary(
                 interner,
@@ -4950,6 +5000,11 @@ impl<'source> FunctionLowering<'source> {
         if crate::ts::jsx::is_callsite(&element.opening_element)
             || (self.bindings.local_factory)(&element.node_id)
         {
+            if let Some(tag) = tag {
+                let span = element.opening_element.span;
+                self.call_tag(interner, &tag, (span, props), places, operations);
+                return;
+            }
             self.emit_call(
                 interner,
                 places,
@@ -4963,6 +5018,129 @@ impl<'source> FunctionLowering<'source> {
             // example, can throw before the following statement runs.
             self.implicit_property_effect(interner, places, operations, element.span);
         }
+    }
+
+    /// The place a tag names, with value moves on: a variable or a part of one, or
+    /// for a plain tag one no variable can have the name of.
+    fn jsx_tag(
+        &self,
+        name: &oxc_ast::ast::JSXElementName<'_>,
+        places: &mut PlaceTableBuilder,
+    ) -> Option<PlaceShape> {
+        use oxc_ast::ast::{JSXElementName, JSXMemberExpression, JSXMemberExpressionObject};
+        fn member(
+            lowering: &FunctionLowering<'_>,
+            tag: &JSXMemberExpression<'_>,
+            places: &mut PlaceTableBuilder,
+        ) -> Option<PlaceShape> {
+            let object = match &tag.object {
+                JSXMemberExpressionObject::IdentifierReference(name) => {
+                    lowering.lower_identifier(&name.name, places, false)
+                }
+                JSXMemberExpressionObject::MemberExpression(tag) => member(lowering, tag, places),
+                JSXMemberExpressionObject::ThisExpression(_) => {
+                    lowering.lower_identifier("this", places, false)
+                }
+            };
+            let property = PlaceProjection::Property(tag.property.name.to_string());
+            lowering.part(places, object.as_ref(), property)
+        }
+        if !self.values {
+            return None;
+        }
+        let plain = |name: &str| format!("{TAG}{name}");
+        match name {
+            JSXElementName::Identifier(name) => {
+                self.lower_identifier(&plain(&name.name), places, false)
+            }
+            JSXElementName::NamespacedName(name) => {
+                let name = format!("{}:{}", name.namespace.name, name.name.name);
+                self.lower_identifier(&plain(&name), places, false)
+            }
+            JSXElementName::IdentifierReference(name) => {
+                self.lower_identifier(&name.name, places, false)
+            }
+            JSXElementName::MemberExpression(tag) => member(self, tag, places),
+            JSXElementName::ThisExpression(_) => self.lower_identifier("this", places, false),
+        }
+    }
+
+    /// Calls a tag with the object of its attributes and children.
+    fn call_tag(
+        &self,
+        interner: &crate::internal_core::StableKeyInterner,
+        tag: &PlaceShape,
+        (span, props): (oxc_span::Span, Vec<(Option<String>, ValueDraft)>),
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+    ) {
+        // The element has the place where the tag starts.
+        let name = oxc_span::Span::new(span.start + 1, span.end);
+        let held = self.temporary_shape(places, name);
+        let value = ValueDraft::Aggregate {
+            kind: MirAggregateKind::Object,
+            fields: props,
+        };
+        let mode = AssignMode::Overwrite;
+        self.push_assign(interner, operations, span, held.key.clone(), value, mode);
+        let callee = ValueDraft::PlaceKey(tag.key.clone());
+        self.push_call(interner, places, operations, span, callee, vec![held.key]);
+    }
+
+    /// Writes a value to a place of its own, and says that a tag gets it there.
+    fn give_to_tag(
+        &self,
+        interner: &crate::internal_core::StableKeyInterner,
+        tag: Option<&PlaceShape>,
+        (span, value): (oxc_span::Span, ValueDraft),
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+    ) -> String {
+        let held = self.temporary_shape(places, span).key;
+        let mode = AssignMode::Overwrite;
+        self.push_assign(interner, operations, span, held.clone(), value, mode);
+        if let Some(tag) = tag {
+            let tag = ValueDraft::PlaceKey(tag.key.clone());
+            self.push_call(interner, places, operations, span, tag, vec![held.clone()]);
+        }
+        held
+    }
+
+    /// An attribute's value. The tag gets one that is not written out as text.
+    fn lower_jsx_attribute(
+        &mut self,
+        interner: &crate::internal_core::StableKeyInterner,
+        tag: Option<&PlaceShape>,
+        attribute: &oxc_ast::ast::JSXAttribute<'_>,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        unsupported: &mut Vec<UnsupportedDraft>,
+    ) -> ValueDraft {
+        use oxc_ast::ast::JSXAttributeValue;
+        let value = match &attribute.value {
+            Some(JSXAttributeValue::ExpressionContainer(container)) => {
+                let Some(expression) = container.expression.as_expression() else {
+                    return constant("empty attribute");
+                };
+                self.lower_value(interner, expression, places, operations, unsupported)
+            }
+            Some(JSXAttributeValue::Element(element)) => {
+                self.lower_jsx_element(interner, element, places, operations, unsupported);
+                None
+            }
+            Some(JSXAttributeValue::Fragment(fragment)) => {
+                self.lower_jsx_fragment(interner, fragment, places, operations, unsupported);
+                None
+            }
+            Some(JSXAttributeValue::StringLiteral(text)) => {
+                let value = text.value.to_string();
+                return ValueDraft::Literal { value };
+            }
+            None => return constant("attribute without a value"),
+        };
+        let value = value.unwrap_or_else(|| unknown("attribute value"));
+        let given = (attribute.span, value);
+        ValueDraft::PlaceKey(self.give_to_tag(interner, tag, given, places, operations))
     }
 
     fn lower_jsx_attribute_value(
@@ -4993,6 +5171,8 @@ impl<'source> FunctionLowering<'source> {
         }
     }
 
+    /// Lowers what is written between two tags. With value moves on it gives what a
+    /// component gets as `children`: the one child, or a list of them.
     fn lower_jsx_children(
         &mut self,
         interner: &crate::internal_core::StableKeyInterner,
@@ -5000,16 +5180,32 @@ impl<'source> FunctionLowering<'source> {
         places: &mut PlaceTableBuilder,
         operations: &mut Vec<OperationDraft>,
         unsupported: &mut Vec<UnsupportedDraft>,
-    ) {
+    ) -> Option<ValueDraft> {
+        use oxc_ast::ast::JSXChild;
+        let mut values = Vec::new();
         for child in children {
-            match child {
-                oxc_ast::ast::JSXChild::Element(element) => {
+            let value = match child {
+                JSXChild::Element(element) => {
                     self.lower_jsx_element(interner, element, places, operations, unsupported);
+                    unknown("element")
                 }
-                oxc_ast::ast::JSXChild::Fragment(fragment) => {
+                JSXChild::Fragment(fragment) => {
                     self.lower_jsx_fragment(interner, fragment, places, operations, unsupported);
+                    unknown("element")
                 }
-                oxc_ast::ast::JSXChild::ExpressionContainer(container) => {
+                JSXChild::ExpressionContainer(container) if self.values => {
+                    let Some(expression) = container.expression.as_expression() else {
+                        continue;
+                    };
+                    let value = self
+                        .lower_value(interner, expression, places, operations, unsupported)
+                        .unwrap_or_else(|| unknown("child"));
+                    let held = self.temporary_shape(places, container.span).key;
+                    let (span, mode) = (container.span, AssignMode::Overwrite);
+                    self.push_assign(interner, operations, span, held.clone(), value, mode);
+                    ValueDraft::PlaceKey(held)
+                }
+                JSXChild::ExpressionContainer(container) => {
                     self.lower_jsx_expression(
                         interner,
                         &container.expression,
@@ -5017,8 +5213,9 @@ impl<'source> FunctionLowering<'source> {
                         operations,
                         unsupported,
                     );
+                    continue;
                 }
-                oxc_ast::ast::JSXChild::Spread(spread) => {
+                JSXChild::Spread(spread) => {
                     self.lower_expression(
                         interner,
                         &spread.expression,
@@ -5027,10 +5224,22 @@ impl<'source> FunctionLowering<'source> {
                         unsupported,
                         false,
                     );
+                    unknown("spread children")
                 }
-                oxc_ast::ast::JSXChild::Text(_) => {}
-            }
+                JSXChild::Text(_) => continue,
+            };
+            values.push((None, value));
         }
+        if !self.values || values.is_empty() {
+            return None;
+        }
+        if values.len() == 1 {
+            return values.pop().map(|(_, value)| value);
+        }
+        Some(ValueDraft::Aggregate {
+            kind: MirAggregateKind::Array,
+            fields: values,
+        })
     }
 
     fn lower_jsx_expression(
@@ -5107,7 +5316,10 @@ impl<'source> FunctionLowering<'source> {
         if member.optional {
             self.guard_chain(interner, operations, member.span, Some(shape.key.clone()));
         }
-        shape.projections.push(index_projection(&member.expression));
+        let either = self.values.then(|| either_property(&member.expression));
+        let index = either.flatten();
+        let index = index.unwrap_or_else(|| index_projection(&member.expression));
+        shape.projections.push(index);
         shape.key = self.insert_shape(places, &shape);
         if matches!(
             shape.projections.last(),
@@ -5383,10 +5595,10 @@ impl<'source> FunctionLowering<'source> {
                 &object.rest
             }
             AssignmentTarget::ArrayAssignmentTarget(array) => {
-                for item in &array.elements {
+                for (at, item) in array.elements.iter().enumerate() {
                     if let Some(item) = item {
                         let (target, default) = split(item);
-                        let value = self.part(places, source.as_ref(), iterated());
+                        let value = self.part(places, source.as_ref(), yielded(at));
                         self.lower_assignment_element(
                             interner,
                             target,
@@ -5702,6 +5914,21 @@ impl<'source> FunctionLowering<'source> {
         evidence: &str,
         arguments: Vec<String>,
     ) -> PlaceShape {
+        let callee = ValueDraft::Unknown {
+            evidence: evidence.into(),
+        };
+        self.push_call(interner, places, operations, span, callee, arguments)
+    }
+
+    fn push_call(
+        &self,
+        interner: &crate::internal_core::StableKeyInterner,
+        places: &mut PlaceTableBuilder,
+        operations: &mut Vec<OperationDraft>,
+        span: oxc_span::Span,
+        callee: ValueDraft,
+        arguments: Vec<String>,
+    ) -> PlaceShape {
         let site = call_site_for_span(span);
         let root = PlaceRoot::CallReturn { call: site };
         let key = self.insert_place(places, root.clone(), Vec::new(), PlaceStatus::Partial);
@@ -5711,9 +5938,7 @@ impl<'source> FunctionLowering<'source> {
             span,
             OperationKindDraft::Call {
                 site,
-                callee: ValueDraft::Unknown {
-                    evidence: evidence.into(),
-                },
+                callee,
                 arguments,
                 return_place_key: key.clone(),
             },
@@ -6495,8 +6720,19 @@ fn named_or_unknown(name: Option<String>) -> PlaceProjection {
     )
 }
 
+fn unknown(what: &str) -> ValueDraft {
+    ValueDraft::Unknown {
+        evidence: what.to_string(),
+    }
+}
+
 fn iterated() -> PlaceProjection {
     index_unknown(ITERATED)
+}
+
+/// The value an iterable yields at a position.
+fn yielded(at: usize) -> PlaceProjection {
+    index_unknown(&format!("{YIELDED}{at}"))
 }
 
 /// The position of the last property whose key or value assigns a variable.
@@ -6792,6 +7028,19 @@ fn unsupported_stable_key(draft: &UnsupportedDraft) -> String {
         ],
     )
     .into_string()
+}
+
+/// The property `o[c ? "a" : "b"]` names, when both names are written out.
+fn either_property(index: &Expression<'_>) -> Option<PlaceProjection> {
+    let Expression::ConditionalExpression(choice) = index.get_inner_expression() else {
+        return None;
+    };
+    let name = |expression: &Expression<'_>| match expression.get_inner_expression() {
+        Expression::StringLiteral(name) => Some(name.value.to_string()),
+        _ => None,
+    };
+    let (first, second) = (name(&choice.consequent)?, name(&choice.alternate)?);
+    Some(index_unknown(&format!("{EITHER}{first}{OR}{second}")))
 }
 
 fn index_projection(expression: &Expression<'_>) -> PlaceProjection {

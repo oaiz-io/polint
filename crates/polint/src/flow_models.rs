@@ -14,7 +14,14 @@ use crate::go::model_files::{ModelFile, model_files};
 
 /// The keys a table of each kind may have.
 const TARGET_KEYS: &[&str] = &["function", "functions", "receivers", "methods", "packages"];
-const SOURCE_KEYS: &[&str] = &["kind", "output", "argument", "parameter_type", "own_result"];
+const SOURCE_KEYS: &[&str] = &[
+    "kind",
+    "output",
+    "argument",
+    "parameter_type",
+    "own_result",
+    "certain",
+];
 /// A key only a TypeScript source has.
 const FIELDS_KEY: &str = "fields";
 /// What the names of Go's tables start with.
@@ -160,8 +167,8 @@ fn read_table(
             }
             if model.parameter_type.is_none() {
                 check_target(&model.target)?;
-                if !model.fields.is_empty() {
-                    return Err("`fields` needs a `parameter_type`".to_string());
+                if !model.fields.is_empty() && model.output.as_deref() == Some("argument") {
+                    return Err("`fields` needs a `parameter_type` or a result".to_string());
                 }
             }
             models.sources.push(model);

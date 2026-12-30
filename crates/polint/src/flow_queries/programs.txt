@@ -80,7 +80,7 @@ function r(s:string){exec(s);} export function a(){r.call(null,input());}
 function r(s:string){exec(s);} export function a(){r.apply(null,[input()]);}
 === bind | may flow | none, open
 function r(s:string){exec(s);} export function a(){r.bind(null,input())();}
-=== generator | may flow | none, open
+=== generator | flow | conservative
 function* g(){yield input();} export function a(){for(const x of g()) exec(x);}
 === yield* | may flow | none, open
 function* g(){const x:any=yield 1; exec(x);} export function a(){const i=g(); i.next(); i.next(input() as any);}
@@ -186,7 +186,7 @@ async function g(){return input();} export function a(){g().then((v)=>v+"x").the
 async function g(){return input();} export async function a(){const x=await g().then((v)=>v+"x"); exec(x);}
 === callback: resolve then | flow | conservative
 export function a(){Promise.resolve(input()).then((v)=>{exec(v);});}
-=== callback: Promise.all | may flow | conservative, open
+=== callback: Promise.all | flow | conservative
 async function g(){return input();} export async function a(){const [x]=await Promise.all([g()]); exec(x);}
 === callback: catch | may flow | none, open
 async function g(){throw input();} export function a(){g().catch((e)=>{exec(e);});}
@@ -332,12 +332,12 @@ async function g(){return {c:input()};} export async function a(){exec((await g(
 async function g(){return {c:input()};} export async function a(){const {c}=await g(); exec(c);}
 === promise returned | flow | exact
 async function g(){return input();} function h(){return g();} async function k(){return h();} export async function a(){exec(await k());}
-=== jsx property | may flow | none, open
+=== jsx property | flow | conservative
 --- app.tsx
 import { exec } from "child_process";
 export function input(){return process.argv[2];}
 function C({cmd}:any){exec(cmd); return null;} export function a(){return <C cmd={input()}/>;}
-=== jsx child | may flow | none, open
+=== jsx child | flow | conservative
 --- app.tsx
 import { exec } from "child_process";
 export function input(){return process.argv[2];}
@@ -587,7 +587,7 @@ export function a(){let x,y; x=y=input(); exec(x);}
 export function a(){const o:any={}; const x=o.c=input(); exec(x);}
 === swap | flow | conservative
 export function a(){let x=input(),y="ls"; [x,y]=[y,x]; exec(y);}
-=== swap safe | may flow | conservative
+=== swap safe | no flow | none
 export function a(){let x=input(),y="ls"; [x,y]=[y,x]; exec(x);}
 === exp middleware chain | may flow | none, open
 --- app.js
@@ -890,9 +890,9 @@ class A{accessor c=input();} export function a(){exec(new A().c);}
 import {D} from "some-package"; class A{@D() run(s:string){exec(s);}} export function a(){new A().run("ls");}
 === decorated class | may flow | none, open
 import {D} from "some-package"; @D() class A{run(s:string){exec(s);}} export function a(){new A().run("ls");}
-=== async generator | may flow | none, open
+=== async generator | flow | conservative
 async function* g(){yield input();} export async function a(){for await(const x of g()) exec(x);}
-=== yield delegate | may flow | none, open
+=== yield delegate | flow | conservative
 function* g(){yield input();} function* h(){yield* g();} export function a(){for(const x of h()) exec(x);}
 === weakmap private | flow | conservative, open
 const w=new WeakMap<object,string>(); class A{constructor(s:string){w.set(this,s);} run(){exec(w.get(this)!);}} export function a(){new A(input()).run();}
@@ -1685,3 +1685,31 @@ exec(process["argv[x"]);
 === fresh: a text two levels below what a function made | no flow | none
 function fresh() { return { page: { user: { name: "" } } }; }
 const reply = fresh(); reply.page.user.name = input(); exec("ls");
+=== generator: other place in what it yields | no flow | none
+function* g(){yield {cmd:input(),name:"x"};} export function a(){for(const x of g()) exec(x.name);}
+=== generator: promise that is yielded | flow | conservative
+async function get(){return input();} async function* g(){yield get();} export async function a(){for await(const x of g()) exec(x);}
+=== generator: what it returns | may flow | none, open
+function* g(){return input();} export function a(){exec(g().next().value as string);}
+=== generator: next | flow | conservative, open
+function* g(){yield input();} export function a(){exec(g().next().value as string);}
+=== moved: by a function of a package | may flow | conservative, open
+import { shuffle } from "shuffles"; export function a(){const l=["z",input()]; shuffle(l); exec(l[0]);}
+=== moved: under another name | may flow | conservative, open
+import { shuffle } from "shuffles"; export function a(){const l=["z",input()]; const same=l; shuffle(same); exec(l[0]);}
+=== moved: in another function | may flow | conservative, open
+import { shuffle } from "shuffles"; function mix(l:string[]){shuffle(l);} export function a(){const l=["z",input()]; mix(l); exec(l[0]);}
+=== moved: inside of an object | may flow | conservative, open
+import { shuffle } from "shuffles"; export function a(){const l=["z",input()]; shuffle({all:l}); exec(l[0]);}
+=== moved: by a method with a computed name | flow | conservative, open
+export function a(){const l=["z",input()]; l["sort"](); exec(l[0]);}
+=== moved: by assigning elements | flow | conservative, open
+export function a(){const l=["z",input()]; Object.assign(l,l.slice(1)); exec(l[0]);}
+=== moved: an element written later | may flow | conservative, open
+import { shuffle } from "shuffles"; export function a(){const l=["z","y"]; l[1]=input(); shuffle(l); exec(l[0]);}
+=== moved: a list that was awaited | may flow | conservative, open
+import { shuffle } from "shuffles"; export async function a(){const l=await Promise.all(["z",input()]); shuffle(l); exec(l[0]);}
+=== moved: a list nobody else gets | no flow | none
+export function a(){const l=["z",input()]; exec(l[0]);}
+=== moved: another list | no flow | none
+import { shuffle } from "shuffles"; export function a(){const l=["z",input()]; shuffle(["a","b"]); exec(l[0]);}

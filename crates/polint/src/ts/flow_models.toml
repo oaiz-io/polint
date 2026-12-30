@@ -7,6 +7,11 @@
 # same way (`process.argv`). What a source or a sink returns is a value of its own
 # (`own_result`): the text of a request, a child process. See
 # `docs/facts/data-flow.md`.
+#
+# A place a value is written to has a name that ends with `=`: a property
+# (`location.href=`, or `(?).href=` where the object is not known), an attribute of
+# a tag (`jsx#a.href=`, or `(jsx).title=` for any tag) and one of a component of a
+# package (`react-router-dom#Link.to=`). The value is its argument 0.
 
 # Data a client controls.
 
@@ -49,6 +54,121 @@ own_result = true
 kind = "process_input"
 functions = ["process.argv", "process.env", "process#argv", "process#env"]
 own_result = true
+
+# The address of the page, which whoever makes a link to it chooses.
+# TypeScript 5.9.3 lib.dom.d.ts, react-router-dom 6.30.6.
+
+[[source]]
+kind = "page_url"
+functions = [
+    "location.search", "location.hash", "location.href", "location.pathname",
+    "window.location.search", "window.location.hash", "window.location.href",
+    "window.location.pathname", "document.location.search", "document.location.hash",
+    "document.location.href", "document.location.pathname", "document.URL", "document.referrer",
+    "window.document.URL", "window.document.referrer",
+]
+
+# With a router that keeps its pages in memory this is not the address of the page.
+
+[[source]]
+kind = "page_url"
+certain = false
+functions = [
+    "react-router-dom#useSearchParams", "react-router-dom#useParams",
+    "react-router#useSearchParams", "react-router#useParams",
+]
+
+# Its `state` and `key` are not parts of the address.
+[[source]]
+kind = "page_url"
+certain = false
+functions = ["react-router-dom#useLocation", "react-router#useLocation"]
+fields = ["pathname", "search", "hash"]
+
+# What a member types, picks or drops: the event of a handler of a tag, or one whose
+# type is written, and the fields of a form. The program can make such a value too. @types/react 19.3.4.
+
+[[source]]
+kind = "form_input"
+certain = false
+parameter_type = "react#Event"
+fields = ["target", "currentTarget", "dataTransfer", "clipboardData"]
+
+[[source]]
+kind = "form_input"
+certain = false
+parameter_type = "react#ChangeEvent"
+fields = ["target", "currentTarget"]
+
+[[source]]
+kind = "form_input"
+certain = false
+parameter_type = "react#FormEvent"
+fields = ["target", "currentTarget"]
+
+[[source]]
+kind = "form_input"
+certain = false
+parameter_type = "react#InputEvent"
+fields = ["target", "currentTarget"]
+
+[[source]]
+kind = "form_input"
+certain = false
+parameter_type = "react#KeyboardEvent"
+fields = ["target", "currentTarget"]
+
+[[source]]
+kind = "form_input"
+certain = false
+parameter_type = "react#FocusEvent"
+fields = ["target", "currentTarget"]
+
+[[source]]
+kind = "form_input"
+certain = false
+parameter_type = "react#SyntheticEvent"
+fields = ["target", "currentTarget"]
+
+[[source]]
+kind = "form_input"
+certain = false
+parameter_type = "react#DragEvent"
+fields = ["dataTransfer"]
+
+[[source]]
+kind = "form_input"
+certain = false
+parameter_type = "react#ClipboardEvent"
+fields = ["clipboardData"]
+
+[[source]]
+kind = "form_input"
+certain = false
+parameter_type = "FormData"
+
+[[source]]
+kind = "form_input"
+certain = false
+functions = ["FormData"]
+
+# What a call of @oaiz/sdk 0.1.5030 reads: records other people wrote, files, and
+# answers of a model or a tool.
+
+[[source]]
+kind = "oaiz_read"
+functions = [
+    "@oaiz/sdk#query.select", "@oaiz/sdk#client.rpc", "@oaiz/sdk#client.listUsers",
+    "@oaiz/sdk#client.auth.getUser", "@oaiz/sdk#client.auth.getSession",
+    "@oaiz/sdk#client.bucket.list", "@oaiz/sdk#client.bucket.get",
+    "@oaiz/sdk#client.bucket.download", "@oaiz/sdk#client.bucket.search",
+    "@oaiz/sdk#client.bucket.text", "@oaiz/sdk#client.files.get",
+    "@oaiz/sdk#client.eventFiles.blob", "@oaiz/sdk#client.runs.start",
+    "@oaiz/sdk#client.runs.follow", "@oaiz/sdk#client.runs.get", "@oaiz/sdk#client.runs.list",
+    "@oaiz/sdk#client.tools.run", "@oaiz/sdk#client.llm.call", "@oaiz/sdk#client.chat.send",
+    "@oaiz/sdk#client.chat.sessions.get", "@oaiz/sdk#client.conversations.history",
+    "@oaiz/sdk#client.conversations.follow",
+]
 
 # Runs a command.
 
@@ -110,6 +230,147 @@ kind = "log"
 functions = ["console.log", "console.info", "console.warn", "console.error", "console.debug", "console.trace"]
 own_result = true
 
+# The address behind a link.
+
+[[sink]]
+kind = "link"
+functions = [
+    "jsx#a.href=", "react-router-dom#Link.to=", "react-router-dom#NavLink.to=",
+    "react-router#Link.to=", "react-router#NavLink.to=",
+]
+arguments = [0]
+
+[[sink]]
+kind = "link"
+receivers = ["?"]
+methods = ["href="]
+arguments = [0]
+
+# Takes the page to an address.
+
+[[sink]]
+kind = "navigation"
+functions = [
+    "open", "window.open", "location=", "window.location=", "document.location=",
+    "location.href=", "window.location.href=", "document.location.href=", "location.assign",
+    "window.location.assign", "document.location.assign", "location.replace",
+    "window.location.replace", "document.location.replace",
+]
+arguments = [0]
+
+[[sink]]
+kind = "navigation"
+functions = ["react-router#navigate"]
+arguments = [0]
+
+[[sink]]
+kind = "navigation"
+receivers = ["?"]
+methods = ["location.href="]
+arguments = [0]
+
+[[sink]]
+kind = "navigation"
+functions = [
+    "history.pushState", "history.replaceState", "window.history.pushState",
+    "window.history.replaceState",
+]
+arguments = [2]
+
+# An address the page loads by itself.
+
+[[sink]]
+kind = "resource"
+functions = ["jsx#img.src=", "jsx#iframe.src=", "jsx#script.src="]
+arguments = [0]
+
+# Reads text as HTML.
+
+[[sink]]
+kind = "html"
+receivers = ["jsx"]
+methods = ["dangerouslySetInnerHTML="]
+arguments = [0]
+
+[[sink]]
+kind = "html"
+receivers = ["?"]
+methods = ["innerHTML=", "outerHTML="]
+arguments = [0]
+
+[[sink]]
+kind = "html"
+receivers = ["?"]
+methods = ["insertAdjacentHTML"]
+arguments = [1]
+
+[[sink]]
+kind = "html"
+functions = ["document.write", "document.writeln", "window.document.write", "window.document.writeln"]
+
+# Makes the content of a file. The address it gives stands for that content.
+
+[[sink]]
+kind = "download"
+functions = ["URL.createObjectURL", "window.URL.createObjectURL"]
+arguments = [0]
+own_result = false
+
+# Kept in the browser.
+
+[[sink]]
+kind = "storage"
+functions = [
+    "localStorage.setItem", "sessionStorage.setItem", "window.localStorage.setItem",
+    "window.sessionStorage.setItem",
+]
+own_result = true
+
+# Written to OAIZ: rows, the arguments of a database function, and files.
+
+[[sink]]
+kind = "oaiz_write"
+functions = ["@oaiz/sdk#query.insert", "@oaiz/sdk#query.upsert", "@oaiz/sdk#query.update"]
+arguments = [0]
+
+[[sink]]
+kind = "oaiz_write"
+functions = ["@oaiz/sdk#client.rpc"]
+arguments = [1]
+
+[[sink]]
+kind = "oaiz_write"
+functions = [
+    "@oaiz/sdk#client.bucket.upload", "@oaiz/sdk#client.files.upload",
+    "@oaiz/sdk#client.eventFiles.upload",
+]
+arguments = [0, 1]
+
+[[sink]]
+kind = "oaiz_event"
+functions = ["@oaiz/sdk#client.events.publish"]
+arguments = [0]
+
+# Starts work: a workflow, a tool, a model or a chat turn.
+
+[[sink]]
+kind = "oaiz_action"
+functions = [
+    "@oaiz/sdk#client.runs.start", "@oaiz/sdk#client.llm.call", "@oaiz/sdk#client.chat.send",
+    "@oaiz/sdk#client.chat.approve", "@oaiz/sdk#client.chat.decline",
+]
+arguments = [0]
+
+[[sink]]
+kind = "oaiz_action"
+functions = ["@oaiz/sdk#client.tools.run"]
+arguments = [0, 1]
+
+[[sink]]
+kind = "oaiz_action"
+functions = ["@oaiz/sdk#client.conversations.send"]
+arguments = [2]
+
 # The result is a number or a boolean, never text.
 
 [[sanitizer]]
@@ -122,6 +383,14 @@ functions = [
     "isNaN", "isFinite", "Array.isArray", "Number.isInteger", "Number.isNaN", "Number.isFinite",
     "Number.isSafeInteger", "Math.abs", "Math.ceil", "Math.floor", "Math.max", "Math.min",
     "Math.random", "Math.round", "Math.trunc", "Date.now", "clearTimeout", "clearInterval",
+]
+
+# The name of a table, a bucket or an app is not in what is read there.
+
+[[opaque]]
+functions = [
+    "@oaiz/sdk#createClient", "@oaiz/sdk#client.from", "@oaiz/sdk#client.bucket",
+    "@oaiz/sdk#client.database",
 ]
 
 [[opaque]]
@@ -152,6 +421,20 @@ functions = [
     "Error", "TypeError", "RangeError", "path#join", "path#resolve", "path#relative", "util#format",
 ]
 from = "any"
+to = "result"
+
+# A filter or an order picks rows: its arguments are not in them.
+
+[[propagator]]
+functions = [
+    "@oaiz/sdk#query.delete", "@oaiz/sdk#query.eq", "@oaiz/sdk#query.neq",
+    "@oaiz/sdk#query.gt", "@oaiz/sdk#query.gte", "@oaiz/sdk#query.lt", "@oaiz/sdk#query.lte",
+    "@oaiz/sdk#query.like", "@oaiz/sdk#query.ilike", "@oaiz/sdk#query.in",
+    "@oaiz/sdk#query.is", "@oaiz/sdk#query.not", "@oaiz/sdk#query.or",
+    "@oaiz/sdk#query.order", "@oaiz/sdk#query.limit", "@oaiz/sdk#query.range",
+    "@oaiz/sdk#query.single",
+]
+from = "receiver"
 to = "result"
 
 # The third argument is the text the output is indented with.

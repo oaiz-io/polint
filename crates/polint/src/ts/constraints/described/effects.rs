@@ -971,7 +971,7 @@ mod tests {
     fn new_projections_and_aliases_match_a_fresh_solve_after_each_change() {
         use super::super::{FlowVar, Token};
 
-        let mut solve = Solve::new(&[], &[]);
+        let mut solve = Solve::new(&[], &[], false);
         for i in 0..8 {
             solve.functions.insert((0, (i, i + 1)), 0);
         }
@@ -1029,7 +1029,7 @@ mod tests {
     #[test]
     fn grouped_callbacks_keep_receivers_positions_results_and_rest_separate() {
         use super::super::{Call, FlowVar, Token};
-        let mut solve = Solve::new(&[], &[]);
+        let mut solve = Solve::new(&[], &[], false);
         for i in 0..8 {
             solve.functions.insert((0, (i, i + 1)), 2);
         }

@@ -28,6 +28,7 @@ use crate::analysis_neutral::points_to::facts::PointsToPrecision;
 use crate::analysis_neutral::semantic_graph::build::node_key_from_identity;
 use crate::analysis_neutral::semantic_graph::constraints::{ConstraintFact, ConstraintKind};
 use crate::analysis_neutral::semantic_graph::facts::NodeKind;
+use crate::analysis_neutral::semantic_graph::store::LibraryCall;
 use crate::internal_core::{FileId, FunctionId, ModuleNodeId, StableKeyId, StableKeyInterner};
 use crate::ts::constraints::copies::{Copied, Substitutions, copy_factories, is_copy};
 use crate::ts::constraints::described::{
@@ -143,6 +144,15 @@ impl FileNodes {
         }
     }
 
+    /// The function with this span, or the one the span is a copy of.
+    fn original(&self, span: FlowSpan) -> Option<&FunctionHandle> {
+        let Some(copy) = self.copies.get(&span) else {
+            return self.function(span);
+        };
+        let mut functions = self.functions.values().flatten();
+        functions.find(|it| it.node == copy.function)
+    }
+
     /// The call site with this span, when exactly one node has it.
     fn callsite(&self, span: FlowSpan) -> Option<SemanticNodeId> {
         match self.callsites.get(&span).map(Vec::as_slice) {
@@ -179,6 +189,13 @@ pub(crate) trait ValueFlowProjectionHost {
     fn needs_constraint_owners(&self) -> bool {
         false
     }
+    /// Whether the run needs the names only the data flow reads.
+    fn flow_names(&self) -> bool {
+        false
+    }
+    /// A call of the file at an index that such a name stands for, with the function
+    /// of the program it runs, if it is one that runs a function.
+    fn library_call(&mut self, _: usize, _: FlowSpan, _: &str, _: Option<FunctionId>) {}
     fn intern_value_flow_place(&mut self, owner: &str, identity: &str) -> SemanticNodeId;
     fn intern_function_param(
         &mut self,
@@ -347,6 +364,7 @@ pub(crate) fn project_value_flows_shared(
     } else {
         match describe_or_copy(
             &orig_flows,
+            host.flow_names(),
             |file, span| nodes[file].function(span).is_some(),
             request_target,
             |mut reaching| {
@@ -391,6 +409,7 @@ pub(crate) fn project_value_flows_shared(
         describe_program(
             &flows,
             &copied.substitutions,
+            host.flow_names(),
             |file, span| nodes[file].value(span).is_some(),
             request_target,
         )
@@ -547,6 +566,8 @@ pub(crate) fn project_value_flows_shared(
 }
 
 struct DbProjectionHost<'a> {
+    files: Vec<FileId>,
+    flow_names: bool,
     builder: &'a mut GraphBuilder,
     interner: &'a StableKeyInterner,
     next_place: u64,
@@ -554,6 +575,19 @@ struct DbProjectionHost<'a> {
 }
 
 impl ValueFlowProjectionHost for DbProjectionHost<'_> {
+    fn flow_names(&self) -> bool {
+        self.flow_names
+    }
+
+    fn library_call(&mut self, file: usize, span: FlowSpan, name: &str, run: Option<FunctionId>) {
+        self.builder.library_calls.push(LibraryCall {
+            file: self.files[file],
+            span,
+            name: name.to_string(),
+            run,
+        });
+    }
+
     fn base_constraint_len(&self) -> usize {
         self.builder.inner.constraints().len()
     }
@@ -946,6 +980,8 @@ impl GraphBuilder {
 
         let next_place = self.inner.next_place_id();
         let mut host = DbProjectionHost {
+            files: file_ids,
+            flow_names: db.reads_flow_names(),
             builder: self,
             interner,
             next_place,
@@ -1399,6 +1435,18 @@ impl<H: ValueFlowProjectionHost> FileProjection<'_, '_, H> {
                         "invocation:bound"
                     };
                     self.push_model_edge(source, target, role);
+                }
+            }
+            for (label, run) in described.library.get(&index).into_iter().flatten() {
+                let run = run.map(|token| match token {
+                    Token::Function(file, span) => {
+                        self.all_nodes[file as usize].original(span)?.function_id
+                    }
+                    _ => None,
+                });
+                if run != Some(None) {
+                    let (file, run) = (self.file_index, run.flatten());
+                    self.host.library_call(file, call.site, label, run);
                 }
             }
             for ((label, origin), paths) in described.external.get(&index).into_iter().flatten() {

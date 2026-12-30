@@ -336,7 +336,7 @@ unknown.
 
 | Model | What a rule can see |
 |---|---|
-| `@oaiz/sdk` | `createClient` results carry a client identity. Calls to `from`, `rpc`, `auth.signIn`, `auth.signOut`, `auth.getUser`, `auth.getSession`, `auth.onSignOut` and `events.publish` use labels such as `@oaiz/sdk#client.auth.getUser`. Availability depends on the client overload. |
+| `@oaiz/sdk` | `createClient` results carry a client identity. Calls to `from`, `rpc`, `auth.signIn`, `auth.signOut`, `auth.getUser`, `auth.getSession`, `auth.onSignOut` and `events.publish` use labels such as `@oaiz/sdk#client.auth.getUser`. Availability depends on the client overload. The steps of a query and the other methods are not named here; [`flows`](data-flow.md#how-typescript-and-javascript-are-analysed) names them. |
 | React | `useEffect` and `useMemo` can reach their first argument. `useCallback` returns its first argument without invoking or scheduling it, so invocation edges appear at consumers of the returned function. JSX opening tags can reach components and event props such as `onClick`. |
 | `@tanstack/react-query` | Query hooks, including suspense and infinite variants, can reach `queryFn` on the options object. `useMutation` can reach `mutationFn`. |
 | React Router | Browser, hash and memory router factories and `useRoutes` follow route arrays and nested `children` to `loader` and `Component`. JSX `Route` props can also reach those functions. A route's `element={<Page/>}` reaches `Page` at its JSX tag. |
@@ -404,6 +404,10 @@ loader = "node"
 - Loose files directly under `node_modules/` (not inside a package directory)
   and workspace-excluded files are skipped before traversal and reported via
   `polint/scope`.
+- When a rule of the same check asks for flows (`DataFlow<'_>`) and a selected file
+  imports React, React Router or `@oaiz/sdk`, the files are analysed as one program and
+  no stored graph is read: it does not have the names of library calls flows need. The
+  edges are the same.
 - Stored graphs live in the private per-user platform cache directory (or
   `$POLINT_CACHE_DIR/package-graphs/v1`) and are verified on every read; see
   [the consumer setup guide](../CONSUMER-SETUP.md) for cache trust, override,

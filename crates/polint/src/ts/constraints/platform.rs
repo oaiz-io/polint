@@ -33,24 +33,39 @@ pub(crate) struct App {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Factory {
-    pub(crate) name: String,
+    /// The calls that give the object, and the name its methods go by.
+    pub(crate) names: Vec<String>,
     pub(crate) result: String,
+    /// Without any the result is a function itself.
     pub(crate) methods: Vec<String>,
+    /// Only the data flow reads the row; see [`super::described::Library`].
+    #[serde(default)]
+    pub(crate) flow: bool,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Callback {
     pub(crate) names: Vec<String>,
+    /// Only the data flow reads the row.
+    #[serde(default)]
+    pub(crate) flow: bool,
     pub(crate) paths: Vec<String>,
+    /// The argument that is the function, or the object that has it.
+    #[serde(default)]
+    pub(crate) param: usize,
     pub(crate) descend: Option<String>,
     #[serde(default)]
     pub(crate) identity: bool,
+    /// What the function gets and what the call gives back, as for a method. The
+    /// data flow reads it; the call graph needs only the paths.
+    pub(crate) value: Option<Method>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Method {
+    #[serde(default)]
     pub(crate) names: Vec<String>,
     #[serde(default)]
     pub(crate) calls: Vec<Invocation>,
@@ -118,12 +133,30 @@ pub(crate) enum Operation {
     PromiseAll,
     PromiseAllSettled,
     Flatten,
+    /// A value and the function that replaces it.
+    State,
+    SetState,
 }
 
 /// Invalid embedded data disables modeling instead of risking an exact claim.
 pub(crate) fn embedded() -> Option<&'static Platform> {
     static MODEL: OnceLock<Option<Platform>> = OnceLock::new();
     MODEL.get_or_init(|| parse(SOURCE).ok()).as_ref()
+}
+
+/// Whether one of the modules a program imports has rows only the data flow reads.
+/// Without one no call gets a name from them.
+pub(crate) fn names_calls_for_flows<'a>(mut modules: impl Iterator<Item = &'a str>) -> bool {
+    let app = embedded().and_then(|platform| platform.app.as_ref());
+    let factories = app.into_iter().flat_map(|app| &app.factories);
+    let callbacks = app.into_iter().flat_map(|app| &app.callbacks);
+    let names = factories.filter(|row| row.flow).map(|row| &row.names);
+    let names = names.chain(callbacks.filter(|row| row.flow).map(|row| &row.names));
+    let named: BTreeSet<&str> = names
+        .flatten()
+        .filter_map(|name| Some(name.split_once('#')?.0))
+        .collect();
+    modules.any(|module| named.contains(module))
 }
 
 fn valid_value(value: &str, calls: usize) -> bool {
@@ -171,7 +204,8 @@ fn parse(source: &str) -> Result<Platform, String> {
             || !app.jsx_event.contains('#')
             || app.globals.iter().any(String::is_empty)
             || app.factories.iter().any(|f| {
-                !f.name.contains('#')
+                f.names.is_empty()
+                    || f.names.iter().any(|name| !name.contains('#'))
                     || !f.result.contains('#')
                     || f.methods.iter().any(String::is_empty)
             })
@@ -185,10 +219,14 @@ fn parse(source: &str) -> Result<Platform, String> {
         {
             return Err("invalid app model".into());
         }
+        for value in app.callbacks.iter().filter_map(|c| c.value.as_ref()) {
+            // An object of a library has properties of its own names.
+            check_method(value, |field| !field.is_empty() && !field.starts_with('$'))?;
+        }
     }
     let mut names = BTreeSet::new();
     for method in &model.methods {
-        if method.names.is_empty() || method.calls.len() > 8 {
+        if method.names.is_empty() {
             return Err("invalid platform method".into());
         }
         for name in &method.names {
@@ -201,43 +239,52 @@ fn parse(source: &str) -> Result<Platform, String> {
                 return Err(format!("invalid or duplicate platform selector {name}"));
             }
         }
-        if method
-            .allocate
-            .as_deref()
-            .is_some_and(|kind| !matches!(kind, "array" | "promise" | "object" | "collection"))
-        {
-            return Err("invalid allocation kind".into());
-        }
-        for (index, call) in method.calls.iter().enumerate() {
-            if call.args_from.is_some_and(|position| position >= 256)
-                || call.param >= 256
-                || call
-                    .args
-                    .iter()
-                    .chain(call.this.iter())
-                    .any(|v| !valid_value(v, index))
-            {
-                return Err("invalid platform invocation".into());
-            }
-        }
-        for value in &method.returns {
-            if !valid_value(value, method.calls.len()) {
-                return Err(format!("invalid return {value}"));
-            }
-        }
-        for store in &method.stores {
-            if !valid_value(&store.base, method.calls.len())
-                || !valid_value(&store.value, method.calls.len())
-                || !matches!(
-                    store.field.as_str(),
-                    "$elements" | "$fulfilled" | "$rejected" | "$keys" | "$proto" | "value"
-                )
-            {
-                return Err("invalid platform store".into());
-            }
-        }
+        check_method(method, |field| matches!(field, "$proto" | "value"))?;
     }
     Ok(model)
+}
+
+/// Checks what a method does. `own_field` says which properties it can store beside
+/// the elements, names and results every object can have.
+fn check_method(method: &Method, own_field: impl Fn(&str) -> bool) -> Result<(), String> {
+    if method.calls.len() > 8 {
+        return Err("invalid platform method".into());
+    }
+    if method
+        .allocate
+        .as_deref()
+        .is_some_and(|kind| !matches!(kind, "array" | "promise" | "object" | "collection"))
+    {
+        return Err("invalid allocation kind".into());
+    }
+    for (index, call) in method.calls.iter().enumerate() {
+        if call.args_from.is_some_and(|position| position >= 256)
+            || call.param >= 256
+            || call
+                .args
+                .iter()
+                .chain(call.this.iter())
+                .any(|v| !valid_value(v, index))
+        {
+            return Err("invalid platform invocation".into());
+        }
+    }
+    for value in &method.returns {
+        if !valid_value(value, method.calls.len()) {
+            return Err(format!("invalid return {value}"));
+        }
+    }
+    for store in &method.stores {
+        let field = store.field.as_str();
+        if !valid_value(&store.base, method.calls.len())
+            || !valid_value(&store.value, method.calls.len())
+            || !(matches!(field, "$elements" | "$fulfilled" | "$rejected" | "$keys")
+                || own_field(field))
+        {
+            return Err("invalid platform store".into());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(all(test, feature = "lang-go", feature = "lang-typescript"))]
