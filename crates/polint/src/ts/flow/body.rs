@@ -53,6 +53,9 @@ const STATE: &str = "$state";
 /// The globals that are the window, whose members are the page's own.
 const WINDOW: &[&str] = &["window", "self", "globalThis", "document"];
 
+/// The methods that go to a page, which take nothing of the address the page had.
+const GOES: &[&str] = &["assign", "replace", "reload"];
+
 /// Methods that move the elements of the array they are called on.
 const MOVES_ELEMENTS: &[&str] = &[
     "sort",
@@ -1788,6 +1791,10 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             base = if is(at, "constructor") && at > 0 && is(at - 1, "prototype") {
                 // Which class it is is not followed.
                 self.outside()
+            } else if at == 0 && self.is_location(&place.root, &projections[..1]) {
+                // The window holds the same object as the global of that name. Who else
+                // has the window does not get the address with it.
+                self.foreign("global#location".to_string())
             } else {
                 self.part(base, projection)
             };
@@ -1921,10 +1928,22 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         }
         if let PlaceProjection::Property(name) = last {
             self.name_written(place, before, name, value);
-        } else if let Some(page) = self.page_object(&place.root, before) {
-            // Any of its properties can be the one that is written.
+        }
+        // Any property can be the one with a name that is not read. The address can
+        // be read by another name than the one it is written with.
+        if let Some(page) = self.page_object(&place.root, before)
+            && (!matches!(last, PlaceProjection::Property(_))
+                || self.is_location(&place.root, before)
+                || self.is_location(&place.root, &place.projections))
+        {
             self.open_call(None, &format!("{page}[...]="), vec![NOTHING, value]);
         }
+    }
+
+    /// Whether a place is the location of the page, by the name it is written with.
+    fn is_location(&self, root: &PlaceRoot, projections: &[PlaceProjection]) -> bool {
+        let page = self.page_object(root, projections);
+        page.is_some_and(|page| page.ends_with("location"))
     }
 
     /// The window, the document or the location of the page, by the name it is written with.
@@ -2520,6 +2539,14 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
     /// callee is none.
     fn receiver(&mut self, place: Option<&PlaceFact>, external: bool) -> Operand {
         match place {
+            Some(place)
+                if let Some((PlaceProjection::Property(name), before)) =
+                    place.projections.split_last()
+                    && GOES.contains(&name.as_str())
+                    && self.is_location(&place.root, before) =>
+            {
+                NOTHING
+            }
             Some(place) if !place.projections.is_empty() && !external => {
                 self.read_part(place, place.projections.len() - 1)
             }

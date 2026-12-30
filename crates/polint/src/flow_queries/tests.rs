@@ -1958,3 +1958,18 @@ fn a_source_or_a_sink_that_is_one_of_several_targets_is_only_possible() {
         assert!(summary(&answer).starts_with("conservative"), "{text}");
     }
 }
+
+/// The site of the page is no part of its address, and still a value with that name.
+#[test]
+fn the_site_of_the_page_is_found_by_its_name() {
+    let text = "export function a() { open(window.location.hostname); }\n";
+    let files = [("app.ts".to_string(), text.to_string())];
+    let sink = || FlowSink::model("navigation");
+    for (source, expected) in [
+        (FlowSource::named(["hostname"]), "exact"),
+        (FlowSource::call_result("window.location.hostname"), "exact"),
+        (FlowSource::model("page_url"), "none, open"),
+    ] {
+        assert_eq!(summary(&ask(&files, source, sink())), expected);
+    }
+}

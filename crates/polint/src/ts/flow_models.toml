@@ -68,6 +68,13 @@ functions = [
     "window.document.URL", "window.document.referrer",
 ]
 
+# The location as an object, which can have another name or be one of two:
+# `(next ?? window.location).href`.
+[[source]]
+kind = "page_url"
+functions = ["location", "window.location", "document.location"]
+fields = ["href", "search", "hash", "pathname"]
+
 # With a router that keeps its pages in memory this is not the address of the page.
 
 [[source]]

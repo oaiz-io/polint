@@ -394,3 +394,37 @@ export function A(){const {pathname}=useLocation(); page(); return <a href={path
 export function A(){const at=useLocation(); return <a href={at.state.back}/>;}
 === html of the document | flow | heuristic, open
 export function a(){document.body.innerHTML=page();}
+=== address of the page or of another object | flow | conservative, open
+let next: URL | null = null; export function a(){const to=new URL((next ?? window.location).href); history.replaceState(null,"",to);}
+=== address of the page under another name | flow | conservative, open
+export function a(){const here=window.location; open(here.hash);}
+=== address of the page given to a function | flow | conservative, open
+function to(at:Location){return at.search;} export function a(){open(to(window.location));}
+=== the page's own location as text | flow | conservative, open
+export function a(){open(String(window.location));}
+=== site of the page or of another object | no flow | none, open
+let next: URL | null = null; export function a(){open((next ?? window.location).origin+"/x");}
+=== site of the page under another name | no flow | none, open
+export function a(){const here=location; open(here.origin+"/x");}
+=== the page goes to its own site | no flow | none, open
+export function a(){window.location.assign(window.location.origin); location.assign(location.origin);}
+=== the page goes to its own site, beside a getter of that name | no flow | none, open
+--- a.ts
+export function a(){window.location.assign(window.location.origin);}
+--- b.ts
+export class S{at:any; get location(){return this.at;}}
+=== something else of the window that a function gives | no flow | none, open
+--- a.ts
+export const back=window.location.href.slice(1);
+--- b.ts
+export class Browser{get native(){return window as any;}} export function a(from:Browser){open(from.native.name);}
+=== page that only loads again | no flow | none
+export function a(){page(); window.location.reload(); location.reload();}
+=== the page's own location as text of its own | flow | conservative, open
+export function a(){open(window.location.toString());}
+=== property of the page written and read under another name | flow | conservative, open
+export function a(){(window.location as any).custom=page(); const at=window.location as any; open(at.custom);}
+=== address of the page written and read under another name | flow | conservative, open
+export function a(next:string){window.location.href="/x#"+next; const at=window.location; open(at.hash);}
+=== address of the page is written and read by a function | may flow | conservative, open
+const at=()=>window.location; export function a(next:string){at().hash=next; open(at().hash);}
