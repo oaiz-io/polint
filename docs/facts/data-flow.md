@@ -714,6 +714,12 @@ How many warnings that leaves, read one by one:
 | One large test app, the kinds alone | 200 | 166 | 33 | 1 |
 | The same, this rule with one helper named | 112 | 97 | 14 | 1 |
 | The same, this rule with 20 helpers named | 88 | 78 | 9 | 1 |
+| One more small test app, not read before the end, the kinds alone | 5 | 2 | 3 | 0 |
+| The same, this rule without a helper named | 2 | 0 | 2 | 0 |
+
+The other apps were used while this was built, so the last one is the fairer score: it
+exports the function that adds filters to a query, so its filters are not known (see the
+point about that below), and an app like that gains nothing from the known filters.
 
 In none of them could the address choose another site: it chose a path or a parameter. 8
 of the 88 are return addresses, which only a check keeps on the site.
