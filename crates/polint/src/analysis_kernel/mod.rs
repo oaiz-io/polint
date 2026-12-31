@@ -1653,10 +1653,10 @@ impl AnalysisKernel {
         let prepared_ts_package_projection = if use_package_graphs
             && enabled_providers.contains("polint.semantic_graph")
             && let Some(selected) = selected_ts.as_ref()
-            // A stored graph does not have the names of library calls flows read, nor the
-            // values that go from one package into another.
-            && !crate::analysis_neutral::AnalysisHost::follows_packages(&db)
-            && !(provider::graph_data_flow_requested(input.plan, &db)
+            // Where the packages are not named, joined graphs do not have the names of
+            // library calls that flows read.
+            && !(!crate::analysis_neutral::AnalysisHost::follows_packages(&db)
+                && provider::graph_data_flow_requested(input.plan, &db)
                 && crate::ts::constraints::platform::names_calls_for_flows(
                     selected.resolved_requests.keys().map(|(_, module, _)| module.as_str()),
                 )) {

@@ -12,6 +12,7 @@ use crate::analysis_neutral::mir_body::{MirBlock, MirBody, MirTerminatorKind, Su
 use crate::analysis_neutral::mir_op::{
     AssignMode, MirAggregateKind, MirOperation, MirOperationKind, MirValue,
 };
+use crate::analysis_neutral::package_graph::install_of;
 use crate::analysis_neutral::places::{PlaceFact, PlaceProjection, PlaceRoot};
 use crate::analysis_neutral::refined_calls::facts::RefinedCallEdgeFact;
 use crate::analysis_neutral::taint::ir::{
@@ -2516,6 +2517,17 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             self.copy(dst, Operand::Slot(object));
         }
         let mut targets = self.targets(operation, external.is_some());
+        // The model of a package's function says more than its code.
+        let has_model = |name: &str| app_value(name).is_some();
+        if self.lowering.follows_packages
+            && (external.as_ref().is_some_and(|it| has_model(&it.name))
+                || targets.callbacks.iter().any(|(_, name)| has_model(name)))
+        {
+            targets.callees.retain(|callee| match callee {
+                Callee::External(name) => install_of(name).0 == ".",
+                Callee::Body(_) => true,
+            });
+        }
         if let Some(either) = place.and_then(|place| self.either_callee(place)) {
             targets.callees.extend(either.map(Callee::External));
             targets.unresolved = false;

@@ -14,6 +14,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::AnalysisKernel;
 use crate::analysis_api::SourceFile;
+use crate::analysis_neutral::AnalysisHost;
 use crate::analysis_neutral::package_graph::{
     CanonicalHasher, EntryConfig, GraphKey, LocalRequestFingerprint, PackageIdentity,
     compute_package_local_fingerprint, install_of,
@@ -416,6 +417,20 @@ fn publish_to_store(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static WHOLE_PROGRAM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `check` without joined graphs: every file is analysed as one program.
+#[cfg(test)]
+pub(crate) fn with_whole_program_for_test<T>(check: impl FnOnce() -> T) -> T {
+    WHOLE_PROGRAM.set(true);
+    let result = check();
+    WHOLE_PROGRAM.set(false);
+    result
+}
+
 /// Loads cached TS/JS package graphs or builds misses in isolation, then runs
 /// the shared pre-solve stitch projection ready for `polint.semantic_graph`.
 ///
@@ -430,6 +445,10 @@ pub(crate) fn prepare_ts_package_graph_projection(
     solver_budget: &SolverBudget,
     parallel: bool,
 ) -> Option<PreparedTsPackageGraphProjection> {
+    #[cfg(test)]
+    if WHOLE_PROGRAM.get() {
+        return None;
+    }
     let total_started = std::time::Instant::now();
     let mut stats = PackageGraphRunStats::default();
 
@@ -733,7 +752,7 @@ pub(crate) fn prepare_ts_package_graph_projection(
             .map(|(name, graph)| (name.as_str(), graph.as_ref()))
             .collect();
 
-        match project_stitched_graphs(&project_inputs, &tree) {
+        match project_stitched_graphs(&project_inputs, &tree, AnalysisHost::follows_packages(db)) {
             Ok((_, projection)) => break (named_graphs, graph_keys, link_digest, projection),
             Err(StitchError::InvalidBoundary { package, reason }) => {
                 let can_retry = plans

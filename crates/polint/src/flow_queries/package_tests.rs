@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use crate::analysis_kernel::{AnalysisKernel, KernelInput, KernelOutput};
+use crate::analysis_kernel::{AnalysisKernel, KernelInput, KernelOutput, package_graphs};
 use crate::analysis_plan::AnalysisPlan;
 use crate::cache::Cache;
 use crate::config::load_config;
@@ -29,6 +29,16 @@ struct Program {
     files: Vec<(String, String)>,
 }
 
+impl Program {
+    fn write(&self, root: &Path) {
+        let files = self.files.iter();
+        let files: Vec<_> = files
+            .map(|(path, text)| (path.as_str(), text.as_str()))
+            .collect();
+        write(root, &files);
+    }
+}
+
 fn programs() -> Vec<Program> {
     let mut programs: Vec<Program> = Vec::new();
     for line in PROGRAMS.lines() {
@@ -43,7 +53,7 @@ fn programs() -> Vec<Program> {
                 truth: pairs(truth),
                 answer: pairs(answer),
                 files: vec![
-                    (".polint.toml".to_string(), list("\"p\"")),
+                    (".polint.toml".to_string(), list("")),
                     ("src/io.d.ts".to_string(), IO.to_string()),
                     ("src/app.tsx".to_string(), HEAD.to_string()),
                 ],
@@ -59,8 +69,11 @@ fn programs() -> Vec<Program> {
         text.push_str(line);
         text.push('\n');
         // The packages the app itself imports are the named ones.
-        if path == "src/app.tsx" && line.ends_with(" from \"q\";") {
-            files[0].1 = list("\"p\", \"q\"");
+        if path == "src/app.tsx"
+            && let Some((_, name)) = line.split_once(" from ")
+        {
+            let named = &mut files[0].1;
+            named.insert_str(named.len() - 2, &format!("{} ", name.replace(';', ",")));
         }
     }
     programs
@@ -100,6 +113,36 @@ put(readA(), (v) => saveB(v));\n",
     assert_eq!(sinks[0].function, "node_modules/p/index.js#put");
 }
 
+/// Where polint has a model of a package's function, its code is not entered.
+#[test]
+fn a_model_of_polint_is_used_instead_of_the_code() {
+    let log = "export function useQuery(options) { console.log(options.other); return {}; }\n";
+    for (package, flows) in [("@tanstack/react-query", 0), ("p", 1)] {
+        let root = tempfile::tempdir().expect("a directory");
+        let app = format!(
+            "{HEAD}import {{ useQuery }} from \"{package}\";
+export function Page() {{
+  const found = useQuery({{ queryKey: [\"a\"], queryFn: () => readA(), other: readB() }});
+  return <button onClick={{() => saveA(found.data)}}/>;
+}}\n"
+        );
+        write(
+            root.path(),
+            &[
+                (".polint.toml", &list(&format!("\"{package}\""))),
+                ("src/io.d.ts", IO),
+                ("src/app.tsx", &app),
+                (&format!("node_modules/{package}/index.js"), log),
+            ],
+        );
+        let db = run(root.path(), FLOWS).db;
+        let spec = FlowSpec::new().source(FlowSource::call_result("readB"));
+        let answer = crate::flow_queries::flows(&db, &spec.sink(FlowSink::call("console.log")));
+        assert_eq!(answer.flows.len(), flows, "{package}");
+        assert_eq!(ask(&db, "a", "A").flows.len(), 1 - flows, "{package}");
+    }
+}
+
 fn ask(db: &crate::core::AnalysisDb, from: &str, to: &str) -> FlowAnswer {
     let spec = FlowSpec::new().source(FlowSource::call_result(format!(
         "read{}",
@@ -109,49 +152,51 @@ fn ask(db: &crate::core::AnalysisDb, from: &str, to: &str) -> FlowAnswer {
     crate::flow_queries::flows(db, &spec)
 }
 
+/// What is wrong with the programs, each checked on a thread of its own: some checks keep
+/// state for their thread.
+fn wrong(check: impl Fn(Program) -> Option<String> + Sync) -> String {
+    std::thread::scope(|scope| {
+        let mut checks = Vec::new();
+        for program in programs() {
+            let check = &check;
+            checks.push(scope.spawn(move || check(program)));
+        }
+        let wrong = checks.into_iter();
+        let wrong = wrong.filter_map(|it| it.join().expect("a checked program"));
+        wrong.collect::<Vec<_>>().join("\n")
+    })
+}
+
 /// A value goes where it goes and nowhere else; an answer that misses a pair says so.
 #[test]
 fn a_value_goes_through_a_package_to_the_function_its_call_was_given() {
-    let wrong = std::thread::scope(|scope| {
-        let programs = programs();
-        let check = |program: Program| {
-            let root = tempfile::tempdir().expect("a directory");
-            let files = program.files.iter();
-            let files: Vec<_> = files
-                .map(|(path, text)| (path.as_str(), text.as_str()))
-                .collect();
-            write(root.path(), &files);
-            let db = run(root.path(), FLOWS).db;
-            let mut wrong = Vec::new();
-            for pair in ["a>A", "a>B", "b>A", "b>B"] {
-                let (from, to) = pair.split_once('>').expect("a pair");
-                let answer = ask(&db, from, to);
-                let found = !answer.flows.is_empty();
-                let certain = answer
-                    .flows
-                    .iter()
-                    .any(|flow| flow.precision == FlowPrecision::Exact);
-                if found != program.answer.contains(&pair)
-                    || (found && !program.truth.contains(&pair))
-                    || (certain && program.truth.len() > 1)
-                    || (answer.is_complete() && program.truth.contains(&pair) && !found)
-                {
-                    let complete = answer.is_complete();
-                    wrong.push(format!(
-                        "{pair} found {found}, certain {certain}, complete {complete}"
-                    ));
-                }
+    let wrong = wrong(|program| {
+        let root = tempfile::tempdir().expect("a directory");
+        program.write(root.path());
+        let db = run(root.path(), FLOWS).db;
+        let mut wrong = Vec::new();
+        for pair in ["a>A", "a>B", "b>A", "b>B"] {
+            let (from, to) = pair.split_once('>').expect("a pair");
+            let answer = ask(&db, from, to);
+            let found = !answer.flows.is_empty();
+            let certain = answer
+                .flows
+                .iter()
+                .any(|flow| flow.precision == FlowPrecision::Exact);
+            if found != program.answer.contains(&pair)
+                || (found && !program.truth.contains(&pair))
+                || (certain && program.truth.len() > 1)
+                || (answer.is_complete() && program.truth.contains(&pair) && !found)
+            {
+                let complete = answer.is_complete();
+                wrong.push(format!(
+                    "{pair} found {found}, certain {certain}, complete {complete}"
+                ));
             }
-            (!wrong.is_empty()).then(|| format!("{}: {}", program.name, wrong.join("; ")))
-        };
-        let checks: Vec<_> = programs
-            .into_iter()
-            .map(|it| scope.spawn(move || check(it)))
-            .collect();
-        let checks = checks.into_iter().map(|it| it.join().expect("a program"));
-        checks.flatten().collect::<Vec<_>>()
+        }
+        (!wrong.is_empty()).then(|| format!("{}: {}", program.name, wrong.join("; ")))
     });
-    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    assert!(wrong.is_empty(), "\n{wrong}");
 }
 
 /// Writes the files, with a manifest for each installed package that has none.
@@ -180,10 +225,14 @@ fn write(root: &Path, files: &[(&str, &str)]) {
 }
 
 fn run(root: &Path, capabilities: &[&str]) -> KernelOutput {
+    run_with(root, capabilities, &Cache::new("", false))
+}
+
+fn run_with(root: &Path, capabilities: &[&str], cache: &Cache) -> KernelOutput {
     let loaded = load_config(root).expect("config");
     AnalysisKernel::run(KernelInput {
         loaded: &loaded,
-        cache: &Cache::new("", false),
+        cache,
         config_digest: "config",
         rule_digest: "rules",
         plan: &AnalysisPlan::from_capability_names_for_test(capabilities),
@@ -379,4 +428,75 @@ fn a_linked_package_is_read_once_with_what_it_needs() {
     ];
     assert_eq!(read, expected);
     assert_eq!(said, [""; 0]);
+}
+
+/// Everything an answer says, for each pair and for all sources and sinks at once.
+fn answers(db: &crate::core::AnalysisDb) -> String {
+    let mut text = String::new();
+    let mut say = |answer: FlowAnswer| {
+        let mut flows: Vec<_> = answer
+            .flows
+            .iter()
+            .map(|flow| format!("{flow:?}"))
+            .collect();
+        let mut unknowns: Vec<_> = answer.unknowns.iter().map(|it| format!("{it:?}")).collect();
+        flows.sort();
+        unknowns.sort();
+        let complete = answer.is_complete();
+        text += &format!(
+            "{complete}\n{}\n{}\n",
+            flows.join("\n"),
+            unknowns.join("\n")
+        );
+    };
+    for (from, to) in [("a", "A"), ("a", "B"), ("b", "A"), ("b", "B")] {
+        say(ask(db, from, to));
+    }
+    let spec = FlowSpec::new()
+        .source(FlowSource::call_result("readA"))
+        .source(FlowSource::call_result("readB"))
+        .source(FlowSource::named(["v", "value", "action"]))
+        .sink(FlowSink::call("saveA"))
+        .sink(FlowSink::call("saveB"))
+        .sink(FlowSink::call("push"));
+    say(crate::flow_queries::flows(db, &spec));
+    text
+}
+
+/// The graphs of the packages, built now or read from the store, answer as the program
+/// that has all their files.
+#[test]
+fn joined_graphs_of_packages_answer_every_question_as_the_whole_program() {
+    let wrong = wrong(|program| {
+        let root = tempfile::tempdir().expect("a directory");
+        program.write(root.path());
+        let cache = Cache::new(root.path().join("cache"), true);
+        let whole =
+            package_graphs::with_whole_program_for_test(|| answers(&run(root.path(), FLOWS).db));
+        let _ = package_graphs::take_package_graph_run_stats_for_test();
+        let built = answers(&run_with(root.path(), FLOWS, &cache).db);
+        let first = package_graphs::take_package_graph_run_stats_for_test();
+        let read = answers(&run_with(root.path(), FLOWS, &cache).db);
+        let second = package_graphs::take_package_graph_run_stats_for_test();
+        let mut wrong = Vec::new();
+        if first.builds < 2 || first.fallbacks > 0 {
+            wrong.push("the first run joined no graphs".to_string());
+        }
+        if second.builds > 0 || second.hits < 2 {
+            wrong.push("the second run did not read the graphs".to_string());
+        }
+        for (name, answer) in [("built", built), ("read", read)] {
+            let differs = whole
+                .lines()
+                .zip(answer.lines())
+                .find(|(one, two)| one != two);
+            if let Some((one, two)) = differs {
+                wrong.push(format!("{name}\n  whole:  {one}\n  joined: {two}"));
+            } else if whole != answer {
+                wrong.push(format!("{name} has other rows"));
+            }
+        }
+        (!wrong.is_empty()).then(|| format!("{}: {}", program.name, wrong.join("; ")))
+    });
+    assert!(wrong.is_empty(), "\n{wrong}");
 }

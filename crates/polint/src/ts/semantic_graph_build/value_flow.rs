@@ -199,7 +199,7 @@ pub(crate) trait ValueFlowProjectionHost {
     }
     /// A call of the file at an index that such a name stands for, with the function
     /// of the program it runs, if it is one that runs a function.
-    fn library_call(&mut self, _: usize, _: FlowSpan, _: &str, _: Option<FunctionId>) {}
+    fn library_call(&mut self, _: usize, _: FlowSpan, _: &str, _: Option<&FunctionHandle>) {}
     fn intern_value_flow_place(&mut self, owner: &str, identity: &str) -> SemanticNodeId;
     fn intern_function_param(
         &mut self,
@@ -596,7 +596,18 @@ impl ValueFlowProjectionHost for DbProjectionHost<'_> {
         self.follows_packages
     }
 
-    fn library_call(&mut self, file: usize, span: FlowSpan, name: &str, run: Option<FunctionId>) {
+    fn library_call(
+        &mut self,
+        file: usize,
+        span: FlowSpan,
+        name: &str,
+        run: Option<&FunctionHandle>,
+    ) {
+        let run = run.map(|function| function.function_id);
+        if run == Some(None) {
+            return;
+        }
+        let run = run.flatten();
         self.builder.library_calls.push(LibraryCall {
             file: self.files[file],
             span,
@@ -1457,12 +1468,10 @@ impl<H: ValueFlowProjectionHost> FileProjection<'_, '_, H> {
             }
             for (label, run) in described.library.get(&index).into_iter().flatten() {
                 let run = run.map(|token| match token {
-                    Token::Function(file, span) => {
-                        self.all_nodes[file as usize].original(span)?.function_id
-                    }
+                    Token::Function(file, span) => self.all_nodes[file as usize].original(span),
                     _ => None,
                 });
-                if run != Some(None) {
+                if !matches!(run, Some(None)) {
                     let (file, run) = (self.file_index, run.flatten());
                     self.host.library_call(file, call.site, label, run);
                 }
