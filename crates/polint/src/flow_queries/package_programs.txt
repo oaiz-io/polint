@@ -313,3 +313,44 @@ two.send(readB());
 export function connect() {
   return { channel() { let f; return { on(g) { f = g; }, send(v) { f(v); } }; } };
 }
+=== two objects of one client | a>A b>B | a>A b>B
+import { create } from "p";
+const client = create();
+const one = client.channel((v) => saveA(v));
+const two = client.channel((v) => saveB(v));
+one.send(readA());
+two.send(readB());
+--- p
+export function create() { return { channel(f) { return { send(v) { f(v); } }; } }; }
+=== functions given later to two objects of one client | a>A b>B | a>A b>B
+import { create } from "p";
+const client = create();
+const one = client.channel();
+const two = client.channel();
+one.on((v) => saveA(v));
+two.on((v) => saveB(v));
+one.send(readA());
+two.send(readB());
+--- p
+export function create() {
+  return { channel() { let f; return { on(g) { f = g; }, send(v) { f(v); } }; } };
+}
+=== hooks from one factory with a handler for all | a>A b>B | a>A b>B
+import { createHooks } from "p";
+const hooks = createHooks({ onError: (e) => { String(e); } });
+export function One() {
+  const save = hooks.useSave({ run: (v) => saveA(v) });
+  return <button onClick={() => save.start(readA())}/>;
+}
+export function Two() {
+  const save = hooks.useSave({ run: (v) => saveB(v) });
+  return <button onClick={() => save.start(readB())}/>;
+}
+--- p
+export function createHooks(all) {
+  return {
+    useSave(own) {
+      return { start: (v) => { try { own.run(v); } catch (e) { all.onError(e); } } };
+    },
+  };
+}
