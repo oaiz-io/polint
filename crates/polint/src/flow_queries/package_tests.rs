@@ -843,3 +843,75 @@ fn a_named_package_changes_no_answer_about_a_page_that_does_not_use_it() {
         wrong.join("\n")
     );
 }
+
+/// A call polint has a model for answers the same whether or not the code of its package is
+/// in the program: every row of the model that says what comes back.
+#[test]
+fn a_call_with_a_model_does_not_change_when_its_package_is_named() {
+    let app = crate::ts::constraints::platform::embedded().and_then(|it| it.app.as_ref());
+    let rows = app.expect("the model").callbacks.iter();
+    let names = rows
+        .filter(|row| row.value.is_some())
+        .flat_map(|row| &row.names);
+    let mut modules: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+    for (module, name) in names.filter_map(|name| name.split_once('#')) {
+        if !name.contains('.') {
+            modules.entry(module).or_default().push(name);
+        }
+    }
+    assert!(modules.contains_key("react") && modules.contains_key("@tanstack/react-query"));
+    let arguments = [
+        "() => readB(), [readA()]",
+        "readA(), () => readB(), () => readB()",
+        "{ queryKey: [\"x\", readA()], queryFn: () => readB(), meta: readA(), placeholderData: readA() }",
+    ];
+    let parts = ["", ".data", ".error", "[0]", "[1]"];
+    let mut wrong = Vec::new();
+    for (module, names) in modules {
+        let code: String = names
+            .iter()
+            .map(|name| format!("export function {name}(...args) {{ return args; }}\n"))
+            .collect();
+        for name in names {
+            let mut text = format!("{HEAD}import {{ {name} }} from \"{module}\";\n");
+            for (at, arguments) in arguments.iter().enumerate() {
+                text += &format!("export function Page{at}() {{\n");
+                text += &format!("  const found: any = {name}({arguments});\n");
+                for part in parts {
+                    text += &format!("  saveA(found{part});\n");
+                }
+                text += "}\n";
+            }
+            let [with, without] =
+                [format!("[\"{module}\"]"), "false".to_string()].map(|packages| {
+                    let root = tempfile::tempdir().expect("a directory");
+                    write(
+                        root.path(),
+                        &[
+                            (
+                                ".polint.toml",
+                                &format!("[languages.ts]\npackage_graphs = {packages}\n"),
+                            ),
+                            ("src/io.d.ts", IO),
+                            ("src/app.tsx", &text),
+                            (&format!("node_modules/{module}/index.js"), &code),
+                        ],
+                    );
+                    let db = run(root.path(), FLOWS).db;
+                    ["a", "b"].map(|from| {
+                        let answer = ask(&db, from, "A");
+                        let unknowns = answer.unknowns.iter().map(|it| format!("{it:?}"));
+                        (kept(&answer), unknowns.collect::<Vec<_>>())
+                    })
+                });
+            for (from, (with, without)) in ["a", "b"].iter().zip(with.iter().zip(&without)) {
+                if with != without {
+                    wrong.push(format!(
+                        "{module}#{name} {from}:\n  {without:?}\n  {with:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}

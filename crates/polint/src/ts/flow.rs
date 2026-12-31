@@ -22,6 +22,7 @@ use crate::analysis_neutral::AnalysisHost;
 use crate::analysis_neutral::entrypoints::facts::{EntrypointKind, EntrypointPrecision};
 use crate::analysis_neutral::ids::CallSiteId;
 use crate::analysis_neutral::lowering_index::LoweringIndex;
+use crate::analysis_neutral::package_graph::install_of;
 use crate::analysis_neutral::refined_calls::facts::RefinedCallEdgeFact;
 use crate::analysis_neutral::semantic_graph::store::LibraryCall;
 use crate::analysis_neutral::taint::index::ProgramIndex;
@@ -210,6 +211,10 @@ struct Lowering<'db> {
 struct Module<'db> {
     name: &'db str,
     file: Option<&'db str>,
+    /// The file is one of a package that a file of the app requests. The module stays
+    /// code from outside, with the name models know it by, and what the file has comes
+    /// beside that: a list of packages only adds to what is known of the app.
+    package: bool,
 }
 
 /// An imported name.
@@ -366,10 +371,15 @@ impl<'db> Lowering<'db> {
             .collect();
         let mut requests = HashMap::new();
         let mut modules = HashMap::new();
+        let follows_packages = db.follows_packages();
+        let of_app = |path: &str| install_of(path).0 == ".";
         for import in db.imports() {
+            let file = targets.get(&import.id).copied();
+            let from_app = paths.get(&import.file).is_some_and(|path| of_app(path));
             let module = Module {
                 name: import.path.strip_prefix("node:").unwrap_or(&import.path),
-                file: targets.get(&import.id).copied(),
+                file,
+                package: follows_packages && from_app && file.is_some_and(|path| !of_app(path)),
             };
             requests.insert((import.file, import.span.start_byte), module);
             modules
@@ -478,7 +488,7 @@ impl<'db> Lowering<'db> {
             unread: Vec::new(),
             iterates: false,
             unseen_writers: HashSet::new(),
-            follows_packages: db.follows_packages(),
+            follows_packages,
         }
     }
 

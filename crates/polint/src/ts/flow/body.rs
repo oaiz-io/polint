@@ -650,7 +650,7 @@ impl<'a, 'db> File<'a, 'db> {
             }
         }
         if let Some((module, export, certain)) = self.imported(body, name) {
-            if module.file.is_some() {
+            if module.file.is_some() && !module.package {
                 return None;
             }
             if !matches!(export, "*" | "default") {
@@ -783,9 +783,9 @@ impl<'a, 'db> File<'a, 'db> {
             match self.binding(body, name) {
                 Binding::Declared(_) => {
                     let imported = self.imported(body, name);
-                    imported.is_none_or(|(module, ..)| module.file.is_some())
+                    imported.is_none_or(|(module, ..)| module.file.is_some() && !module.package)
                 }
-                Binding::Import(import) => import.module.file.is_some(),
+                Binding::Import(import) => import.module.file.is_some() && !import.module.package,
                 Binding::Exports | Binding::Global => false,
             }
         })
@@ -1592,7 +1592,23 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         }
     }
 
+    /// What an imported name holds.
     fn import(&mut self, import: Import<'db>) -> Operand {
+        let value = self.imported_value(import);
+        if import.module.package {
+            self.also_from_outside(value);
+        }
+        value
+    }
+
+    /// Code the program does not show can have given the value too.
+    fn also_from_outside(&mut self, value: Operand) {
+        if let Operand::Slot(value) = value {
+            self.out.unsure.outside.insert(value);
+        }
+    }
+
+    fn imported_value(&mut self, import: Import<'db>) -> Operand {
         if let Some((path, name)) = import.declaration {
             return self.declaration(path, name);
         }
@@ -1949,7 +1965,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             _ => None,
         };
         usize::from(!imported.is_some_and(|(module, export, _)| {
-            module.file.is_none() && !matches!(export, "*" | "default")
+            (module.file.is_none() || module.package) && !matches!(export, "*" | "default")
         }))
     }
 
@@ -2518,10 +2534,9 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         }
         let mut targets = self.targets(operation, external.is_some());
         // The model of a package's function says more than its code.
-        let has_model = |name: &str| app_value(name).is_some();
-        if self.lowering.follows_packages
-            && (external.as_ref().is_some_and(|it| has_model(&it.name))
-                || targets.callbacks.iter().any(|(_, name)| has_model(name)))
+        if external
+            .as_ref()
+            .is_some_and(|it| app_value(&it.name).is_some())
         {
             targets.callees.retain(|callee| match callee {
                 Callee::External(name) => install_of(name).0 == ".",
