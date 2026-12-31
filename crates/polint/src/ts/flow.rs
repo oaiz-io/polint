@@ -13,6 +13,7 @@ mod exposure;
 mod names;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rayon::prelude::*;
 
@@ -26,8 +27,9 @@ use crate::analysis_neutral::semantic_graph::store::LibraryCall;
 use crate::analysis_neutral::taint::index::ProgramIndex;
 use crate::analysis_neutral::taint::ir::{
     Algorithm, CallMode, Callee, FlowFunction, FlowProgram, FnId, Operand, Pos, Slot, Step, Stmt,
-    StmtKind, Sym,
+    StmtKind, Sym, ValueKinds,
 };
+use crate::analysis_neutral::taint::solver::{Matcher, Query, SinkSpec, Unknown};
 use crate::internal_core::{FileId, FunctionId};
 use crate::ts::PARSER_RECOVERY_CONSTRUCT;
 use crate::ts::mir::{Bytes, ValueMir, lower_ts_value_mir};
@@ -40,6 +42,23 @@ pub(crate) struct TsFlowProgram {
     program: FlowProgram,
     index: ProgramIndex,
     unread: Vec<Unread>,
+    origins: Mutex<Vec<(OriginsQuestion, Arc<UnknownOrigins>)>>,
+}
+
+/// What decides where values of unknown origin go: all of a question but its sources.
+#[derive(PartialEq)]
+struct OriginsQuestion {
+    sinks: Vec<SinkSpec>,
+    sanitizers: Vec<Matcher>,
+    k: usize,
+    untracked: ValueKinds,
+}
+
+/// The sinks that get a value whose origin the program does not show, and what cut the
+/// search for them short.
+pub(crate) struct UnknownOrigins {
+    pub(crate) sinks: Vec<(FnId, Pos)>,
+    pub(crate) cut: Vec<Unknown>,
 }
 
 /// Source no body of the program covers.
@@ -70,6 +89,41 @@ impl TsFlowProgram {
 
     pub(crate) fn unread(&self) -> &[Unread] {
         &self.unread
+    }
+
+    /// Where values of unknown origin go for a query, worked out once for all questions
+    /// that differ only in their sources. A search the time cut short is not kept: another
+    /// question can have more of it left.
+    pub(crate) fn unknown_origins(
+        &self,
+        query: &Query,
+        solve: impl FnOnce() -> UnknownOrigins,
+    ) -> Arc<UnknownOrigins> {
+        let question = OriginsQuestion {
+            sinks: query.sinks.clone(),
+            sanitizers: query.sanitizers.clone(),
+            k: query.k,
+            untracked: query.untracked,
+        };
+        let known = |kept: &[(OriginsQuestion, Arc<UnknownOrigins>)]| {
+            let known = kept.iter().find(|(asked, _)| *asked == question);
+            known.map(|(_, origins)| Arc::clone(origins))
+        };
+        let kept = || self.origins.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(origins) = known(&kept()) {
+            return origins;
+        }
+        let origins = Arc::new(solve());
+        let mut kept = kept();
+        if known(&kept).is_none() && !origins.cut.contains(&Unknown::Deadline) {
+            kept.push((question, Arc::clone(&origins)));
+        }
+        origins
+    }
+
+    #[cfg(test)]
+    pub(crate) fn origins_asked(&self) -> usize {
+        self.origins.lock().expect("no test panicked").len()
     }
 }
 
@@ -523,6 +577,7 @@ impl<'db> Lowering<'db> {
             program: self.program,
             index,
             unread: self.unread,
+            origins: Mutex::default(),
         }
     }
 

@@ -167,6 +167,41 @@ fn wrong(check: impl Fn(Program) -> Option<String> + Sync) -> String {
     })
 }
 
+/// Which sinks get a value of unknown origin does not depend on the source a question
+/// names, so questions with the same sinks share that part of the work.
+#[test]
+fn questions_with_the_same_sinks_ask_once_where_unknown_values_go() {
+    let program = "import { box } from \"p\";
+const one = box((v) => saveA(v));
+one.fire(readA());
+box((v) => saveB(v)).fire(readB());\n";
+    let package = "const all = [];
+export function box(f) { all.push(f); return { fire(v) { for (const g of all) g(v); } }; }\n";
+    let question = |source: &str, sink: &str| {
+        let spec = FlowSpec::new().source(FlowSource::call_result(source));
+        spec.sink(FlowSink::call(sink))
+    };
+    let questions = [
+        question("readA", "saveA"),
+        question("readB", "saveA"),
+        question("readA", "saveB"),
+        question("readB", "saveA").sanitizer("clean"),
+        question("readB", "saveA").deeper_paths(),
+    ];
+    let answer = |db: &crate::core::AnalysisDb, question: &FlowSpec| {
+        format!("{:?}", crate::flow_queries::flows(db, question))
+    };
+    // A question asked of a program of its own shares nothing.
+    let alone = questions.iter();
+    let alone: Vec<String> = alone.map(|it| answer(&app(program, package), it)).collect();
+    let db = app(program, package);
+    let answers = |db| -> Vec<String> { questions.iter().map(|it| answer(db, it)).collect() };
+    assert_eq!(answers(&db), alone);
+    assert_eq!(db.ts_flow_program().origins_asked(), 4);
+    assert_eq!(answers(&db), alone);
+    assert_eq!(db.ts_flow_program().origins_asked(), 4);
+}
+
 /// A value goes where it goes and nowhere else; an answer that misses a pair says so.
 #[test]
 fn a_value_goes_through_a_package_to_the_function_its_call_was_given() {
