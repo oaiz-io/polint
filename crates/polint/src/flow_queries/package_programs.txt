@@ -178,3 +178,93 @@ export function make(f) { return new Box(f); }
 export class Box { constructor(f) { this.f = f; } send(v) { this.f(v); } }
 --- p/node_modules/q
 export class Box { constructor(g) { this.g = g; } send(v) { this.g(v); } }
+=== hook: an object in a state | a>A | a>A
+import { useBox } from "p";
+export function Page() {
+  const box = useBox((v) => saveA(v));
+  return <button onClick={() => box.send(readA())}/>;
+}
+--- p
+import * as React from "react";
+import { Box } from "q";
+export function useBox(f) { const [box] = React.useState(() => new Box(f)); return box; }
+--- q
+export class Box { constructor(f) { this.f = f; } send(v) { this.f(v); } }
+=== hook: a memo | a>A | a>A
+import { useBox } from "p";
+export function Page() {
+  const box = useBox((v) => saveA(v));
+  return <button onClick={() => box.send(readA())}/>;
+}
+--- p
+import { useMemo } from "react";
+export function useBox(f) { return useMemo(() => ({ send: (v) => f(v) }), [f]); }
+=== hook: an outside store | a>A | a>A
+import { useBox } from "p";
+export function Page() {
+  const box = useBox((v) => saveA(v));
+  return <button onClick={() => box.send(readA())}/>;
+}
+--- p
+import { useSyncExternalStore } from "react";
+import { Box } from "q";
+export function useBox(f) {
+  const box = new Box(f);
+  return useSyncExternalStore((change) => change, () => box.get(), () => box.get());
+}
+--- q
+export class Box {
+  constructor(f) { this.result = { send: (v) => f(v) }; }
+  get() { return this.result; }
+}
+=== hook: two components with an object each | a>A b>B | a>A b>B
+import { useBox } from "p";
+export function One() {
+  const box = useBox((v) => saveA(v));
+  return <button onClick={() => box.send(readA())}/>;
+}
+export function Two() {
+  const box = useBox((v) => saveB(v));
+  return <button onClick={() => box.send(readB())}/>;
+}
+--- p
+import * as React from "react";
+import { Box } from "q";
+export function useBox(f) {
+  const [box] = React.useState(() => new Box(f));
+  const send = React.useCallback((v) => box.send(v), [box]);
+  return { send };
+}
+--- q
+export class Box { constructor(f) { this.f = f; } send(v) { this.f(v); } }
+=== hook: a job that goes on from what it kept | a>A b>B | a>A b>B
+import { useJob } from "p";
+export function One() {
+  const job = useJob((v) => saveA(v));
+  return <button onClick={() => job.start(readA())}/>;
+}
+export function Two() {
+  const job = useJob((v) => saveB(v));
+  return <button onClick={() => job.start(readB())}/>;
+}
+--- p
+import * as React from "react";
+import { Job } from "q";
+export function useJob(f) {
+  const [job] = React.useState(() => new Job(f));
+  return { start: React.useCallback((v) => job.start(v), [job]) };
+}
+--- q
+export class Job {
+  #watchers = [];
+  constructor(f) { this.f = f; }
+  #dispatch(action) {
+    const reduce = (state) => ({ ...state, v: action.v });
+    this.state = reduce(this.state);
+    [1].forEach(() => { this.#watchers.forEach((it) => it.update(action)); });
+  }
+  watch(it) { this.#watchers.push(it); }
+  update(action) { this.last = action; }
+  again() { return this.start(this.state.v); }
+  start(v) { this.#dispatch({ v }); const go = () => this.f(v); return go(); }
+}
