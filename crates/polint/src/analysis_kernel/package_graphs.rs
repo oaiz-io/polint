@@ -139,6 +139,9 @@ pub(crate) fn resolver_policy_label(config: &TsResolverConfig) -> String {
             for group in &profile.alias_fields {
                 hasher.update_str_slice(group);
             }
+            if profile.named_packages {
+                hasher.update_str("named packages");
+            }
             format!("configured:{}", hasher.finalize_hex())
         }
     }

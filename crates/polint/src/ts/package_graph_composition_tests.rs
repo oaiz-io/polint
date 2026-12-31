@@ -3864,6 +3864,20 @@ fn ts_selection_config_validation_and_defaults() {
         "integer package_graphs must fail"
     );
 
+    let named = parse("package_graphs = [\"a\", \"@kit/b\"]\n").expect("a list is valid");
+    assert!(named.package_graphs);
+    let names = named.packages.expect("the names");
+    assert_eq!(names.into_iter().collect::<Vec<_>>(), ["@kit/b", "a"]);
+    assert!(
+        !parse("package_graphs = []\n")
+            .expect("empty")
+            .package_graphs
+    );
+    for wrong in ["a/sub", "@kit", "@kit/b/sub", "./a", ""] {
+        let error = parse(&format!("package_graphs = [\"{wrong}\"]\n"));
+        assert!(error.is_err(), "{wrong} is no name of a package");
+    }
+
     let valid = parse(
         r#"
 entries = ["src/a.ts"]
@@ -6060,6 +6074,7 @@ fn selection_double_excluded_package_entries_and_gated_fingerprints() {
     ];
     let inactive_opts = SelectionOptions {
         workspace_excludes: Some(&excludes),
+        packages: None,
         implicit_app_include: None,
         implicit_app_scope: None,
         implicit_app_allowed_files: None,
@@ -6104,6 +6119,7 @@ fn selection_double_excluded_package_entries_and_gated_fingerprints() {
     std::fs::write(root.join("src/big.json"), r#"{"v":"ok"}"#).expect("write small json");
     let active_opts = SelectionOptions {
         workspace_excludes: Some(&excludes),
+        packages: None,
         implicit_app_include: None,
         implicit_app_scope: None,
         implicit_app_allowed_files: None,

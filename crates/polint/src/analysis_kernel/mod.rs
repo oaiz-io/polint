@@ -200,7 +200,8 @@ fn ts_selection_issue_diagnostics(
                     "outside_root",
                     format!("target for `{}` escapes repository root", issue.specifier),
                 ),
-                SelectionOpenReason::WorkspaceExcluded(_) => return None,
+                SelectionOpenReason::WorkspaceExcluded(_)
+                | SelectionOpenReason::PackageNotNamed(_) => return None,
                 SelectionOpenReason::LooseNodeModulesFile(path) => (
                     "loose_node_modules_file",
                     format!(
@@ -270,6 +271,33 @@ fn ts_selection_issue_diagnostics(
         },
     ));
     diagnostics
+}
+
+/// A named package that was not analysed is said: what is given to it is lost there.
+#[cfg(feature = "lang-typescript")]
+fn unread_package_diagnostics(
+    selected: &crate::ts::module_graph::selection::SelectionOutput,
+) -> impl Iterator<Item = Diagnostic> + '_ {
+    selected.unread_packages.iter().map(|(name, importer)| {
+        let why = match importer {
+            Some(importer) => {
+                format!(
+                    "`{importer}` imports it, but it is not installed, or an exclude pattern \
+                     leaves it out."
+                )
+            }
+            None => "no analyzed file imports it.".to_string(),
+        };
+        Diagnostic::info(
+            SCOPE_RULE_ID.to_string(),
+            "<workspace>",
+            crate::diagnostics::TextRange::point(1, 1),
+            format!(
+                "`[languages.ts] package_graphs` names `{name}`, which was not analyzed: {why}"
+            ),
+        )
+        .with_evidence("package", name.clone())
+    })
 }
 
 fn log_loaded_source_files(db: &AnalysisDb) {
@@ -1373,18 +1401,33 @@ impl AnalysisKernel {
                 crate::ts::module_graph::selection::TsSelectionConfig::from_settings(
                     &input.loaded.config.languages.ts,
                 )?;
-            let use_package_graphs =
-                selection_config.package_graphs && wants_call_graph && !capture_ts_package_flows;
+            let named = selection_config.packages.as_ref();
+            let use_package_graphs = selection_config.package_graphs
+                && (wants_call_graph
+                    || (named.is_some() && active_demand.contains(&FactDemand::DataFlow)))
+                && !capture_ts_package_flows;
+            let package_excludes = crate::fs::build_named_package_exclude_set(input.loaded)?;
+            // The walk applies the patterns to the files of named packages; the load does not
+            // apply them again.
+            let packages = named.filter(|_| use_package_graphs).map(|names| {
+                crate::ts::module_graph::selection::NamedPackages {
+                    names,
+                    excludes: package_excludes.as_ref(),
+                }
+            });
             let resolver =
-                if ts_resolver_config == crate::ts::module_graph::TsResolverConfig::Conservative {
-                    selection_config.resolver.clone()
-                } else {
+                if ts_resolver_config != crate::ts::module_graph::TsResolverConfig::Conservative {
                     ts_resolver_config
+                } else if packages.is_some() {
+                    selection_config.resolver_for_named_packages()
+                } else {
+                    selection_config.resolver.clone()
                 };
             if selection_config.is_entry_driven() {
                 let ts_exclude_set = crate::fs::build_ts_selection_exclude_set(input.loaded)?;
                 let options = crate::ts::module_graph::selection::SelectionOptions {
                     workspace_excludes: ts_exclude_set.as_ref(),
+                    packages,
                     implicit_app_include: None,
                     implicit_app_scope: None,
                     implicit_app_allowed_files: None,
@@ -1398,12 +1441,13 @@ impl AnalysisKernel {
                         &resolver,
                         &options,
                     )?;
-                let diags =
+                let mut diags =
                     ts_selection_issue_diagnostics(&selected.issues, &selected.excluded_files);
+                diags.extend(unread_package_diagnostics(&selected));
                 (
                     Some(selected),
                     None,
-                    ts_exclude_set,
+                    ts_exclude_set.filter(|_| packages.is_none()),
                     diags,
                     resolver,
                     use_package_graphs,
@@ -1434,6 +1478,7 @@ impl AnalysisKernel {
                     let app_include = input.loaded.include_set()?;
                     let options = crate::ts::module_graph::selection::SelectionOptions {
                         workspace_excludes: ts_exclude_set.as_ref(),
+                        packages,
                         implicit_app_include: Some(&app_include),
                         implicit_app_scope: rule_scope.as_ref().map(|s| &s.glob_set),
                         implicit_app_allowed_files: Some(&discovered_app_ts),
@@ -1447,12 +1492,13 @@ impl AnalysisKernel {
                             &resolver,
                             &options,
                         )?;
-                    let diags =
+                    let mut diags =
                         ts_selection_issue_diagnostics(&selected.issues, &selected.excluded_files);
+                    diags.extend(unread_package_diagnostics(&selected));
                     (
                         Some(selected),
                         Some(non_ts),
-                        ts_exclude_set,
+                        ts_exclude_set.filter(|_| packages.is_none()),
                         diags,
                         resolver,
                         true,
@@ -1528,6 +1574,7 @@ impl AnalysisKernel {
                     input.loaded,
                     rule_scope.as_ref(),
                     &selected.whole_source_files,
+                    ts_exclude_set.as_ref(),
                     syntax_level_rule_check,
                 );
             }

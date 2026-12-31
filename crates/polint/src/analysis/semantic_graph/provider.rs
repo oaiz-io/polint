@@ -1703,6 +1703,7 @@ loader = "node"
         .expect("sel cfg");
         let opts = crate::ts::module_graph::selection::SelectionOptions {
             workspace_excludes: None,
+            packages: None,
             implicit_app_include: None,
             implicit_app_scope: None,
             implicit_app_allowed_files: None,

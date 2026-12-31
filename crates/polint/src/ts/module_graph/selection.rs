@@ -18,7 +18,10 @@ use crate::analysis_api::ImportSyntax;
 use crate::analysis_neutral::package_graph::{install_of, is_loose_node_modules_file};
 use crate::internal_core::Language;
 use crate::ts::DYNAMIC_IMPORT_SPECIFIER;
-use crate::ts::module_graph::{DiskResolution, DiskResolver, TsLoaderProfile, TsResolverConfig};
+use crate::ts::constraints::platform;
+use crate::ts::module_graph::{
+    DiskResolution, DiskResolver, TsLoaderProfile, TsResolverConfig, package_and_subpath,
+};
 use crate::ts::parse::parse_ts_source;
 use crate::ts::repo_fs::{TOPOLOGY_MANIFEST_MAX_BYTES, normalize_path};
 use crate::ts::visit_ts_module_requests;
@@ -32,6 +35,9 @@ use crate::ts::visit_ts_module_requests;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TsSelectionConfig {
     pub(crate) package_graphs: bool,
+    /// The packages whose code is analysed, with what they need. Without a list, all
+    /// that are reachable.
+    pub(crate) packages: Option<BTreeSet<String>>,
     pub(crate) seeds: Vec<SelectionRoot>,
     pub(crate) resolver: TsResolverConfig,
 }
@@ -41,18 +47,37 @@ impl TsSelectionConfig {
         !self.seeds.is_empty()
     }
 
+    /// The resolver for a program with the code of the named packages. Without a loader
+    /// in the settings, each way to load a package would bring its own build of it, so
+    /// an import then leads where a bundler goes.
+    pub(crate) fn resolver_for_named_packages(&self) -> TsResolverConfig {
+        let profile = match &self.resolver {
+            TsResolverConfig::Configured(profile) => profile.clone(),
+            TsResolverConfig::Conservative => TsLoaderProfile::without_node(),
+        };
+        TsResolverConfig::Configured(TsLoaderProfile {
+            named_packages: true,
+            ..profile
+        })
+    }
+
     /// Parses optional `[languages.ts]` selection settings:
-    /// - `package_graphs = true | false` (default `false`)
+    /// - `package_graphs = true | false | ["package", ...]` (default `false`)
     /// - `entries = ["src/main.ts", ...]` -> [`SelectionRoot::File`]
     /// - `package_entries = [".", "require:.", "./sub", ...]` -> [`SelectionRoot::PackageEntry`]
     /// - `loader = "conservative" | "node" | "without_node"`
     /// - `conditions = ["node", "default"]` (mutually exclusive with `loader`)
     pub(crate) fn from_settings(settings: &BTreeMap<String, toml::Value>) -> Result<Self> {
-        let package_graphs = match settings.get("package_graphs") {
-            None => false,
-            Some(value) => value.as_bool().ok_or_else(|| {
+        let packages = match settings.get("package_graphs") {
+            Some(value) if value.is_array() => Some(parse_package_names(value)?),
+            _ => None,
+        };
+        let package_graphs = match (&packages, settings.get("package_graphs")) {
+            (Some(names), _) => !names.is_empty(),
+            (None, None) => false,
+            (None, Some(value)) => value.as_bool().ok_or_else(|| {
                 anyhow::anyhow!(
-                    "`[languages.ts] package_graphs` must be a boolean (`true` or `false`)."
+                    "`[languages.ts] package_graphs` must be `true`, `false` or a list of package names."
                 )
             })?,
         };
@@ -97,6 +122,7 @@ impl TsSelectionConfig {
         };
         Ok(Self {
             package_graphs,
+            packages,
             seeds,
             resolver,
         })
@@ -119,6 +145,25 @@ fn parse_non_empty_string_list(value: &toml::Value, key: &str) -> Result<Vec<Str
         out.push(trimmed.to_string());
     }
     Ok(out)
+}
+
+fn parse_package_names(value: &toml::Value) -> Result<BTreeSet<String>> {
+    let names = parse_non_empty_string_list(value, "package_graphs")?;
+    for name in &names {
+        match package_and_subpath(name) {
+            Some((package, _))
+                if package == name
+                    && !name.starts_with('.')
+                    && name.starts_with('@') == name.contains('/') => {}
+            Some((package, _)) if package != name && !name.starts_with('.') => bail!(
+                "`[languages.ts] package_graphs` takes the names of packages: write `{package}` for `{name}`."
+            ),
+            _ => bail!(
+                "`[languages.ts] package_graphs` takes the names of packages, and `{name}` is not one."
+            ),
+        }
+    }
+    Ok(names.into_iter().collect())
 }
 
 fn parse_package_entry_seed(raw: &str) -> Result<SelectionRoot> {
@@ -164,6 +209,8 @@ pub(crate) enum SelectionOpenReason {
     UnsupportedFile(String),
     OutsideRoot,
     WorkspaceExcluded(String),
+    /// A file of a package that is not named, and that no named one brings.
+    PackageNotNamed(String),
     LooseNodeModulesFile(String),
     Refused(String),
     ResolverError(String),
@@ -177,11 +224,88 @@ pub(crate) enum SelectionOpenReason {
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct SelectionOptions<'a> {
     pub(crate) workspace_excludes: Option<&'a GlobSet>,
+    pub(crate) packages: Option<NamedPackages<'a>>,
     pub(crate) implicit_app_include: Option<&'a GlobSet>,
     pub(crate) implicit_app_scope: Option<&'a GlobSet>,
     pub(crate) implicit_app_allowed_files: Option<&'a BTreeSet<String>>,
     pub(crate) omit_loose_node_modules: bool,
     pub(crate) collect_fingerprints: bool,
+}
+
+/// The packages whose code the configuration asks for.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NamedPackages<'a> {
+    pub(crate) names: &'a BTreeSet<String>,
+    /// The patterns of `[workspace] exclude` that count for files of packages.
+    pub(crate) excludes: Option<&'a GlobSet>,
+}
+
+impl NamedPackages<'_> {
+    /// Whether an import written in a file leads into the package installed at a place.
+    /// A named package brings those it needs, but for the ones polint has a model of.
+    fn enters(&self, importer: &str, install: &str) -> bool {
+        let name = package_of_install(install);
+        self.names.contains(name)
+            || (install_of(importer).0 != "." && !platform::describes_package(name))
+    }
+}
+
+impl SelectionOptions<'_> {
+    /// Whether an exclude pattern matches a path of a file. The patterns of an app are
+    /// about its own folders, so one like `**/dist/**` leaves out nothing of a package
+    /// that is named.
+    fn excludes(&self, file: &str, path: &str) -> bool {
+        let patterns = match self.packages {
+            Some(packages) if install_of(file).0 != "." => packages.excludes,
+            _ => self.workspace_excludes,
+        };
+        patterns.is_some_and(|set| crate::fs::glob_matches_relative_path(set, path))
+    }
+}
+
+/// Whether some file of the package a file is of was read.
+fn holds_install(files: &BTreeSet<String>, file: &str) -> bool {
+    let folder = format!("{}/", install_of(file).0);
+    let first = files.range(folder.clone()..).next();
+    first.is_some_and(|first| first.starts_with(&folder))
+}
+
+/// The named packages of which no file was read.
+fn unread_packages(
+    named: Option<NamedPackages<'_>>,
+    packages: &[SelectedPackage],
+    requests: &BTreeMap<(String, String, ImportSyntax), SelectedRequestTarget>,
+) -> Vec<(String, Option<String>)> {
+    let read: BTreeSet<&str> = packages
+        .iter()
+        .filter(|package| !package.source_files.is_empty())
+        .map(|package| package_of_install(&package.name))
+        .collect();
+    let names = named.into_iter().flat_map(|named| named.names);
+    let unread = names.filter(|name| !read.contains(name.as_str()));
+    unread
+        .filter_map(|name| {
+            let mut imports = requests.iter().filter(|((_, specifier, _), _)| {
+                package_and_subpath(specifier).is_some_and(|(package, _)| package == name)
+            });
+            // One that leads to a file of the app is a package of the workspace.
+            let own = |target: &SelectedRequestTarget| match target {
+                SelectedRequestTarget::File(_) => true,
+                SelectedRequestTarget::Alternatives(files) => !files.is_empty(),
+                SelectedRequestTarget::Open(_) => false,
+            };
+            if imports.clone().any(|(_, target)| own(target)) {
+                return None;
+            }
+            let first = imports.next().map(|((importer, ..), _)| importer.clone());
+            Some((name.clone(), first))
+        })
+        .collect()
+}
+
+/// The name of the package installed at a place.
+fn package_of_install(install: &str) -> &str {
+    install.rsplit("node_modules/").next().unwrap_or(install)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,6 +368,9 @@ pub(crate) struct SelectionOutput {
     /// Sorted deduplicated repo-relative paths omitted by `[workspace] exclude`
     /// during the walk.
     pub(crate) excluded_files: Vec<String>,
+    /// The named packages of which no file was read, with the first file that imports
+    /// one, if any does.
+    pub(crate) unread_packages: Vec<(String, Option<String>)>,
     /// Lowercase SHA-256 hex digest of every accepted TS/JS source file read
     /// during selection, keyed by root-relative path.
     pub(crate) source_sha256: BTreeMap<String, String>,
@@ -308,7 +435,7 @@ pub(crate) fn select_from_entries_with_options(
                 let Some(rel_path) = relative_string(&norm_root, &abs) else {
                     bail!("selection seed `{rel}` is not relative to root");
                 };
-                if is_excluded_path(&rel_path, options.workspace_excludes) {
+                if options.excludes(&rel_path, &rel_path) {
                     excluded_files.insert(rel_path);
                     continue;
                 }
@@ -325,7 +452,7 @@ pub(crate) fn select_from_entries_with_options(
                     bail!("selection seed `{cleaned}` is not a regular file");
                 }
                 if let Some(canonical_rel) = relative_string(&canonical_root, &canonical)
-                    && is_excluded_path(&canonical_rel, options.workspace_excludes)
+                    && options.excludes(&rel_path, &canonical_rel)
                 {
                     excluded_files.insert(rel_path);
                     continue;
@@ -449,8 +576,55 @@ pub(crate) fn select_from_entries_with_options(
     }
 
     // BFS walk over reachable TS/JS files.
-    while let Some(importer_rel) = queue.pop_front() {
-        if is_excluded_path(&importer_rel, options.workspace_excludes) {
+    loop {
+        let Some(importer_rel) = queue.pop_front() else {
+            // An import of a package that a named one brought leads there from every
+            // file, also from one read before it was brought.
+            let brought = |issue: &mut SelectionIssue| match &issue.reason {
+                SelectionOpenReason::PackageNotNamed(file) => holds_install(&visited_sources, file),
+                _ => false,
+            };
+            let imports: Vec<SelectionIssue> = issues.extract_if(.., brought).collect();
+            for import in imports {
+                let SelectionOpenReason::PackageNotNamed(file) = &import.reason else {
+                    continue;
+                };
+                let accepted = accept_target(
+                    &norm_root,
+                    &canonical_root,
+                    &norm_root.join(file),
+                    &import.importer,
+                    &import.specifier,
+                    import.syntax,
+                    options,
+                    &mut visited_sources,
+                    &mut data_files,
+                    &mut failed_data_files,
+                    &mut data_sha256,
+                    &mut excluded_files,
+                    &mut queue,
+                    &mut issues,
+                );
+                if let AcceptOutcome::Accepted(target) = accepted {
+                    let key = (import.importer, import.specifier, import.syntax);
+                    match resolved_requests.get_mut(&key) {
+                        Some(SelectedRequestTarget::Alternatives(files)) => {
+                            files.push(target);
+                            files.sort();
+                            files.dedup();
+                        }
+                        _ => {
+                            resolved_requests.insert(key, SelectedRequestTarget::File(target));
+                        }
+                    }
+                }
+            }
+            if queue.is_empty() {
+                break;
+            }
+            continue;
+        };
+        if options.excludes(&importer_rel, &importer_rel) {
             visited_sources.remove(&importer_rel);
             excluded_files.insert(importer_rel);
             continue;
@@ -672,7 +846,7 @@ pub(crate) fn select_from_entries_with_options(
         let (pkg, pkg_rel) = split_package_path(rel);
         by_package.entry(pkg).or_default().1.push(pkg_rel);
     }
-    let packages = by_package
+    let packages: Vec<SelectedPackage> = by_package
         .into_iter()
         .map(|(name, (mut source_files, mut data_files))| {
             source_files.sort();
@@ -691,6 +865,7 @@ pub(crate) fn select_from_entries_with_options(
         })
         .collect();
 
+    let unread_packages = unread_packages(options.packages, &packages, &resolved_requests);
     Ok(SelectionOutput {
         root: norm_root,
         resolver_config: config.clone(),
@@ -701,14 +876,11 @@ pub(crate) fn select_from_entries_with_options(
         split_requests,
         issues,
         excluded_files: excluded_files.into_iter().collect(),
+        unread_packages,
         source_sha256,
         data_sha256,
         bytes_read,
     })
-}
-
-fn is_excluded_path(rel_path: &str, excludes: Option<&GlobSet>) -> bool {
-    excludes.is_some_and(|set| crate::fs::glob_matches_relative_path(set, rel_path))
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -756,7 +928,21 @@ fn accept_target(
         });
         return AcceptOutcome::Rejected;
     };
-    if is_excluded_path(&rel_path, options.workspace_excludes) {
+    if let Some(packages) = options.packages
+        && let install = install_of(&rel_path).0
+        && install != "."
+        && !packages.enters(importer_rel, install)
+        && !holds_install(visited_sources, &rel_path)
+    {
+        issues.push(SelectionIssue {
+            importer: importer_rel.to_string(),
+            specifier: specifier.to_string(),
+            syntax,
+            reason: SelectionOpenReason::PackageNotNamed(rel_path),
+        });
+        return AcceptOutcome::Rejected;
+    }
+    if options.excludes(&rel_path, &rel_path) {
         excluded_files.insert(rel_path.clone());
         issues.push(SelectionIssue {
             importer: importer_rel.to_string(),
@@ -785,7 +971,7 @@ fn accept_target(
         return AcceptOutcome::Rejected;
     }
     if let Some(canonical_rel) = relative_string(canonical_root, &canonical_target)
-        && is_excluded_path(&canonical_rel, options.workspace_excludes)
+        && options.excludes(&rel_path, &canonical_rel)
     {
         excluded_files.insert(rel_path.clone());
         issues.push(SelectionIssue {

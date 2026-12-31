@@ -922,6 +922,22 @@ pub(crate) fn build_ts_selection_exclude_set(config: &LoadedConfig) -> Result<Op
     }
 }
 
+/// The `[workspace] exclude` patterns that count for the files of packages the
+/// configuration names: those that say `node_modules` themselves. The generic ones,
+/// which leave out all packages, do not.
+#[cfg(feature = "lang-typescript")]
+pub(crate) fn build_named_package_exclude_set(config: &LoadedConfig) -> Result<Option<GlobSet>> {
+    let patterns = config.config.workspace.exclude.iter();
+    let patterns: Vec<String> = patterns
+        .filter(|it| it.contains("node_modules") && !is_generic_node_modules_exclude_pattern(it))
+        .cloned()
+        .collect();
+    if patterns.is_empty() {
+        return Ok(None);
+    }
+    crate::config::build_glob_set(&patterns).map(Some)
+}
+
 /// Loads normally discovered non-TS/JS files alongside explicitly entry-selected
 /// TS/JS files into one deterministic [`AnalysisDb`].
 ///
@@ -936,6 +952,7 @@ pub(crate) fn load_analysis_files_with_ts_selection(
     config: &LoadedConfig,
     scope: Option<&DiscoveryScope>,
     selected_ts_paths: &[String],
+    ts_exclude_set: Option<&GlobSet>,
     defer_metadata: bool,
 ) -> Result<(AnalysisDb, Vec<Diagnostic>)> {
     let discovered = discover_workspace_files(config, scope)?;
@@ -943,12 +960,11 @@ pub(crate) fn load_analysis_files_with_ts_selection(
         .into_iter()
         .filter(|file| !is_ts_js_language(Language::from_path(&file.path)))
         .collect::<Vec<_>>();
-    let ts_exclude_set = build_ts_selection_exclude_set(config)?;
     load_analysis_files_from_discovered_and_ts_selection(
         config,
         non_ts,
         selected_ts_paths,
-        ts_exclude_set.as_ref(),
+        ts_exclude_set,
         scope,
         defer_metadata,
     )

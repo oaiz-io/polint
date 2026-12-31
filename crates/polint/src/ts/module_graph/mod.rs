@@ -104,6 +104,10 @@ pub(crate) struct TsLoaderProfile {
     pub(crate) main_fields: Vec<String>,
     /// `package.json` alias fields (e.g. `[["browser"]]` for browser loaders).
     pub(crate) alias_fields: Vec<Vec<String>>,
+    /// The program has the code of the packages the configuration names. An import
+    /// then leads to one build of a package, and a file of a package has one path,
+    /// however many links an installer made to it.
+    pub(crate) named_packages: bool,
 }
 
 impl TsLoaderProfile {
@@ -124,6 +128,7 @@ impl TsLoaderProfile {
             shared_conditions: shared.iter().map(|c| (*c).to_string()).collect(),
             main_fields: vec!["main".into()],
             alias_fields: Vec::new(),
+            named_packages: false,
         }
     }
 
@@ -300,7 +305,7 @@ pub fn resolve_ts_import(
             .filter_map(|path| {
                 let file = context
                     .file_by_absolute_normalized_path
-                    .get(&normalize_path(path)?)
+                    .get(&normalize_path(&context.resolver.place(path))?)
                     .copied()?;
                 Some(ModuleNodeDraft::file(
                     file,
@@ -337,7 +342,9 @@ pub fn resolve_ts_import(
         ModeResolution::Split(paths) => return open(paths, UnresolvedReason::ModeDependent, None),
     };
     match resolution {
-        Ok(resolution) => resolved_path_draft(context, input, resolution.path()),
+        Ok(resolution) => {
+            resolved_path_draft(context, input, &context.resolver.place(resolution.path()))
+        }
         Err(ResolveError::Builtin { resolved, .. }) => {
             external_draft(resolved, input.import.language)
         }
@@ -1969,6 +1976,8 @@ enum ModeResolverKind {
 #[cfg(feature = "lang-typescript")]
 pub(crate) struct ModeResolvers {
     kind: ModeResolverKind,
+    /// The configured loader of a program with the code of named packages.
+    named_packages: Option<TsLoaderProfile>,
     /// Reads the module format of an importing file.
     format: Resolver,
     /// The `package.json` files read for their `exports` and `imports` maps,
@@ -2040,7 +2049,7 @@ fn join(left: ModeResolution, right: ModeResolution) -> ModeResolution {
 /// The package a bare specifier names, and the subpath of its `exports` it
 /// asks for: `@scope/name/sub` is `@scope/name` and `./sub`.
 #[cfg(feature = "lang-typescript")]
-fn package_and_subpath(specifier: &str) -> Option<(&str, String)> {
+pub(crate) fn package_and_subpath(specifier: &str) -> Option<(&str, String)> {
     let segments = if specifier.starts_with('@') { 2 } else { 1 };
     let end = specifier
         .match_indices('/')
@@ -2162,8 +2171,15 @@ impl ModeResolvers {
             module_type: true,
             ..resolve_options(mode_conditions("import"))
         });
+        let named_packages = match config {
+            TsResolverConfig::Configured(profile) if profile.named_packages => {
+                Some(profile.clone())
+            }
+            _ => None,
+        };
         Self {
             kind,
+            named_packages,
             format,
             manifests: Mutex::new(BTreeMap::new()),
             configs: BoundedFs::new(),
@@ -2471,7 +2487,34 @@ impl ModeResolvers {
         }
     }
 
+    /// The path a file has in the program. Some installers link a package into every
+    /// package that needs it. Where the program has the code of packages, a file is
+    /// known by where it really is, and so is what it imports. A link that leads out of
+    /// `node_modules`, to a package of the workspace, stays as it is.
+    fn place(&self, path: &Path) -> PathBuf {
+        self.named_packages
+            .as_ref()
+            .and_then(|_| installed_path(path))
+            .unwrap_or_else(|| path.to_path_buf())
+    }
+
     fn runs_as_module(&self, importer: &Path) -> bool {
+        let extension = importer.extension().and_then(|it| it.to_str());
+        if let Some(profile) = &self.named_packages
+            && !matches!(extension, Some("cjs" | "cts"))
+        {
+            // A bundler loads what is written as an import as one.
+            let node = profile.shared_conditions.iter().any(|it| it == "node");
+            if !node {
+                return true;
+            }
+            // The resolver knows no format of these.
+            if matches!(extension, Some("tsx" | "jsx")) {
+                let manifests = importer.ancestors().skip(1);
+                let nearest = manifests.filter_map(|directory| self.manifest(directory));
+                return nearest.take(1).any(|it| it["type"] == "module");
+            }
+        }
         let (Some(directory), Some(name)) = (importer.parent(), importer.file_name()) else {
             return false;
         };
@@ -2481,6 +2524,22 @@ impl ModeResolvers {
                 resolution.module_type() == Some(oxc_resolver::ModuleType::Module)
             })
     }
+}
+
+#[cfg(feature = "lang-typescript")]
+fn installed_path(path: &Path) -> Option<PathBuf> {
+    let installed = |path: &Path| path.components().any(|it| it.as_os_str() == "node_modules");
+    if !installed(path) {
+        return None;
+    }
+    let real = fs::canonicalize(path).ok().filter(|real| installed(real))?;
+    let outside = path
+        .ancestors()
+        .skip_while(|directory| installed(directory));
+    outside.into_iter().find_map(|directory| {
+        let inside = real.strip_prefix(fs::canonicalize(directory).ok()?).ok()?;
+        Some(directory.join(inside))
+    })
 }
 
 /// Resolves import specifiers against the files on disk with the options of
@@ -2525,7 +2584,7 @@ impl DiskResolver {
         syntax: ImportSyntax,
     ) -> DiskResolution {
         let (resolution, refusal) = self.0.resolve(importer, specifier, syntax);
-        Self::classify_resolution(resolution, refusal)
+        self.classify_resolution(resolution, refusal)
     }
 
     /// Detailed resolution with an explicit mode (ignoring `runs_as_module`).
@@ -2540,10 +2599,11 @@ impl DiskResolver {
             ImportSyntax::Import | ImportSyntax::DynamicImport => LoadMode::Import,
         };
         let (resolution, refusal) = self.0.resolve_explicit_mode(importer, specifier, mode);
-        Self::classify_resolution(resolution, refusal)
+        self.classify_resolution(resolution, refusal)
     }
 
     fn classify_resolution(
+        &self,
         resolution: ModeResolution,
         refusal: Option<RefusedInput>,
     ) -> DiskResolution {
@@ -2554,7 +2614,7 @@ impl DiskResolver {
             let paths: Vec<PathBuf> = resolution
                 .into_paths()
                 .iter()
-                .filter_map(|path| normalize_path(path))
+                .filter_map(|path| normalize_path(&self.0.place(path)))
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
@@ -2568,7 +2628,7 @@ impl DiskResolver {
             };
         }
         match resolution {
-            ModeResolution::One(Ok(resolution)) => normalize_path(resolution.path())
+            ModeResolution::One(Ok(resolution)) => normalize_path(&self.0.place(resolution.path()))
                 .map_or(DiskResolution::NotFound, DiskResolution::File),
             ModeResolution::One(Err(ResolveError::Builtin { resolved, .. })) => {
                 DiskResolution::Builtin(resolved)
@@ -2580,7 +2640,7 @@ impl DiskResolver {
             ModeResolution::Split(paths) => DiskResolution::Alternatives {
                 paths: paths
                     .iter()
-                    .filter_map(|path| normalize_path(path))
+                    .filter_map(|path| normalize_path(&self.0.place(path)))
                     .collect::<BTreeSet<_>>()
                     .into_iter()
                     .collect(),

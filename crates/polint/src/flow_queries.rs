@@ -4,6 +4,8 @@
 #[cfg(all(test, feature = "lang-go"))]
 mod go_tests;
 #[cfg(all(test, feature = "lang-typescript"))]
+mod package_tests;
+#[cfg(all(test, feature = "lang-typescript"))]
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
