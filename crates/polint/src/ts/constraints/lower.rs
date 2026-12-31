@@ -3256,7 +3256,9 @@ mod tests {
 
     use super::*;
     use crate::internal_core::{FileId, Language};
-    use crate::ts::constraints::described::{describe, describe_program, find_factory_reaching};
+    use crate::ts::constraints::described::{
+        FlowReads, describe, describe_program, find_factory_reaching,
+    };
 
     fn lower(source: &str) -> TsValueFlows {
         let file = SourceFile::new(
@@ -3584,7 +3586,7 @@ mod tests {
             let described = describe_program(
                 &refs,
                 &[],
-                false,
+                FlowReads::default(),
                 |_, _| true,
                 |file, request| match files[file].requests[request as usize].specifier.as_ref() {
                     "./lib" => Some(0),

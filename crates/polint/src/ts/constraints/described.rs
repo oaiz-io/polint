@@ -171,6 +171,16 @@ pub(crate) struct Described {
     pub(crate) accessor_reads: BTreeMap<usize, (FlowVar, BTreeSet<Token>)>,
 }
 
+/// What only the data flow reads of a program.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FlowReads<'a> {
+    /// The rows of the platform model that only the data flow needs.
+    pub(crate) names: bool,
+    /// By file and request: the files of other packages it may load. Empty unless flows
+    /// follow values through packages.
+    pub(crate) links: &'a [Vec<Vec<usize>>],
+}
+
 /// Solves every file together. A request is linked only to a lowered file;
 /// imports whose target cannot be lowered remain unknown.
 /// A call that reaches the function of a [`super::copies::Substitution`]
@@ -178,11 +188,11 @@ pub(crate) struct Described {
 pub(crate) fn describe_program(
     files: &[&TsValueFlows],
     substitutions: &[Substitutions],
-    flow_names: bool,
+    reads: FlowReads<'_>,
     has_node: impl Fn(usize, FlowSpan) -> bool,
     request_target: impl Fn(usize, u32) -> Option<usize>,
 ) -> Vec<Described> {
-    let mut solve = Solve::new(files, substitutions, flow_names);
+    let mut solve = Solve::new(files, substitutions, reads);
     solve.seed(&has_node, &request_target);
     solve.run();
     solve.resolve(has_node, request_target)
@@ -195,7 +205,7 @@ pub(crate) fn find_factory_reaching(
     has_node: impl Fn(usize, FlowSpan) -> bool,
     request_target: impl Fn(usize, u32) -> Option<usize>,
 ) -> Vec<Reaching> {
-    let mut solve = Solve::new(files, &[], false);
+    let mut solve = Solve::new(files, &[], FlowReads::default());
     solve.seed(&has_node, &request_target);
     let factories = solve.factory_tokens();
     if factories.is_empty() {
@@ -216,12 +226,12 @@ pub(crate) fn find_factory_reaching(
 /// call a platform model makes is none.
 pub(crate) fn describe_or_copy<T>(
     files: &[&TsValueFlows],
-    flow_names: bool,
+    reads: FlowReads<'_>,
     has_node: impl Fn(usize, FlowSpan) -> bool,
     request_target: impl Fn(usize, u32) -> Option<usize>,
     copy: impl FnOnce(Vec<Reaching>) -> Option<T>,
 ) -> Result<Vec<Described>, T> {
-    let mut solve = Solve::new(files, &[], flow_names);
+    let mut solve = Solve::new(files, &[], reads);
     solve.seed(&has_node, &request_target);
     let factories = solve.factory_tokens();
     if !factories.is_empty() {
@@ -237,9 +247,15 @@ pub(crate) fn describe_or_copy<T>(
 
 #[cfg(test)]
 pub(crate) fn describe(flows: &TsValueFlows, has_node: impl Fn(FlowSpan) -> bool) -> Described {
-    describe_program(&[flows], &[], false, |_, span| has_node(span), |_, _| None)
-        .pop()
-        .unwrap_or_default()
+    describe_program(
+        &[flows],
+        &[],
+        FlowReads::default(),
+        |_, span| has_node(span),
+        |_, _| None,
+    )
+    .pop()
+    .unwrap_or_default()
 }
 
 /// A token by its rank among every token the program can hold. Ranks follow
@@ -692,8 +708,7 @@ impl Call {
 
 struct Solve<'a> {
     files: &'a [&'a TsValueFlows],
-    /// Read the rows of the platform model that only the data flow needs.
-    flow_names: bool,
+    reads: FlowReads<'a>,
     /// By file; empty when no copies were made.
     substitutions: &'a [Substitutions],
     functions: HashMap<(u32, FlowSpan), u8>,
@@ -912,11 +927,11 @@ impl<'a> Solve<'a> {
     fn new(
         files: &'a [&'a TsValueFlows],
         substitutions: &'a [Substitutions],
-        flow_names: bool,
+        reads: FlowReads<'a>,
     ) -> Self {
         let mut solve = Self {
             files,
-            flow_names,
+            reads,
             substitutions,
             functions: HashMap::new(),
             tokens: Vec::new(),
@@ -1717,7 +1732,7 @@ impl<'a> Solve<'a> {
                 self.boundary
                     .push((node, Boundary::Global(format!("platform#{name}").into())));
             }
-            if self.flow_names {
+            if self.reads.names {
                 for (var, property, ty) in &flows.typed {
                     let node = self.var(file, *var);
                     let value = Boundary::typed(property.as_deref(), ty);
@@ -1818,6 +1833,18 @@ impl<'a> Solve<'a> {
                             }
                             self.outside_inputs.push(node);
                             self.add_unknown(node);
+                            // The value stays one from outside. What the package's own
+                            // file has there comes beside it.
+                            let module = match var {
+                                FlowVar::RequestNamespace(_) => FlowVar::Namespace,
+                                _ => FlowVar::Module,
+                            };
+                            let links = self.reads.links.get(file);
+                            let linked = links.and_then(|it| it.get(request as usize));
+                            for &target in linked.into_iter().flatten() {
+                                let src = self.var(target, module);
+                                self.edge(src, node);
+                            }
                         }
                     }
                     FlowVar::Outside => {
@@ -5923,7 +5950,7 @@ fold({});",
                     vec!["{}"; n].join(",")
                 ));
                 let files = [&flows];
-                let mut solve = Solve::new(&files, &[], false);
+                let mut solve = Solve::new(&files, &[], FlowReads::default());
                 solve.seed(|_, _| true, |_, _| None);
                 solve.run();
                 let sizes = copied_sizes(&solve);
@@ -5956,7 +5983,7 @@ fold({});",
                 "function merge(a, b) {{ Object.assign(a, b); }}\n{uses}"
             ));
             let files = [&flows];
-            let mut solve = Solve::new(&files, &[], false);
+            let mut solve = Solve::new(&files, &[], FlowReads::default());
             solve.seed(|_, _| true, |_, _| None);
             solve.run();
             flows
@@ -5987,7 +6014,7 @@ export function read(key) {{
                 objects.join(", ")
             ));
             let files = [&flows];
-            let mut solve = Solve::new(&files, &[], false);
+            let mut solve = Solve::new(&files, &[], FlowReads::default());
             solve.seed(|_, _| true, |_, _| None);
             solve.run();
             solve.settle_and_bound_calls();
@@ -6021,7 +6048,7 @@ export function read(key) {{
         let copies: String = (0..n).map(|i| each.replace('@', &i.to_string())).collect();
         let flows = lowered(format!("{once}\n{copies}"));
         let files = [&flows];
-        let mut solve = Solve::new(&files, &[], false);
+        let mut solve = Solve::new(&files, &[], FlowReads::default());
         solve.seed(|_, _| true, |_, _| None);
         solve.run();
         let projections = solve.settle_and_bound_calls();

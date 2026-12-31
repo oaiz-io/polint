@@ -357,7 +357,7 @@ impl Solve<'_> {
                 if other(node, &value) {
                     continue;
                 }
-                if let Some(member) = value.member(field, app, self.flow_names) {
+                if let Some(member) = value.member(field, app, self.reads.names) {
                     if !member.hidden() {
                         reads.push(((value.clone(), load.field), load.dst));
                     }
@@ -420,7 +420,7 @@ impl Solve<'_> {
                 for factory in app
                     .factories
                     .iter()
-                    .filter(|it| self.flow_names || !it.flow)
+                    .filter(|it| self.reads.names || !it.flow)
                 {
                     if factory.names.iter().any(|name| name == label) {
                         let result = factory.result.as_str().into();
@@ -440,7 +440,7 @@ impl Solve<'_> {
                 }
                 for callback in &app.callbacks {
                     if !callback.names.iter().any(|n| n == label)
-                        || (callback.flow && !self.flow_names)
+                        || (callback.flow && !self.reads.names)
                     {
                         continue;
                     }

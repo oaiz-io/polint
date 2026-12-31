@@ -55,9 +55,13 @@ fn programs() -> Vec<Program> {
             files.push((format!("node_modules/{package}/index.js"), String::new()));
             continue;
         }
-        let (_, text) = files.last_mut().expect("a file");
+        let (path, text) = files.last_mut().expect("a file");
         text.push_str(line);
         text.push('\n');
+        // The packages the app itself imports are the named ones.
+        if path == "src/app.tsx" && line.ends_with(" from \"q\";") {
+            files[0].1 = list("\"p\", \"q\"");
+        }
     }
     programs
 }

@@ -384,12 +384,12 @@ impl Solve<'_> {
             .iter_mut()
             .map(|description| std::mem::take(&mut description.bound_inputs))
             .collect();
-        let flow_names = self.flow_names;
+        let reads = self.reads;
         drop(projections);
         drop(self);
         let mut revised = HashSet::new();
         let mut result = loop {
-            let mut solve = Self::new(files, substitutions, flow_names);
+            let mut solve = Self::new(files, substitutions, reads);
             solve.seed(&has_node, &request_target);
             for (file, bindings) in recovered.iter().enumerate() {
                 for (&index, inputs) in bindings {

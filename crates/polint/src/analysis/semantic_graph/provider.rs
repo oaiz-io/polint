@@ -939,6 +939,10 @@ fn semantic_graph_output_digest(
             crate::analysis_neutral::AnalysisHost::reads_flow_names(db)
         ),
         format!(
+            "follows_packages={}",
+            crate::analysis_neutral::AnalysisHost::follows_packages(db)
+        ),
+        format!(
             "ts_direct_binding_parameters={}",
             ts_direct_binding_provider_parameter_digest()
         ),

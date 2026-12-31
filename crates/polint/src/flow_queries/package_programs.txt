@@ -114,3 +114,67 @@ saveA(id(readA()));
 saveB(id(readB()));
 --- p
 export function id(v) { return v; }
+=== a class with private fields | a>A | a>A
+import { Box } from "p";
+const box = new Box({ on: (v) => saveA(v) });
+box.send(readA());
+--- p
+export class Box {
+  #options;
+  constructor(options) { this.#options = options; }
+  send(v) { return this.#options.on(v); }
+}
+=== a class of another package as the base | a>A | a>A
+import { Box } from "p";
+const box = new Box({ on: (v) => saveA(v) });
+box.send(readA());
+--- p
+import { Base } from "q";
+export class Box extends Base { send(v) { return this.fire(v); } }
+--- q
+export class Base {
+  constructor(options) { this.options = options; }
+  fire(v) { this.options.on(v); }
+}
+=== an object another package made | a>A | a>A
+import { make } from "p";
+make((v) => saveA(v)).send(readA());
+--- p
+import { Box } from "q";
+export function make(f) { return new Box(f); }
+--- q
+export class Box { constructor(f) { this.f = f; } send(v) { this.f(v); } }
+=== an event emitter with a list for each name | a>A | a>A
+import { Emitter } from "p";
+const emitter = new Emitter();
+emitter.on("a", (v) => saveA(v));
+emitter.emit("a", readA());
+--- p
+export class Emitter {
+  constructor() { this.map = new Map(); }
+  on(name, f) { const list = this.map.get(name) ?? []; list.push(f); this.map.set(name, list); }
+  emit(name, v) { for (const f of this.map.get(name) ?? []) f(v); }
+}
+=== an event emitter with a set | a>A | a>A
+import { Emitter } from "p";
+const emitter = new Emitter();
+emitter.on((v) => saveA(v));
+emitter.emit(readA());
+--- p
+export class Emitter {
+  constructor() { this.all = new Set(); }
+  on(f) { this.all.add(f); }
+  emit(v) { this.all.forEach((f) => f(v)); }
+}
+=== two versions of one package | a>A b>B | a>A b>B
+import { Box } from "q";
+import { make } from "p";
+new Box((v) => saveA(v)).send(readA());
+make((v) => saveB(v)).send(readB());
+--- p
+import { Box } from "q";
+export function make(f) { return new Box(f); }
+--- q
+export class Box { constructor(f) { this.f = f; } send(v) { this.f(v); } }
+--- p/node_modules/q
+export class Box { constructor(g) { this.g = g; } send(v) { this.g(v); } }
