@@ -11987,6 +11987,99 @@ pub(crate) fn coverage(
         );
     }
 
+    /// Two saves go through one package. Each value reaches the function its own call was
+    /// given, and a rule for the app's files sees where.
+    #[test]
+    fn dataflow_flows_go_through_the_packages_the_settings_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        write_ts_dataflow_rule_repo(root);
+        for unused in ["labels", "koa", "routes"] {
+            std::fs::remove_file(root.join(format!("src/{unused}.js"))).expect("remove a file");
+        }
+        write_file(
+            &root.join("node_modules/save-later/package.json"),
+            r#"{"name":"save-later","version":"1.0.0","type":"module","exports":"./dist/index.js"}"#,
+        );
+        write_file(
+            &root.join("node_modules/save-later/dist/index.js"),
+            r#"class Job {
+  #run;
+  constructor(run) { this.#run = run; }
+  start(value) { this.value = value; return this.#run(this.value); }
+}
+export function job(run) { return new Job(run); }
+"#,
+        );
+        write_file(
+            &root.join("src/handlers.js"),
+            r#"import db from "some-database";
+import { job } from "save-later";
+
+export function search(req, res) {
+  const byName = job((name) => db.query(name));
+  const count = job((text) => res.send(text));
+  byName.start(req.query.name);
+  count.start("none");
+}
+"#,
+        );
+        let check = |package_graphs: &str| {
+            write_file(
+                &root.join(".polint.toml"),
+                &format!(
+                    "[workspace]\ninclude = [\"src/**\"]\nexclude = [\"**/dist/**\"]\n\n\
+                     [rules]\npaths = [\".polint/rules\"]\n\n\
+                     [languages.ts]\npackage_graphs = {package_graphs}\n"
+                ),
+            );
+            stdout_json(
+                polint_cmd()
+                    .current_dir(root)
+                    .env("POLINT_CACHE_DIR", cache_dir.path())
+                    .args(["check", "--format", "json", "--fail-on", "none"])
+                    .assert()
+                    .success(),
+            )
+        };
+        let flows = |json: &serde_json::Value| -> Vec<serde_json::Value> {
+            diagnostics_for_rule(json, "local/request-to-sql")
+                .into_iter()
+                .filter(|report| report["severity"] == "error")
+                .cloned()
+                .collect()
+        };
+        assert_eq!(
+            flows(&check("false")).len(),
+            0,
+            "the package is outside code"
+        );
+
+        let named = check(r#"["save-later"]"#);
+        let found = flows(&named);
+        assert_eq!(found.len(), 1, "{named:#?}");
+        assert_eq!(found[0]["file"], "src/handlers.js");
+        assert_eq!(found[0]["range"]["start_line"], 5, "{:#?}", found[0]);
+        // Only the names of the parameters say that this is a request.
+        assert!(diagnostic_has_evidence(
+            &found[0],
+            "flow_precision",
+            "heuristic"
+        ));
+        let again = check(r#"["save-later"]"#);
+        assert_eq!(
+            named["diagnostics"], again["diagnostics"],
+            "from the stored graphs"
+        );
+
+        let misspelled = check(r#"["save-latr"]"#);
+        assert_eq!(flows(&misspelled).len(), 0);
+        let said = diagnostics_for_rule(&misspelled, "polint/scope");
+        let said = said.iter().filter_map(|report| report["message"].as_str());
+        assert_eq!(said.filter(|it| it.contains("`save-latr`")).count(), 1);
+    }
+
     #[test]
     fn dataflow_flows_answer_an_outside_rule_with_repository_models() {
         let temp = tempfile::tempdir().unwrap();

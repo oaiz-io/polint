@@ -113,6 +113,88 @@ put(readA(), (v) => saveB(v));\n",
     assert_eq!(sinks[0].function, "node_modules/p/index.js#put");
 }
 
+/// The bodies of a package are copied for at most so many groups of calls. The others use
+/// the common bodies, whole: their values can reach the functions of each other, which is
+/// said, and never one of a group that has its own copies.
+#[test]
+fn calls_beyond_the_limit_of_copies_are_mixed_and_said() {
+    let calls: String = (0..70)
+        .map(|at| {
+            let (read, save) = match at {
+                0 => ("readA()", "saveA"),
+                69 => ("readB()", "saveB"),
+                _ => ("\"x\"", "String"),
+            };
+            format!("const box{at} = box((v) => {save}(v)); box{at}.send({read});\n")
+        })
+        .collect();
+    let db = app(
+        &format!("import {{ box }} from \"p\";\n{calls}"),
+        "export function box(f) { return { send: (v) => f(v) }; }\n",
+    );
+    let found = |from, to| !ask(&db, from, to).flows.is_empty();
+    assert!(found("a", "A") && found("b", "B"));
+    assert!(!found("a", "B") && !found("b", "A"));
+    let program = db.ts_flow_program().program();
+    let bodies = program.functions.iter();
+    let bodies = bodies.filter(|it| it.file.starts_with("node_modules/p/"));
+    let (copies, common): (Vec<_>, Vec<_>) = bodies.partition(|it| it.copy_of.is_some());
+    assert!(copies.len() <= 64 * common.len());
+    assert_eq!(
+        copies.len() % 2,
+        0,
+        "a group has a copy of both bodies or of none"
+    );
+    // The calls without copies are open, at the lines of the app.
+    let app = program
+        .functions
+        .iter()
+        .find(|it| it.name == "src/app.tsx#<module>");
+    assert!(!app.expect("the app").unsure.open.is_empty());
+    let certain = |answer: FlowAnswer| {
+        let mut flows = answer.flows.into_iter();
+        flows.any(|flow| flow.precision == FlowPrecision::Exact)
+    };
+    assert!(!certain(ask(&db, "a", "A")) && !certain(ask(&db, "b", "B")));
+}
+
+/// Which file is read first decides nothing.
+#[test]
+fn the_order_of_files_does_not_change_an_answer() {
+    let part = |read: &str, save: &str| {
+        format!(
+            "import {{ {read}, {save} }} from \"./io\";
+import {{ box }} from \"p\";
+box((v) => {save}(v)).send({read}());\n"
+        )
+    };
+    let config = list("\"p\"");
+    for (first, last) in [("a", "z"), ("z", "a")] {
+        let root = tempfile::tempdir().expect("a directory");
+        write(
+            root.path(),
+            &[
+                (".polint.toml", &config),
+                ("src/io.d.ts", IO),
+                (&format!("src/{first}.ts"), &part("readA", "saveA")),
+                (&format!("src/{last}.ts"), &part("readB", "saveB")),
+                (
+                    "node_modules/p/index.js",
+                    "export function box(f) { return { send: (v) => f(v) }; }\n",
+                ),
+            ],
+        );
+        let db = run(root.path(), FLOWS).db;
+        for (from, to, flows) in [("a", "A", 1), ("a", "B", 0), ("b", "A", 0), ("b", "B", 1)] {
+            assert_eq!(
+                ask(&db, from, to).flows.len(),
+                flows,
+                "{first}: {from} to {to}"
+            );
+        }
+    }
+}
+
 /// Where polint has a model of a package's function, its code is not entered.
 #[test]
 fn a_model_of_polint_is_used_instead_of_the_code() {
