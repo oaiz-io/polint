@@ -3873,7 +3873,7 @@ fn ts_selection_config_validation_and_defaults() {
             .expect("empty")
             .package_graphs
     );
-    for wrong in ["a/sub", "@kit", "@kit/b/sub", "./a", ""] {
+    for wrong in ["a/sub", "@kit", "@kit/b/sub", "./a", "", "@kit/*", "a*"] {
         let error = parse(&format!("package_graphs = [\"{wrong}\"]\n"));
         assert!(error.is_err(), "{wrong} is no name of a package");
     }

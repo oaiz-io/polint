@@ -140,6 +140,7 @@ fn parse_package_names(value: &toml::Value) -> Result<BTreeSet<String>> {
             Some((package, _))
                 if package == name
                     && !name.starts_with('.')
+                    && !name.contains('*')
                     && name.starts_with('@') == name.contains('/') => {}
             Some((package, _)) if package != name && !name.starts_with('.') => bail!(
                 "`[languages.ts] package_graphs` takes the names of packages: write `{package}` for `{name}`."
@@ -230,11 +231,14 @@ pub(crate) struct NamedPackages<'a> {
 
 impl NamedPackages<'_> {
     /// Whether an import written in a file leads into the package installed at a place.
-    /// A named package brings those it needs, but for the ones polint has a model of.
-    fn enters(&self, importer: &str, install: &str) -> bool {
+    /// A named package brings those it needs, but for the ones polint has a model of. A
+    /// package can be installed under another name than its folder has.
+    fn enters(&self, importer: &str, specifier: &str, install: &str) -> bool {
         let name = package_of_install(install);
         let needed = install_of(importer).0 != "." && !platform::describes_package(name);
-        !self.left_out.contains_key(install) && (needed || self.names.contains(name))
+        let written = package_and_subpath(specifier).map_or(name, |(written, _)| written);
+        let named = self.names.contains(name) || self.names.contains(written);
+        !self.left_out.contains_key(install) && (needed || named)
     }
 }
 
@@ -258,12 +262,13 @@ fn holds_install(files: &BTreeSet<String>, file: &str) -> bool {
     first.is_some_and(|first| first.starts_with(&folder))
 }
 
-/// The named packages of which no file was read.
+/// The named packages of which no file was read, with the reason.
 fn unread_packages(
     named: Option<NamedPackages<'_>>,
     packages: &[SelectedPackage],
     requests: &BTreeMap<(String, String, ImportSyntax), SelectedRequestTarget>,
-) -> Vec<(String, Option<String>)> {
+    issues: &[SelectionIssue],
+) -> Vec<(String, String)> {
     let read: BTreeSet<&str> = packages
         .iter()
         .filter(|package| !package.source_files.is_empty())
@@ -272,29 +277,50 @@ fn unread_packages(
     let Some(named) = named else {
         return Vec::new();
     };
-    let left_out = named
-        .left_out
-        .keys()
-        .map(|install| package_of_install(install));
-    let left_out: BTreeSet<&str> = left_out.collect();
+    let left_out = named.left_out.keys();
+    let left_out: BTreeSet<&str> = left_out
+        .map(|install| package_of_install(install))
+        .collect();
     let names = named.names.iter().map(String::as_str);
     let unread = names.filter(|name| !read.contains(name) && !left_out.contains(name));
     unread
         .filter_map(|name| {
-            let mut imports = requests.iter().filter(|((_, specifier, _), _)| {
+            let of_package = |specifier: &str| {
                 package_and_subpath(specifier).is_some_and(|(package, _)| package == name)
-            });
-            // One that leads to a file of the app is a package of the workspace.
-            let own = |target: &SelectedRequestTarget| match target {
+            };
+            let mut imports = requests.iter().filter(|((_, it, _), _)| of_package(it));
+            // One that leads to a file was read under another name.
+            let leads = |target: &SelectedRequestTarget| match target {
                 SelectedRequestTarget::File(_) => true,
                 SelectedRequestTarget::Alternatives(files) => !files.is_empty(),
                 SelectedRequestTarget::Open(_) => false,
             };
-            if imports.clone().any(|(_, target)| own(target)) {
+            if imports.clone().any(|(_, target)| leads(target)) {
                 return None;
             }
-            let first = imports.next().map(|((importer, ..), _)| importer.clone());
-            Some((name.to_string(), first))
+            let Some(((importer, ..), _)) = imports.next() else {
+                return Some((name.to_string(), "no analyzed file imports it".to_string()));
+            };
+            let issue = issues.iter().find(|issue| of_package(&issue.specifier));
+            let why = match issue.map(|issue| &issue.reason) {
+                Some(SelectionOpenReason::OutsideRoot) => {
+                    "it is installed outside of the repository".to_string()
+                }
+                Some(SelectionOpenReason::Unresolved) => {
+                    "it is not installed, or has no entry for this loader".to_string()
+                }
+                Some(SelectionOpenReason::WorkspaceExcluded(_)) => {
+                    "an exclude pattern leaves it out".to_string()
+                }
+                Some(SelectionOpenReason::UnsupportedFile(file)) => {
+                    format!("`{file}` is not a file polint reads")
+                }
+                _ => "no file of it could be read".to_string(),
+            };
+            Some((
+                name.to_string(),
+                format!("`{importer}` imports it, but {why}"),
+            ))
         })
         .collect()
 }
@@ -364,9 +390,8 @@ pub(crate) struct SelectionOutput {
     /// Sorted deduplicated repo-relative paths omitted by `[workspace] exclude`
     /// during the walk.
     pub(crate) excluded_files: Vec<String>,
-    /// The named packages of which no file was read, with the first file that imports
-    /// one, if any does.
-    pub(crate) unread_packages: Vec<(String, Option<String>)>,
+    /// The named packages of which no file was read, with the reason.
+    pub(crate) unread_packages: Vec<(String, String)>,
     /// Where packages are installed that have a file which cannot be read, with the reason.
     pub(crate) unreadable_packages: BTreeMap<String, String>,
     /// Lowercase SHA-256 hex digest of every accepted TS/JS source file read
@@ -869,7 +894,7 @@ pub(crate) fn select_from_entries_with_options(
         })
         .collect();
 
-    let unread_packages = unread_packages(options.packages, &packages, &resolved_requests);
+    let unread_packages = unread_packages(options.packages, &packages, &resolved_requests, &issues);
     Ok(SelectionOutput {
         root: norm_root,
         resolver_config: config.clone(),
@@ -936,7 +961,7 @@ fn accept_target(
     if let Some(packages) = options.packages
         && let install = install_of(&rel_path).0
         && install != "."
-        && !packages.enters(importer_rel, install)
+        && !packages.enters(importer_rel, specifier, install)
         && !holds_install(visited_sources, &rel_path)
     {
         issues.push(SelectionIssue {

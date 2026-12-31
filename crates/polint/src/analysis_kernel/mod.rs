@@ -280,16 +280,8 @@ fn unread_package_diagnostics(
     left_out: &BTreeMap<String, String>,
 ) -> Vec<Diagnostic> {
     use crate::ts::module_graph::selection::package_of_install;
-    let unread = selected.unread_packages.iter().map(|(name, importer)| {
-        let why = match importer {
-            Some(importer) => format!(
-                "`{importer}` imports it, but it is not installed, or an exclude pattern \
-                 leaves it out"
-            ),
-            None => "no analyzed file imports it".to_string(),
-        };
-        (name.as_str(), why)
-    });
+    let unread = selected.unread_packages.iter();
+    let unread = unread.map(|(name, why)| (name.as_str(), why.clone()));
     let left_out = left_out.iter();
     let left_out = left_out.map(|(install, why)| (package_of_install(install), why.clone()));
     unread

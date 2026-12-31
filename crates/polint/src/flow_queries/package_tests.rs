@@ -485,6 +485,76 @@ fn one_build_of_a_named_package_is_read() {
 }
 
 #[test]
+fn the_reason_a_named_package_is_not_read_is_right() {
+    let app = "import { a } from \"a\"; a();";
+    let entry = |entry: &str| {
+        format!(r#"{{"name":"a","version":"1.0.0","type":"module","exports":"{entry}"}}"#)
+    };
+    let config = |exclude: &str| format!("[workspace]\nexclude = [{exclude}]\n{}", list("\"a\""));
+    for (config, manifest, reason) in [
+        (
+            config("\"**/node_modules/**\""),
+            entry("./gone.js"),
+            "not installed, or has no entry",
+        ),
+        (
+            config("\"**/node_modules/**\""),
+            entry("./part.node"),
+            "is not a file polint reads",
+        ),
+        (
+            config("\"**/node_modules/a/**\""),
+            entry("./index.js"),
+            "an exclude pattern leaves it out",
+        ),
+    ] {
+        let files = [
+            (".polint.toml", config.as_str()),
+            ("app.ts", app),
+            ("node_modules/a/package.json", manifest.as_str()),
+            ("node_modules/a/index.js", "export const a = () => 1;"),
+            ("node_modules/a/part.node", "native"),
+        ];
+        let (_, said) = read(&files, FLOWS);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains(reason), "{reason}: {said:?}");
+    }
+}
+
+/// A link to a folder outside of the repository, and one to a folder of another name.
+#[cfg(unix)]
+#[test]
+fn a_package_is_known_by_the_name_an_import_says() {
+    let config = list("\"out\", \"other\"");
+    let root = tempfile::tempdir().expect("a directory");
+    let store = tempfile::tempdir().expect("a store");
+    write(
+        store.path(),
+        &[("node_modules/out/index.js", "export const a = () => 1;")],
+    );
+    write(
+        root.path(),
+        &[
+            (".polint.toml", &config),
+            (
+                "app.ts",
+                "import { a } from \"out\"; import { b } from \"other\"; a(b);",
+            ),
+            ("node_modules/lib/index.js", "export const b = () => 1;"),
+        ],
+    );
+    let link = |target: &Path, at: &str| {
+        std::os::unix::fs::symlink(target, root.path().join(at)).expect("a link");
+    };
+    link(&store.path().join("node_modules/out"), "node_modules/out");
+    link(Path::new("lib"), "node_modules/other");
+    let (read, said) = read_at(root.path(), FLOWS);
+    assert_eq!(read, ["app.ts", "node_modules/lib/index.js"]);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("`out`") && said[0].contains("outside of the repository"));
+}
+
+#[test]
 fn a_named_package_that_is_not_read_is_said() {
     let config = list("\"gone\", \"unused\", \"a\"");
     let files = [
