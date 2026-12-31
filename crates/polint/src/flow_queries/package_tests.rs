@@ -954,6 +954,82 @@ fn calls(db: &crate::core::AnalysisDb) -> Vec<String> {
     rows
 }
 
+/// A file of a package that cannot be read leaves out the package; one of the app is an
+/// error, as without a list.
+#[cfg(unix)]
+#[test]
+fn a_package_with_a_file_that_cannot_be_read_is_left_out_and_said() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let config = list("\"p\", \"q\"");
+    let app = format!(
+        "{HEAD}import {{ connect }} from \"p\"; import {{ connect as other }} from \"q\";
+connect((v) => saveA(v)).send(readA()); other((v) => saveB(v)).send(readB());\n"
+    );
+    for (file, denied) in [
+        ("node_modules/p/index.js", true),
+        ("node_modules/p/hidden.js", true),
+        ("node_modules/p/hidden.js", false),
+        ("src/app.js", false),
+    ] {
+        let root = tempfile::tempdir().expect("a directory");
+        write(
+            root.path(),
+            &[
+                (".polint.toml", &config),
+                ("src/io.d.ts", IO),
+                ("src/app.js", &app),
+                (
+                    "node_modules/p/index.js",
+                    "export { connect } from \"./hidden.js\";\n",
+                ),
+                ("node_modules/p/hidden.js", CONNECT),
+                ("node_modules/q/index.js", CONNECT),
+            ],
+        );
+        let path = root.path().join(file);
+        if denied {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
+                .expect("take the permission");
+            // Who may read everything cannot be denied a file.
+            if std::fs::read(&path).is_ok() {
+                continue;
+            }
+        } else {
+            let mut bytes = std::fs::read(&path).expect("the file");
+            bytes.extend(b"// caf\xe9\n");
+            std::fs::write(&path, bytes).expect("write the file");
+        }
+        let loaded = load_config(root.path()).expect("config");
+        let output = AnalysisKernel::run(KernelInput {
+            loaded: &loaded,
+            cache: &Cache::new("", false),
+            config_digest: "config",
+            rule_digest: "rules",
+            plan: &AnalysisPlan::from_capability_names_for_test(FLOWS),
+            parallel: false,
+        });
+        if file.starts_with("src/") {
+            assert!(output.is_err(), "the app's own file is an error");
+            continue;
+        }
+        let output = output.expect("the check goes on");
+        let said = output
+            .diagnostics
+            .iter()
+            .filter(|it| it.message.contains("`p`"));
+        let said: Vec<_> = said.map(|it| it.message.as_str()).collect();
+        assert_eq!(said.len(), 1, "{file}: {said:?}");
+        assert!(said[0].contains("could not be read"), "{said:?}");
+        let lost = ask(&output.db, "a", "A");
+        assert!(lost.flows.is_empty() && !lost.is_complete(), "{file}");
+        assert_eq!(
+            ask(&output.db, "b", "B").flows.len(),
+            1,
+            "the other package is followed"
+        );
+    }
+}
+
 /// A call polint has a model for answers the same whether or not the code of its package is
 /// in the program: every row of the model that says what comes back.
 #[test]

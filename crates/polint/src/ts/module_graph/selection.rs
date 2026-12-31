@@ -367,6 +367,8 @@ pub(crate) struct SelectionOutput {
     /// The named packages of which no file was read, with the first file that imports
     /// one, if any does.
     pub(crate) unread_packages: Vec<(String, Option<String>)>,
+    /// Where packages are installed that have a file which cannot be read, with the reason.
+    pub(crate) unreadable_packages: BTreeMap<String, String>,
     /// Lowercase SHA-256 hex digest of every accepted TS/JS source file read
     /// during selection, keyed by root-relative path.
     pub(crate) source_sha256: BTreeMap<String, String>,
@@ -417,6 +419,7 @@ pub(crate) fn select_from_entries_with_options(
     let mut split_requests = Vec::<(String, String, ImportSyntax, Vec<String>)>::new();
     let mut issues = Vec::<SelectionIssue>::new();
     let mut bytes_read = 0_u64;
+    let mut unreadable = BTreeMap::<String, String>::new();
 
     // Enqueue initial seeds.
     for seed in seeds {
@@ -644,6 +647,11 @@ pub(crate) fn select_from_entries_with_options(
                 continue;
             }
             Err(error) => {
+                let install = install_of(&importer_rel).0;
+                if options.packages.is_some() && install != "." {
+                    let why = format!("`{importer_rel}` could not be read ({error})");
+                    unreadable.entry(install.to_string()).or_insert(why);
+                }
                 // Keep `importer_rel` in `visited_sources` so the normal source
                 // loader surfaces UTF-8 / read failures instead of silently
                 // passing; omitting its SHA-256 refuses stored reuse.
@@ -873,6 +881,7 @@ pub(crate) fn select_from_entries_with_options(
         issues,
         excluded_files: excluded_files.into_iter().collect(),
         unread_packages,
+        unreadable_packages: unreadable,
         source_sha256,
         data_sha256,
         bytes_read,

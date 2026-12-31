@@ -1494,6 +1494,10 @@ impl AnalysisKernel {
                         &resolver,
                         &options,
                     )?;
+                if !selected.unreadable_packages.is_empty() {
+                    left_out.extend(selected.unreadable_packages);
+                    return Ok(None);
+                }
                 let mut diags =
                     ts_selection_issue_diagnostics(&selected.issues, &selected.excluded_files);
                 diags.extend(unread_package_diagnostics(&selected, left_out));
@@ -1545,6 +1549,10 @@ impl AnalysisKernel {
                             &resolver,
                             &options,
                         )?;
+                    if !selected.unreadable_packages.is_empty() {
+                        left_out.extend(selected.unreadable_packages);
+                        return Ok(None);
+                    }
                     let mut diags =
                         ts_selection_issue_diagnostics(&selected.issues, &selected.excluded_files);
                     diags.extend(unread_package_diagnostics(&selected, left_out));
