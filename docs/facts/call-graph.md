@@ -408,6 +408,12 @@ loader = "node"
   imports React, React Router or `@oaiz/sdk`, the files are analysed as one program and
   no stored graph is read: it does not have the names of library calls flows need. The
   edges are the same.
+- `package_graphs` also takes a list of package names, `["@tanstack/react-query"]`. Only
+  these and what they need are read, and the stored graphs also serve a check with flows.
+  When a rule asks for flows, an object made from a class of another package keeps its
+  methods, and what `useState`, `useMemo` and `useSyncExternalStore` give back is known, so
+  the graph then has more edges from one package into another. Each has its tier, and none
+  gets `Exact` by it. See [Packages](data-flow.md#packages).
 - Stored graphs live in the private per-user platform cache directory (or
   `$POLINT_CACHE_DIR/package-graphs/v1`) and are verified on every read; see
   [the consumer setup guide](../CONSUMER-SETUP.md) for cache trust, override,

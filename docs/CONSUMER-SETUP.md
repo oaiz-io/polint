@@ -264,7 +264,7 @@ loader = "node"
 
 | Key | Type | Default | Effect |
 |---|---|---|---|
-| `package_graphs` | boolean | `false` | Opt-in stored package-graph reuse for TS/JS `CallGraph<'_>` checks. When enabled and a rule requests `CallGraph<'_>` (including optional demand), follows installed TS/JS dependencies, caches one verified graph per package install (including the app), and stitches the selected installs on each run. |
+| `package_graphs` | boolean, or array of package names | `false` | `true`: opt-in stored package-graph reuse for TS/JS `CallGraph<'_>` checks. When a rule requests `CallGraph<'_>` (including optional demand), follows all installed TS/JS dependencies, caches one verified graph per package install (including the app), and stitches the selected installs on each run. A list, such as `["@tanstack/react-query"]`: the same for these packages and what they need, for `CallGraph<'_>` and for the flows of `DataFlow<'_>`. |
 | `entries` | array of repo-relative paths | unset | Seeds TS/JS module discovery from explicit source files. |
 | `package_entries` | array of package entry specs | unset | Seeds TS/JS discovery from the root `package.json` (`"."`, `"./subpath"`, `"import:..."`, or `"require:..."`; defaults to `import` mode and respects `exports` before `main`). |
 | `loader` | `"conservative"`, `"node"`, or `"without_node"` | `"conservative"` | Selects the TS/JS module resolver profile. Mutually exclusive with `conditions`. |
@@ -300,6 +300,30 @@ loader = "node"
   `**/generated/**` are never bypassed). A selected TS/JS file filtered by a
   non-`node_modules` `[workspace] exclude` pattern is skipped and reported via a
   `polint/scope` diagnostic.
+- **A list of packages.** `package_graphs = ["@tanstack/react-query"]` reads the named
+  packages and what they need, and no others, when a rule asks for `CallGraph<'_>` or for
+  `DataFlow<'_>`. It is enough by itself:
+  - Imports that lead to files of the app are resolved as without the list, also with
+    `loader` or `conditions`. Where a package has several builds, one is read, the one a
+    bundler takes, or with `loader` or `conditions` the one these select. The import stays
+    open for the others.
+  - A `[workspace] exclude` pattern leaves out files of a named package only if it says
+    `node_modules` itself (`**/node_modules/x/legacy/**`). One like `**/dist/**` is about
+    the app's own folders.
+  - A package polint has a model of, such as `react`, is not read because another one needs
+    it, only when it is named.
+  - With `entries` or `package_entries` alone, all packages the entries reach are read. A list
+    then reads fewer: what is not named is outside code again.
+  - A package several others link to, as pnpm installs them, is read once, under the path it
+    really has. A package of the workspace is read under its link in `node_modules`. One that
+    is installed outside of the repository, as from a global store of pnpm, is not read:
+    polint reads no file outside.
+  - A named package that was not read, because nothing imports it, it is not installed, one of
+    its files cannot be read, or its analysis went over the budget, gets one `polint/scope`
+    line with the reason. The check goes on without it.
+
+  Some packages take minutes and several gigabytes, so name one at a time. What flows do
+  with it stands in [Data-Flow Facts](facts/data-flow.md#packages).
 - **Loose files directly under `node_modules/`.** When `package_graphs = true`,
   a loose file placed directly under `node_modules/` (outside any package
   directory) belongs to no package and has no package graph; it is omitted
@@ -319,7 +343,8 @@ loader = "node"
   `CallGraph<'_>` perform no package-graph lookup, compression, or stitch and do
   not create the store directory. The same holds for a check with a rule that asks for
   flows (`DataFlow<'_>`) where a selected file imports React, React Router or
-  `@oaiz/sdk`: it analyses the selected files as one program.
+  `@oaiz/sdk`: it analyses the selected files as one program. With a list of packages both
+  rules use the stored graphs.
 - **Closed package trust boundary.** Per-package graph builds never read
   `.polint.toml`, `.polint/models`, `.polint/extensions`, or start language
   sidecars inside dependency packages. Consumer-level config and repo-local
