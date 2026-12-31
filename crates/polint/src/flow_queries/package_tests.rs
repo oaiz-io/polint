@@ -495,7 +495,7 @@ fn the_reason_a_named_package_is_not_read_is_right() {
         (
             config("\"**/node_modules/**\""),
             entry("./gone.js"),
-            "not installed, or has no entry",
+            "no file of it could be read",
         ),
         (
             config("\"**/node_modules/**\""),
@@ -519,6 +519,10 @@ fn the_reason_a_named_package_is_not_read_is_right() {
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].contains(reason), "{reason}: {said:?}");
     }
+    let config = list("\"a\"");
+    let (_, said) = read(&[(".polint.toml", &config), ("app.ts", app)], FLOWS);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("it is not installed"), "{said:?}");
 }
 
 /// A link to a folder outside of the repository, and one to a folder of another name.
