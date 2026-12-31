@@ -35,6 +35,11 @@ pub(crate) struct App {
 pub(crate) struct Factory {
     /// The calls that give the object, and the name its methods go by.
     pub(crate) names: Vec<String>,
+    /// The types of the object. A value with one of them written for it goes by the same
+    /// name, but a type is only what the program claims. So a row with types has a name
+    /// of its own, and says nothing of an object that is seen to be made.
+    #[serde(default)]
+    pub(crate) types: Vec<String>,
     pub(crate) result: String,
     /// Without any the result is a function itself.
     pub(crate) methods: Vec<String>,
@@ -159,6 +164,23 @@ pub(crate) fn names_calls_for_flows<'a>(mut modules: impl Iterator<Item = &'a st
     modules.any(|module| named.contains(module))
 }
 
+/// The name the methods of a library's object go by, from the type written for it.
+pub(crate) fn object_of_type(name: &str) -> Option<&'static str> {
+    let app = embedded()?.app.as_ref()?;
+    let mut rows = app.factories.iter();
+    let row = rows.find(|row| row.types.iter().any(|ty| ty == name))?;
+    Some(&row.result)
+}
+
+/// The row of the object a method is of: `sdk#client.from` is one of `sdk#client`.
+pub(crate) fn object_of_method(name: &str) -> Option<&'static Factory> {
+    let app = embedded()?.app.as_ref()?;
+    app.factories.iter().find(|row| {
+        let method = name.strip_prefix(&row.result);
+        method.is_some_and(|method| method.starts_with('.'))
+    })
+}
+
 fn valid_value(value: &str, calls: usize) -> bool {
     let mut parts = value.split('.');
     let root = parts.next().unwrap_or_default();
@@ -205,7 +227,10 @@ fn parse(source: &str) -> Result<Platform, String> {
             || app.globals.iter().any(String::is_empty)
             || app.factories.iter().any(|f| {
                 f.names.is_empty()
-                    || f.names.iter().any(|name| !name.contains('#'))
+                    || f.names
+                        .iter()
+                        .chain(&f.types)
+                        .any(|name| !name.contains('#'))
                     || !f.result.contains('#')
                     || f.methods.iter().any(String::is_empty)
             })

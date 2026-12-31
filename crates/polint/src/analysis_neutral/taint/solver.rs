@@ -2746,7 +2746,9 @@ impl<'p> Solver<'p> {
             });
             let outside = is_external(callees) || function.unsure.open.contains(stmt);
             let matched = self.matches.get(&(id, *stmt));
-            let passes = matched.is_some_and(|matched| !matched.propagators.is_empty());
+            // What a model says of a type is not certain of the object.
+            let claimed = shape.by_name && shape.by_model;
+            let passes = !claimed && matched.is_some_and(|matched| !matched.propagators.is_empty());
             let text = |arg: &Operand| {
                 arg.slot()
                     .is_none_or(|slot| function.unsure.text.contains(&slot))

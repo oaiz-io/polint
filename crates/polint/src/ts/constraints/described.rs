@@ -1717,6 +1717,13 @@ impl<'a> Solve<'a> {
                 self.boundary
                     .push((node, Boundary::Global(format!("platform#{name}").into())));
             }
+            if self.flow_names {
+                for (var, property, ty) in &flows.typed {
+                    let node = self.var(file, *var);
+                    let value = Boundary::typed(property.as_deref(), ty);
+                    self.boundary.extend(value.map(|value| (node, value)));
+                }
+            }
             for (index, call) in flows.calls.iter().enumerate() {
                 written.insert(call.result);
                 read.insert(call.callee);

@@ -8581,3 +8581,133 @@ pub(crate) fn boundary(
         "Calls reach query must exclude passive useCallback and include real consumer: {reach_msgs:?}"
     );
 }
+
+/// The rule of the documentation: it reports an address that can lead anywhere, and
+/// none that a filter of a query or a fixed beginning keeps on the site.
+#[test]
+fn an_app_can_ask_where_the_address_of_its_page_decides_where_a_link_goes() {
+    let documentation = include_str!("../../../../docs/facts/data-flow.md");
+    let (_, rule) = documentation
+        .split_once("decides where a link or a navigation goes:\n\n```rust\n")
+        .unwrap();
+    let (rule, _) = rule.split_once("```\n").unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    write_file(
+        &root.join(".polint.toml"),
+        r#"
+[workspace]
+include = ["src/**"]
+[rules]
+paths = [".polint/rules"]
+[[rules.config]]
+id = "local/page-address"
+address_helpers = ["noteHref"]
+"#,
+    );
+    let app = r##"import { createContext, useContext } from "react";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import type { OaizClient } from "@oaiz/sdk";
+
+type Shared = { client: OaizClient };
+type Filter = { op: "eq" | "gt"; column: string; value: string };
+const Context = createContext<Shared | null>(null);
+
+function useShared(): Shared {
+  const shared = useContext(Context);
+  if (shared === null) throw new Error("no client");
+  return shared;
+}
+
+function narrow(request: any, filters: Filter[]) {
+  let narrowed = request;
+  for (const filter of filters) narrowed = narrowed[filter.op](filter.column, filter.value);
+  return narrowed;
+}
+
+const noteHref = (id: string) => "/notes/" + id;
+
+export function Note() {
+  const { id } = useParams();
+  const { client } = useShared();
+  const read = async () => {
+    const filters: Filter[] = [{ op: "eq", column: "id", value: id! }];
+    const { data } = await narrow(client.from("notes").select("site"), filters).limit(1);
+    window.location.assign(data[0].site);
+  };
+  return <p onClick={read}>
+    <Link to={noteHref(id!)}>Note</Link>
+    <a href={`/notes/${id}/parts`} title="x">Parts</a>
+    <a href={URL.createObjectURL(new Blob([id!]))}>File</a>
+  </p>;
+}
+
+export function SignedIn() {
+  const [params] = useSearchParams();
+  const navigate = useNavigate();
+  const next = params.get("next") ?? "/";
+  return <button onClick={() => navigate(next)}>Go on</button>;
+}
+
+export function clean(later: URL | null) {
+  const address = new URL((later ?? window.location).href);
+  window.history.replaceState(null, "", address);
+  window.open(address);
+}
+
+const part = () => window.location.hash.slice(1);
+
+export function hidden(path: string) {
+  document.querySelector<HTMLAnchorElement>("#back")!.href = part();
+  window.open("/home" === path ? part() : "/");
+  window.open("/start".replace("/start", part()));
+  window.open(`/start`.replace("/start", part()));
+  window.open(`/${part()}`);
+  (document as any).querySelector(`#row-${path}`).href = part();
+  window.open(`/wait`)!.location.href = part();
+  location.href = `/start`
+    .replace("/start", part());
+  const here = window.location;
+  here.href = part();
+}
+"##;
+    write_file(&root.join("src/main.tsx"), app);
+    write_phase41_rule_pack(
+        root,
+        "mod rule;\nfn main() -> std::process::ExitCode {\n    \
+         polint::runner::run_cli(vec![rule::page_address()])\n}\n",
+        rule,
+    );
+    let json = stdout_json(
+        polint_cmd()
+            .current_dir(root)
+            .args(["check", "--format", "json", "--fail-on", "none"])
+            .assert()
+            .success(),
+    );
+    let mut lines: Vec<_> = diagnostics_for_rule(&json, "local/page-address")
+        .iter()
+        .map(|found| {
+            let line = found["range"]["start_line"].as_u64().unwrap() as usize;
+            app.lines().nth(line - 1).unwrap().trim()
+        })
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "(document as any).querySelector(`#row-${path}`).href = part();",
+            r#"<a href={`/notes/${id}/parts`} title="x">Parts</a>"#,
+            r##"document.querySelector<HTMLAnchorElement>("#back")!.href = part();"##,
+            "here.href = part();",
+            "location.href = `/start`",
+            "return <button onClick={() => navigate(next)}>Go on</button>;",
+            r#"window.open("/home" === path ? part() : "/");"#,
+            r#"window.open("/start".replace("/start", part()));"#,
+            "window.open(`/${part()}`);",
+            r#"window.open(`/start`.replace("/start", part()));"#,
+            "window.open(`/wait`)!.location.href = part();",
+            "window.open(address);"
+        ]
+    );
+}

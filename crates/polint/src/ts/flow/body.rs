@@ -53,6 +53,16 @@ const STATE: &str = "$state";
 /// The globals that are the window, whose members are the page's own.
 const WINDOW: &[&str] = &["window", "self", "globalThis", "document"];
 
+/// The parts of a location that hold what whoever makes a link to the page chooses.
+const ADDRESS: &[&str] = &["href", "search", "hash", "pathname"];
+
+/// Before the name of such a part: the property the source is in. A program cannot write
+/// it, so what it writes to the part itself is seen to be new.
+const GIVEN_PART: &str = "$given.";
+
+/// The methods that go to a page, which take nothing of the address the page had.
+const GOES: &[&str] = &["assign", "replace", "reload"];
+
 /// Methods that move the elements of the array they are called on.
 const MOVES_ELEMENTS: &[&str] = &[
     "sort",
@@ -112,6 +122,9 @@ struct File<'a, 'db> {
     /// The variables that hold the function a `useState` gives and nothing else, each
     /// with that call.
     setters: HashMap<(usize, &'a str), CallSiteId>,
+    /// The variables that hold the window or its location and nothing else, each with
+    /// the global and what is read from it.
+    pages: HashMap<(usize, &'a str), (String, Vec<PlaceProjection>)>,
     /// Each call's callee and arguments.
     calls: HashMap<CallSiteId, (&'a MirValue, &'a [PlaceId])>,
     /// Global names the file assigns, which then may not be the platform's.
@@ -221,6 +234,7 @@ impl<'a, 'db> File<'a, 'db> {
             imports: HashMap::new(),
             required: HashMap::new(),
             setters: HashMap::new(),
+            pages: HashMap::new(),
             calls: HashMap::new(),
             replaced: HashSet::new(),
             parameters: vec![BTreeMap::new(); bodies.len()],
@@ -260,8 +274,25 @@ impl<'a, 'db> File<'a, 'db> {
         }
         file.declare(bodies);
         file.capture(lowering);
-        file.setters = file.state_setters();
-        file
+        let values = file.only_values();
+        file.setters = file.state_setters(&values);
+        // One of them can get its value from another.
+        loop {
+            let known = file.pages.len();
+            for (variable, value) in &values {
+                if let MirValue::Place(value) = value
+                    && !file.pages.contains_key(variable)
+                    && let Some((global, path)) = file.page_of(variable.0, file.places[value])
+                    && path.len() <= usize::from(global != "location")
+                    && (path.is_empty() || is_location_path(&path))
+                {
+                    file.pages.insert(*variable, (global, path));
+                }
+            }
+            if file.pages.len() == known {
+                return file;
+            }
+        }
     }
 
     fn declare(&mut self, bodies: &[MirBody]) {
@@ -382,10 +413,9 @@ impl<'a, 'db> File<'a, 'db> {
         self.shared = shared;
     }
 
-    /// The variables of `const [value, set] = useState()` that hold `set`.
-    fn state_setters(&self) -> HashMap<(usize, &'a str), CallSiteId> {
-        let mut written: HashMap<(usize, &'a str), Option<CallSiteId>> = HashMap::new();
-        let second = format!("{YIELDED}1");
+    /// The variables of a body that get one value and no other, with that value.
+    fn only_values(&self) -> HashMap<(usize, &'a str), &'a MirValue> {
+        let mut written: HashMap<(usize, &'a str), Option<&'a MirValue>> = HashMap::new();
         for operation in &self.mir.output.operations {
             let (MirOperationKind::Assign { place, value, .. }
             | MirOperationKind::Bind { place, value }
@@ -397,27 +427,94 @@ impl<'a, 'db> File<'a, 'db> {
             let Some((_, name)) = declared_name(&place.root) else {
                 continue;
             };
-            if !place.projections.is_empty() {
-                continue;
+            if place.projections.is_empty() {
+                // A parameter has the value of its call too.
+                let given = matches!(place.root, PlaceRoot::Parameter { .. });
+                written
+                    .entry((operation.body.0 as usize, name))
+                    .and_modify(|only| *only = None)
+                    .or_insert(Some(value).filter(|_| !given));
             }
-            let body = operation.body.0 as usize;
-            let state = match value {
-                MirValue::Place(value) => {
-                    let value = self.places[value];
-                    let gives = matches!(value.projections.as_slice(),
-                        [PlaceProjection::IndexUnknown { evidence }] if *evidence == second);
-                    self.state_call(body, &value.root).filter(|_| gives)
-                }
-                _ => None,
-            };
-            let first = !written.contains_key(&(body, name));
-            written.insert((body, name), state.filter(|_| first));
         }
         let only = written
             .into_iter()
-            .filter_map(|(at, state)| Some((at, state?)));
+            .filter_map(|(at, value)| Some((at, value?)));
         only.filter(|((body, name), _)| !self.shared.contains(&(*body, name.to_string())))
             .collect()
+    }
+
+    /// The variables of `const [value, set] = useState()` that hold `set`.
+    fn state_setters(
+        &self,
+        values: &HashMap<(usize, &'a str), &'a MirValue>,
+    ) -> HashMap<(usize, &'a str), CallSiteId> {
+        let second = format!("{YIELDED}1");
+        let setter = |(variable, value): (&(usize, &'a str), &&'a MirValue)| {
+            let MirValue::Place(value) = value else {
+                return None;
+            };
+            let value = self.places[value];
+            let gives = matches!(value.projections.as_slice(),
+                [PlaceProjection::IndexUnknown { evidence }] if *evidence == second);
+            let state = self.state_call(variable.0, &value.root).filter(|_| gives)?;
+            Some((*variable, state))
+        };
+        values.iter().filter_map(setter).collect()
+    }
+
+    /// The variable a root is, by the body that declares it.
+    fn variable<'n>(&self, body: usize, root: &'n PlaceRoot) -> Option<(usize, &'n str)> {
+        match root {
+            PlaceRoot::Unknown { evidence: name } | PlaceRoot::Global { name, .. } => {
+                match self.binding(body, name) {
+                    Binding::Declared(owner) => Some((owner, name)),
+                    _ => None,
+                }
+            }
+            _ => declared_name(root).map(|(_, name)| (body, name)),
+        }
+    }
+
+    /// The window or a part of it by the names of the global, also behind a variable
+    /// that holds nothing else, and with `["location"]` for `.location`.
+    fn page_of(&self, body: usize, place: &PlaceFact) -> Option<(String, Vec<PlaceProjection>)> {
+        let (global, mut path) = match self.variable(body, &place.root) {
+            Some(variable) => self.pages.get(&variable)?.clone(),
+            None => match &place.root {
+                PlaceRoot::Unknown { evidence: name } | PlaceRoot::Global { name, .. }
+                    if name == "location" || WINDOW.contains(&name.as_str()) =>
+                {
+                    (name.clone(), Vec::new())
+                }
+                _ => return None,
+            },
+        };
+        if !matches!(self.binding(body, &global), Binding::Global) {
+            return None;
+        }
+        path.extend(place.projections.iter().cloned());
+        let parts = 1 + usize::from(global != "location");
+        for part in path.iter_mut().take(parts) {
+            if let PlaceProjection::IndexKnown(name) = part
+                && name.parse::<u32>().is_err()
+            {
+                *part = PlaceProjection::Property(std::mem::take(name));
+            }
+        }
+        Some((global, path))
+    }
+
+    /// A place that is the location of the page or a part of it, by those names. What is
+    /// read from a variable that holds the location comes with the variable.
+    fn page_place(&self, body: usize, place: &PlaceFact, read: bool) -> Option<PlaceFact> {
+        let (global, projections) = self.page_of(body, place)?;
+        let held = projections.len() - place.projections.len();
+        let location = global == "location" || is_location_path(&projections);
+        (location && !(read && (held > 0 || global == "location"))).then(|| PlaceFact {
+            root: PlaceRoot::Unknown { evidence: global },
+            projections,
+            ..place.clone()
+        })
     }
 
     /// The call of `useState` that gives a place.
@@ -753,6 +850,11 @@ fn is_process_value_method(name: &str) -> bool {
     member.is_some_and(|member| member.starts_with("argv.") || member.starts_with("env."))
 }
 
+/// Whether what is read from the window is its location or a part of it.
+fn is_location_path(path: &[PlaceProjection]) -> bool {
+    matches!(path.first(), Some(PlaceProjection::Property(name)) if name == "location")
+}
+
 fn declared_name(root: &PlaceRoot) -> Option<(crate::internal_core::FunctionId, &str)> {
     match root {
         PlaceRoot::Local { function, name } | PlaceRoot::ScopedLocal { function, name, .. } => {
@@ -874,6 +976,8 @@ struct Targets {
     open: bool,
     /// It only says that it did not resolve every function.
     unresolved: bool,
+    /// The callees are methods of an object only a written type says something of.
+    typed: bool,
 }
 
 /// One body being translated.
@@ -1020,12 +1124,13 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 continue;
             }
             this.block = block;
-            this.unlikely = !this.blocks.certain[block];
             for (at, operation) in steps.iter().enumerate() {
+                this.unlikely = !this.blocks.certain[block];
                 this.operation = at + 1;
                 this.pos = position(&operation.span);
                 this.translate(operation, slots.get(&operation.id).copied());
             }
+            this.unlikely = !this.blocks.certain[block];
             this.operation = usize::MAX;
             match terminators[block].1 {
                 MirTerminatorKind::Throw {
@@ -1558,6 +1663,15 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         Operand::Slot(value)
     }
 
+    /// The location of the page. That a model names it as a source says nothing of what
+    /// is written to it, by whatever name: that leaves the program.
+    fn location(&mut self) -> Operand {
+        let location = self.foreign("global#location".to_string());
+        let page = Callee::External("window.location[...]=".to_string());
+        self.call(location.slot(), vec![page], Algorithm::Static, Vec::new());
+        location
+    }
+
     /// What a place's root holds at the current operation.
     fn root(&mut self, root: &PlaceRoot) -> Operand {
         let file = self.file;
@@ -1600,6 +1714,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 self.load(Operand::Slot(cell), Step::Deref)
             }
             Binding::Global if matches!(name.as_str(), "undefined" | "NaN" | "Infinity") => NOTHING,
+            Binding::Global if name == "location" => self.location(),
             Binding::Global => self.foreign(format!("global#{name}")),
         }
     }
@@ -1701,6 +1816,17 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         } else {
             self.maybe(load)
         };
+        if let PlaceProjection::Property(name) | PlaceProjection::IndexKnown(name) = projection
+            && ADDRESS.contains(&name.as_str())
+        {
+            // The program can have written another value to the part.
+            let step = self.key(&format!("{GIVEN_PART}{name}"));
+            self.maybe(StmtKind::Load {
+                dst,
+                base: object,
+                step,
+            });
+        }
         if matches!(projection, PlaceProjection::IndexUnknown { evidence } if evidence.starts_with(YIELDED))
         {
             self.positions.push((object, dst, self.pos));
@@ -1718,8 +1844,18 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         Operand::Slot(dst)
     }
 
+    /// [`File::page_place`]. A variable can have no value yet, so with one the operation
+    /// is only possible.
+    fn page_place(&mut self, place: &PlaceFact, read: bool) -> Option<PlaceFact> {
+        let named = self.file.page_place(self.at, place, read)?;
+        self.unlikely |= self.file.variable(self.at, &place.root).is_some();
+        Some(named)
+    }
+
     fn read(&mut self, place: PlaceId) -> Operand {
         let place = self.file.places[&place];
+        let named = self.page_place(place, true);
+        let place = named.as_ref().unwrap_or(place);
         self.read_part(place, place.projections.len())
     }
 
@@ -1747,17 +1883,8 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 (!kept).then_some(*call)
             }
             root => {
-                let own = declared_name(root).map(|(_, name)| (self.at, name));
-                let owner = match root {
-                    PlaceRoot::Unknown { evidence: name } | PlaceRoot::Global { name, .. } => {
-                        match self.file.binding(self.at, name) {
-                            Binding::Declared(owner) => Some((owner, name.as_str())),
-                            _ => None,
-                        }
-                    }
-                    _ => own,
-                };
-                owner.and_then(|name| setters.get(&name).copied())
+                let variable = self.file.variable(self.at, root);
+                variable.and_then(|name| setters.get(&name).copied())
             }
         };
         let state = state.map(|call| (self.file.id, call));
@@ -1788,6 +1915,10 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             base = if is(at, "constructor") && at > 0 && is(at - 1, "prototype") {
                 // Which class it is is not followed.
                 self.outside()
+            } else if at == 0 && self.is_location(&place.root, &projections[..1]) {
+                // The window holds the same object as the global of that name. Who else
+                // has the window does not get the address with it.
+                self.location()
             } else {
                 self.part(base, projection)
             };
@@ -1869,6 +2000,11 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
 
     fn write(&mut self, place: PlaceId, slot: Option<Slot>, value: Operand) {
         let place = self.file.places[&place];
+        let named = match place.projections.is_empty() {
+            true => None,
+            false => self.page_place(place, false),
+        };
+        let place = named.as_ref().unwrap_or(place);
         let Some((last, before)) = place.projections.split_last() else {
             self.write_root(&place.root, slot, value);
             return;
@@ -1894,7 +2030,29 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         if let PlaceProjection::Property(name) | PlaceProjection::IndexKnown(name) = last {
             self.bind(value, name);
         }
-        let base = self.read_part(place, before.len());
+        if self.is_location(&place.root, &place.projections) {
+            // It is read from here too.
+            let location = self.cell("global#location".to_string());
+            self.put(Operand::Slot(location), vec![Step::Deref], value);
+        } else {
+            self.write_property(place, last, value);
+        }
+        if let PlaceProjection::Property(name) = last {
+            self.name_written(place, before, name, value);
+        }
+        // Any property can be the one with a name that is not read. A new location is
+        // another page.
+        if let Some(page) = self.page_object(&place.root, before)
+            && (!matches!(last, PlaceProjection::Property(_))
+                || self.is_location(&place.root, &place.projections))
+        {
+            self.open_call(None, &format!("{page}[...]="), vec![NOTHING, value]);
+        }
+    }
+
+    /// Gives the object before the last projection of a place a property.
+    fn write_property(&mut self, place: &PlaceFact, last: &PlaceProjection, value: Operand) {
+        let base = self.read_part(place, place.projections.len() - 1);
         let (step, certain) = self.step(last);
         let field = match step {
             Step::Field(name) => Some(name),
@@ -1919,12 +2077,12 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         } else {
             self.put(base, path, value);
         }
-        if let PlaceProjection::Property(name) = last {
-            self.name_written(place, before, name, value);
-        } else if let Some(page) = self.page_object(&place.root, before) {
-            // Any of its properties can be the one that is written.
-            self.open_call(None, &format!("{page}[...]="), vec![NOTHING, value]);
-        }
+    }
+
+    /// Whether a place is the location of the page, by the name it is written with.
+    fn is_location(&self, root: &PlaceRoot, projections: &[PlaceProjection]) -> bool {
+        let page = self.page_object(root, projections);
+        page.is_some_and(|page| page.ends_with("location"))
     }
 
     /// The window, the document or the location of the page, by the name it is written with.
@@ -2330,6 +2488,8 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
             MirValue::Place(place) => Some(file.places[place]),
             _ => None,
         };
+        let named = place.and_then(|place| self.page_place(place, false));
+        let place = named.as_ref().or(place);
         let external = place.and_then(|place| file.external(self.at, place));
         let mut args = vec![self.receiver(place, external.is_some())];
         let mut spread = None;
@@ -2444,7 +2604,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 || external
                     .as_ref()
                     .is_some_and(|external| !is_process_value_method(&external.name)),
-            by_name: unknown,
+            by_name: unknown || targets.typed,
             guessed,
             translated,
             implied: false,
@@ -2520,6 +2680,14 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
     /// callee is none.
     fn receiver(&mut self, place: Option<&PlaceFact>, external: bool) -> Operand {
         match place {
+            Some(place)
+                if let Some((PlaceProjection::Property(name), before)) =
+                    place.projections.split_last()
+                    && GOES.contains(&name.as_str())
+                    && self.is_location(&place.root, before) =>
+            {
+                NOTHING
+            }
             Some(place) if !place.projections.is_empty() && !external => {
                 self.read_part(place, place.projections.len() - 1)
             }
@@ -2619,6 +2787,7 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 targets.callees.push(callee);
             }
         }
+        let mut typed = Vec::new();
         for call in self
             .lowering
             .library
@@ -2633,11 +2802,20 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
                 continue;
             }
             let callee = Callee::External(name);
-            if !targets.callees.contains(&callee) {
+            if is_typed_method(&callee) {
+                typed.push(callee);
+            } else if !targets.callees.contains(&callee) {
                 targets.callees.push(callee);
             }
         }
         targets.exact &= targets.callees.len() == 1;
+        // A type is what the program claims. It counts where nothing else says what is
+        // called, and never for certain.
+        if targets.callees.is_empty() && !typed.is_empty() {
+            targets.typed = true;
+            targets.callees = typed;
+            targets.exact = false;
+        }
         targets
     }
 
@@ -3027,16 +3205,15 @@ fn is_operation(
 /// Whether a callee is a method of an object a library gives, whose name was found by
 /// following that object.
 fn is_client_method(callee: &Callee) -> bool {
+    matches!(callee, Callee::External(name) if platform::object_of_method(name).is_some())
+}
+
+/// Whether only the type written for an object says that the callee is its method.
+fn is_typed_method(callee: &Callee) -> bool {
     let Callee::External(name) = callee else {
         return false;
     };
-    let app = platform::embedded().and_then(|platform| platform.app.as_ref());
-    app.is_some_and(|app| {
-        app.factories.iter().any(|factory| {
-            let method = name.strip_prefix(&factory.result);
-            method.is_some_and(|method| method.starts_with('.'))
-        })
-    })
+    platform::object_of_method(name).is_some_and(|row| !row.types.is_empty())
 }
 
 /// Whether a platform method's result can be, or hold, a part of an argument.

@@ -440,10 +440,11 @@ Functions and values outside the program are named like this, in `FlowSource`,
 | `import { exec } from "node:child_process"`, `cp.exec` of an imported or required module | `child_process#exec` |
 | A global: `fetch`, `console.log`, `new Function` | `fetch`, `console.log`, `Function` |
 | A value read from a global or a module: `process.argv` | `process.argv`, as if it were a call |
-| A property that is written: `location.href = x` | `location.href=`, with `x` as argument 0. `(?).href=` where the object is not a global or a module. `location[key] = x` is reported as `LeavesProgram` |
+| A property that is written: `location.href = x`, also through a variable that holds only the window or its location | `location.href=`, with `x` as argument 0. `(?).href=` where the object is not a global or a module. `location[key] = x` is reported as `LeavesProgram` |
 | An attribute of a tag: `<a href={x}>` | `jsx#a.href=`, or `(jsx).href=` for any tag |
 | An attribute of a component of a package: `<Link to={x}>` | `react-router-dom#Link.to=` |
 | A method of an object a library gives: a step of a query, a call for files or runs, the function `useState` or `useNavigate` gives | `@oaiz/sdk#query.insert`, `@oaiz/sdk#client.files.get`, `react#state.1`, `react-router#navigate`. The object is followed when a rule asks for flows; the call graph does not name these |
+| The same where only the written type of the object is known: a parameter, a result or a variable of the type `OaizClient`, or an object of a type of the file with such a property | `@oaiz/sdk#OaizFilterBuilder.eq`, and `.[key]` for a method with a computed name |
 | A method of a parameter with a written type, `req: Request` from `express` | `(express#Request).get` |
 | Any other method | `(?).trim` |
 | A function of the program | `src/db.ts#raw`, `src/db.ts#Store.find` |
@@ -527,6 +528,11 @@ no tracked value leaves the program. Test a rule on a flow you know.
   possible flow, whether or not the key names data of the client.
 - A class has the static properties of the class it extends. One the child
   replaces still counts, as a possible flow.
+- What is written to the location of the page by a name that is not followed (a parameter,
+  one of two, a property of an object, a state) is `LeavesProgram`. One form is neither
+  found nor reported: a function that gets the location as a parameter and writes a part of
+  it back to it, `l["href"] = l.hash.slice(1)`. A location that is put into a state opens the
+  answer also where nothing is written to it.
 - `x.prototype.constructor` is a value of unknown origin. `x[key]` is not seen to be
   the class when the key is `"constructor"`, unless the program also reads a
   property by that name.
@@ -631,9 +637,117 @@ pub(crate) fn outside_data_written(ctx: &mut RuleCtx<'_>, flow: DataFlow<'_>) ->
 ```
 
 A sink is reported once, with one source, also when several reach it. A write to
-`(?).href=` is `Heuristic`: any object can have an `href`. A client that a function gets as a
-parameter with a type of the app's own has no name. Name such a call yourself:
-`FlowSink::call_argument("upload", 1)`.
+`(?).href=` is `Heuristic`: any object can have an `href`.
+
+A client that comes from a parameter or a context is known by its written type:
+`OaizClient`, `OaizAppClient`, `OaizQueryBuilder`, `OaizFilterBuilder` or `OaizFilters`,
+imported by name from `@oaiz/sdk`. Such a type only says what a filter does: what
+`.eq("id", id)` gets is not in the rows. It is what the program claims, so what a filter
+gets is also `LeavesProgram`, and the rows have an unknown origin. The type gives no source
+and no sink. Name such a call yourself: `FlowSink::call_argument("upload", 1)`. A type of
+another file of the program is not followed, and a value that can be another object too has
+no name: what goes into its methods can come out of them. A type that is written for
+something else, as in `const next: OaizFilterBuilder = other ?? query` or for a `Proxy`
+around a test double, is believed: what goes into its filters is only `LeavesProgram`.
+
+#### A rule for the address of the page
+
+Whoever makes a link to a page chooses its address. This rule reports where that address
+decides where a link or a navigation goes:
+
+```rust
+use polint::sdk::prelude::*;
+
+/// The names under a key of this rule's table in `.polint.toml`.
+fn names(ctx: &RuleCtx<'_>, key: &str) -> Vec<String> {
+    let list = ctx.options().settings.get(key).and_then(|it| it.as_array());
+    let names = list.into_iter().flatten().filter_map(|it| it.as_str());
+    names.map(String::from).collect()
+}
+
+/// Whether a place writes the page's own history, which takes only an address of this site.
+fn is_history(written: &str) -> bool {
+    let written = written.trim_start_matches("window.");
+    ["history.pushState(", "history.replaceState("].iter().any(|it| written.starts_with(it))
+}
+
+#[polint::rule(id = "local/page-address", description = "The address of the page decides where a link or a navigation goes", severity = "warning")]
+pub(crate) fn page_address(ctx: &mut RuleCtx<'_>, flow: DataFlow<'_>, files: SourceFiles<'_>) -> RuleResult {
+    let mut spec = FlowSpec::new()
+        .source(FlowSource::model("page_url"))
+        .sink(FlowSink::model("link"))
+        .sink(FlowSink::model("navigation"))
+        // The address of a file is never the text in it.
+        .sanitizer("URL.createObjectURL");
+    for helper in names(ctx, "address_helpers") {
+        spec = spec.sanitizer(helper);
+    }
+    for found in &flow.flows(&spec).flows {
+        let file = files.iter().find(|file| Some(file.id) == found.sink.file);
+        let line = file.and_then(|file| file.source.lines().nth(found.sink.line as usize - 1));
+        let written = line.unwrap_or_default().chars();
+        let written: String = written.skip(found.sink.column as usize - 1).collect();
+        if !is_history(&written) {
+            let message = "the address of the page decides where this goes";
+            ctx.report(found.diagnostic(ctx.rule_id(), message));
+        }
+    }
+    Ok(())
+}
+```
+
+Name the functions of the app that put a value behind a fixed path. Without them each of
+their links is a warning:
+
+```toml
+[[rules.config]]
+id = "local/page-address"
+address_helpers = ["noteHref", "searchHref"]
+```
+
+How many warnings that leaves, read one by one:
+
+| | Warnings | Right | Wrong | Unclear |
+|---|---|---|---|---|
+| Five small test apps, the kinds alone | 14 | 10 | 4 | 0 |
+| The same, this rule without a helper named | 3 | 0 | 3 | 0 |
+| One large test app, the kinds alone | 200 | 166 | 33 | 1 |
+| The same, this rule with one helper named | 112 | 97 | 14 | 1 |
+| The same, this rule with 20 helpers named | 88 | 78 | 9 | 1 |
+| One more small test app, not read before the end, the kinds alone | 5 | 2 | 3 | 0 |
+| The same, this rule without a helper named | 2 | 0 | 2 | 0 |
+
+The other apps were used while this was built, so the last one is the fairer score: it
+exports the function that adds filters to a query, so its filters are not known (see the
+point about that below), and an app like that gains nothing from the known filters.
+
+In none of them could the address choose another site: it chose a path or a parameter. 8
+of the 88 are return addresses, which only a check keeps on the site.
+
+- Only name a function that always begins with a fixed path. One that gives a whole
+  address on (`next ?? "/"`) hides what the rule looks for.
+- A warning says that the address decides where this goes, not that it is dangerous. A
+  check in between (`isOwnPath(next)`) is not seen, so a return address that is checked is
+  reported too. That is a place to read.
+- Writes to `history` are left out: the page can only write an address of its own site
+  there, and most write its own address back. To see them, take `is_history` out.
+- Every other place is reported, also a link that is built in place, as in
+  ``to={`/notes/${id}`}``: put it into a named helper, or accept the warning.
+- Only the site is read from a location that went through a state, a ref, a prop or a field
+  (`at.host`): that can be reported too, because the parts are not told apart there.
+- A function that adds filters to a query and is exported (`export function narrow(query:
+  any)`) can get any object from code outside the program, so what it is given still counts
+  as part of the rows.
+- What [React](#react) and [the limits](#limits-in-typescript-and-javascript) leave out is
+  not seen, and `flows` says where in `unknowns`.
+- A function of a package without a model can give back what it gets, so the answer to
+  `useNote(id)` counts as made of `id`. For a module that only asks a server, say so in
+  `.polint/models/*.toml`. It then also hides the module's functions that build an address:
+
+  ```toml
+  [[ts_flow_opaque]]
+  packages = ["@example/api/hooks"]
+  ```
 
 ### Setup
 
@@ -711,7 +825,7 @@ For a page and for `@oaiz/sdk` they are:
 
 | Kind | |
 |---|---|
-| source `page_url` | `location.search`, `.hash`, `.href` and `.pathname`, `document.URL`, `document.referrer`, and `useSearchParams`, `useParams`, and `pathname`, `search` and `hash` of `useLocation` of React Router |
+| source `page_url` | `location.search`, `.hash`, `.href` and `.pathname`, also of a location that is one of two (`(next ?? window.location).href`), or that a variable, a parameter or a module holds, `document.URL`, `document.referrer`, and `useSearchParams`, `useParams`, and `pathname`, `search` and `hash` of `useLocation` of React Router |
 | source `form_input` | `target`, `currentTarget`, `dataTransfer` and `clipboardData` of the event of a handler, and a `FormData` parameter |
 | source `oaiz_read` | rows (`select`), and what `rpc`, `auth.getUser`, `listUsers`, a bucket, a run, a tool, a model or a conversation gives |
 | sink `link` | `href` of `<a>`, `to` of `Link` and `NavLink`, and a written `href` |

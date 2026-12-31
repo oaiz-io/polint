@@ -661,7 +661,9 @@ fn every_built_in_function_keeps_or_drops_the_value_as_its_model_says() {
     let mut keeps = Vec::new();
     let mut add =
         |target: &crate::analysis_neutral::taint::models::Target, given: bool, kept: bool| {
-            for name in &target.functions {
+            // A computed name can only be called on an object, as the page programs do.
+            let functions = target.functions.iter();
+            for name in functions.filter(|name| !name.ends_with(".[key]")) {
                 let at = lines.len();
                 let (import, callee) = written(name, at);
                 lines.push(format!(
@@ -734,7 +736,10 @@ fn every_built_in_source_is_recognised() {
                 add("", format!("{name}{call}.x"));
             }
             for field in &source.fields {
-                add("", format!("{name}().{field}"));
+                match field.strip_prefix("$given.") {
+                    Some(field) => add("", format!("{name}.{field}")),
+                    None => add("", format!("{name}().{field}")),
+                }
             }
         }
     }
@@ -1956,5 +1961,137 @@ fn a_source_or_a_sink_that_is_one_of_several_targets_is_only_possible() {
         let files = [("app.ts".to_string(), format!("{head}{text}\n"))];
         let answer = ask(&files, source, FlowSink::model("exec"));
         assert!(summary(&answer).starts_with("conservative"), "{text}");
+    }
+}
+
+/// The site of the page is no part of its address, and still a value with that name.
+#[test]
+fn the_site_of_the_page_is_found_by_its_name() {
+    let text = "export function a() { open(window.location.hostname); }\n";
+    let files = [("app.ts".to_string(), text.to_string())];
+    let sink = || FlowSink::model("navigation");
+    for (source, expected) in [
+        (FlowSource::named(["hostname"]), "exact"),
+        (FlowSource::call_result("window.location.hostname"), "exact"),
+        (FlowSource::model("page_url"), "none, open"),
+    ] {
+        assert_eq!(summary(&ask(&files, source, sink())), expected);
+    }
+}
+
+/// Putting the location back, as a test of a page does, gives the address to no one
+/// who has the window.
+#[test]
+fn the_window_does_not_hand_the_address_on() {
+    let files = [
+        (
+            "a.ts",
+            "export function a(fake: any) { const kept = window.location; \
+             (window as any).location = { ...kept, replace: fake }; \
+             (window as any).location = kept; }\n",
+        ),
+        (
+            "b.ts",
+            "export class Browser { get native() { return window as any; } } \
+             export function b(from: Browser) { open(from.native.name); }\n",
+        ),
+    ];
+    let files = files.map(|(path, text)| (path.to_string(), text.to_string()));
+    let sink = FlowSink::model("navigation");
+    let answer = ask(&files, FlowSource::model("page_url"), sink);
+    let at: Vec<_> = answer
+        .flows
+        .iter()
+        .map(|it| it.sink.path.as_str())
+        .collect();
+    assert_eq!(at, ["a.ts", "a.ts"]);
+    assert!(!answer.is_complete());
+}
+
+/// One source and one sink, and nothing beside them that leaves the answer open.
+#[test]
+fn a_value_written_to_the_location_by_any_name_is_found_or_the_answer_is_open() {
+    let ask = |text: &str, source: FlowSource| {
+        let files = [("app.tsx".to_string(), format!("{text}\n"))];
+        summary(&ask(&files, source, FlowSink::model("navigation")))
+    };
+    let x = "const x = () => location.search.slice(1); ";
+    let found = [
+        "export function a() { const l = window.location; l.href = x(); }",
+        "export function a() { const l = window.location; l[\"href\"] = x(); }",
+        "export function a() { const l = document.location; l.href = x(); }",
+        "export function a() { const l = location; l.assign(x()); }",
+        "export function a() { const { location } = window; location.href = x(); }",
+        "const l = window.location; export function a() { l.href = x(); }",
+        "export function a() { const w = window; const l = w.location; l.href = x(); }",
+        "export function a() { window[\"location\"].href = x(); }",
+        "export function a() { window[\"location\"][\"href\"] = x(); }",
+        "export function a() { const w = window; w.location.hash = x(); open(window.location.hash); }",
+        "export function a() { const w = window; window.location.hash = x(); open(w.location.hash); }",
+        "export function a() { window[\"location\"].hash = x(); open(window.location.hash); }",
+        "export function a() { window.location.hash = x(); open(window[\"location\"].hash); }",
+    ];
+    for text in found {
+        let answer = ask(&format!("{x}{text}"), FlowSource::call_result("x"));
+        assert!(!answer.starts_with("none"), "{text}: {answer}");
+    }
+    // The value is made where it is written, and given to who writes it.
+    let open = [
+        "export function a(k: string) { const l: any = window.location; l[k] = x(); }",
+        "export function a() { const l = window.location; l.search = x(); }",
+        "export function a() { const { location } = window; location.search = x(); }",
+        "const l = document.location; export function a() { l.pathname = x(); }",
+        "export function a() { const l: any = window.location; for (const k of [\"hash\", \"search\"]) l[k] = x(); }",
+        "export function a(own: any) { let l = window.location; if (own) l = own; l.search = x(); }",
+        "function set(l: Location, v: string) { l.search = v; } export function a() { set(window.location, x()); }",
+        "function set(l: Location, v: string) { l.href = v; } export function a() { set(window.location, x()); }",
+        "function set(l: any) { l.search = x(); } export function a() { set(window.location); }",
+        "function set(l: any) { l[\"href\"] = x(); } export function a() { set(window.location); }",
+        "function set(l: any, k: string) { l[k] = x(); } export function a() { set(window.location, \"href\"); }",
+        "function set(l: any = window.location) { l.hash = x(); } export function a() { set(); }",
+        "const l: any = typeof window !== \"undefined\" ? window.location : null; export function a() { l.search = x(); }",
+        "export function a(up: boolean) { const l = up ? window.location : document.location; l.search = x(); }",
+        "let l: any; function start() { l = window.location; } export function a() { start(); l.search = x(); }",
+        "const at = () => window.location; export function a() { at().search = x(); }",
+        "const at = { l: window.location }; export function a() { at.l.search = x(); }",
+        "export function a() { const [l] = useState(window.location); l.search = x(); }",
+    ];
+    let import = "import { useState } from \"react\"; ";
+    let inputs = "const x = () => process.argv[2]; ";
+    for text in open {
+        for (x, source) in [
+            (x, FlowSource::call_result("x")),
+            (x, FlowSource::model("page_url")),
+            (inputs, FlowSource::model("process_input")),
+        ] {
+            let answer = ask(&format!("{import}{x}{text}"), source);
+            assert!(answer.ends_with(", open"), "{text}: {answer}");
+        }
+    }
+    // Which of its values a variable has is not certain, so neither is the flow.
+    let possible = [
+        "export function a(on: boolean) { let l: any; if (on) l = window.location; l.href = x(); }",
+        "export function a(on: boolean) { if (on) { var l: any = window.location; } l.href = x(); }",
+        "export function a(rows: any[]) { let l: any; for (const r of rows) { if (l) l.href = x(); l = window.location; } }",
+        "export function a(code: string) { const l = window.location; eval(code); l.href = x(); }",
+    ];
+    for text in possible {
+        let answer = ask(&format!("{x}{text}"), FlowSource::call_result("x"));
+        assert_eq!(answer, "conservative, open", "{text}");
+    }
+    let complete = [
+        ("const l = window.location; open(l.hash);", "conservative"),
+        (
+            "window.location.reload(); const l = location; l.assign(\"/\");",
+            "none",
+        ),
+    ];
+    for (text, expected) in complete {
+        let text = format!("export function a() {{ {text} }}");
+        assert_eq!(
+            ask(&text, FlowSource::model("page_url")),
+            expected,
+            "{text}"
+        );
     }
 }

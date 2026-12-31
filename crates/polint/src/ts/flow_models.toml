@@ -68,6 +68,14 @@ functions = [
     "window.document.URL", "window.document.referrer",
 ]
 
+# The location as an object, which can have another name or be one of two:
+# `(next ?? window.location).href`. `$given.href` is what `href` holds before the program
+# writes to it.
+[[source]]
+kind = "page_url"
+functions = ["location", "window.location", "document.location"]
+fields = ["$given.href", "$given.search", "$given.hash", "$given.pathname"]
+
 # With a router that keeps its pages in memory this is not the address of the page.
 
 [[source]]
@@ -433,6 +441,15 @@ functions = [
     "@oaiz/sdk#query.is", "@oaiz/sdk#query.not", "@oaiz/sdk#query.or",
     "@oaiz/sdk#query.order", "@oaiz/sdk#query.limit", "@oaiz/sdk#query.range",
     "@oaiz/sdk#query.single",
+    "@oaiz/sdk#OaizFilterBuilder.eq", "@oaiz/sdk#OaizFilterBuilder.neq",
+    "@oaiz/sdk#OaizFilterBuilder.gt", "@oaiz/sdk#OaizFilterBuilder.gte",
+    "@oaiz/sdk#OaizFilterBuilder.lt", "@oaiz/sdk#OaizFilterBuilder.lte",
+    "@oaiz/sdk#OaizFilterBuilder.like", "@oaiz/sdk#OaizFilterBuilder.ilike",
+    "@oaiz/sdk#OaizFilterBuilder.in", "@oaiz/sdk#OaizFilterBuilder.is",
+    "@oaiz/sdk#OaizFilterBuilder.not", "@oaiz/sdk#OaizFilterBuilder.or",
+    "@oaiz/sdk#OaizFilterBuilder.order", "@oaiz/sdk#OaizFilterBuilder.limit",
+    "@oaiz/sdk#OaizFilterBuilder.range", "@oaiz/sdk#OaizFilterBuilder.single",
+    "@oaiz/sdk#OaizFilterBuilder.[key]",
 ]
 from = "receiver"
 to = "result"
