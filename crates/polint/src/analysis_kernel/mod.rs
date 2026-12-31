@@ -1442,8 +1442,6 @@ impl AnalysisKernel {
                 )?;
             let named = selection_config.packages.as_ref();
             let use_package_graphs = selection_config.package_graphs
-                // Without a graph of the app itself there is nothing to join.
-                && !left_out.contains_key(".")
                 && (wants_call_graph
                     || (named.is_some() && active_demand.contains(&FactDemand::DataFlow)))
                 && !capture_ts_package_flows;
@@ -1573,6 +1571,8 @@ impl AnalysisKernel {
         let effective_ts_resolver_config = ts_resolver_config;
         #[cfg(not(feature = "lang-typescript"))]
         let use_package_graphs = false;
+        #[cfg(not(feature = "lang-typescript"))]
+        let _ = left_out;
         let _ = (wants_call_graph, use_package_graphs);
 
         let eligible_changed_only_changeset = changed_only_changeset.filter(|_| {
@@ -1726,6 +1726,10 @@ impl AnalysisKernel {
             None
         };
         #[cfg(feature = "lang-typescript")]
+        // Where only the app's own graph is missing, the same files are analyzed as one
+        // program, with the same answers.
+        unbuilt.remove(".");
+        #[cfg(feature = "lang-typescript")]
         if names_packages && !unbuilt.is_empty() {
             left_out.append(&mut unbuilt);
             return Ok(None);
@@ -1764,17 +1768,6 @@ impl AnalysisKernel {
         }
         let mut diagnostics = load_diagnostics;
         diagnostics.extend(selection_diagnostics);
-        diagnostics.extend(left_out.get(".").map(|why| {
-            Diagnostic::info(
-                SCOPE_RULE_ID.to_string(),
-                "<workspace>",
-                crate::diagnostics::TextRange::point(1, 1),
-                format!(
-                    "No package was analyzed for `[languages.ts] package_graphs`: the app itself \
-                     cannot be joined with one: {why}."
-                ),
-            )
-        }));
         diagnostics.extend(scope_diagnostics);
         debug_assert_eq!(
             scheduled_order(),

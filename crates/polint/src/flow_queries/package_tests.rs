@@ -610,8 +610,9 @@ run((v) => saveA(v), readA()); dear((v) => saveB(v), readB());",
         (&[dear][..], 2, &["`dear`"][..]),
         (&[part][..], 3, &["`part`"][..]),
         (&[dear, part][..], 2, &["`dear`", "`part`"][..]),
-        // The app's own graph: no package can be joined to it.
-        (&["."][..], 1, &["the app itself"][..]),
+        // The app's own graph: the same files are analysed as one program.
+        (&["."][..], 4, &[][..]),
+        (&[".", dear][..], 2, &["`dear`"][..]),
     ] {
         let root = tempfile::tempdir().expect("a directory");
         write(root.path(), &files);
@@ -628,10 +629,38 @@ run((v) => saveA(v), readA()); dear((v) => saveB(v), readB());",
             assert!(diagnostic.message.contains(name), "{}", diagnostic.message);
         }
         let followed = |from, to| !ask(&output.db, from, to).flows.is_empty();
-        assert_eq!(followed("a", "A"), over != ["."], "{over:?}");
-        assert_eq!(followed("b", "B"), over.is_empty(), "{over:?}");
-        assert!(over.is_empty() || !ask(&output.db, "b", "B").is_complete());
+        assert!(followed("a", "A"), "{over:?}");
+        assert_eq!(followed("b", "B"), names.is_empty(), "{over:?}");
+        assert!(names.is_empty() || !ask(&output.db, "b", "B").is_complete());
     }
+}
+
+/// Also with entries in the settings, no package that is not named comes in when the app's
+/// own graph cannot be built.
+#[test]
+fn an_app_without_a_graph_of_its_own_keeps_to_the_list() {
+    let config = format!("{}entries = [\"app.ts\"]\n", list("\"a\""));
+    let root = tempfile::tempdir().expect("a directory");
+    write(
+        root.path(),
+        &[
+            (".polint.toml", &config),
+            (
+                "app.ts",
+                "import { a } from \"a\"; import { b } from \"b\"; a(b);",
+            ),
+            ("node_modules/a/index.js", "export const a = (v) => v;"),
+            ("node_modules/b/index.js", "export const b = 1;"),
+        ],
+    );
+    let expected = (
+        vec!["app.ts".to_string(), "node_modules/a/index.js".to_string()],
+        Vec::<String>::new(),
+    );
+    assert_eq!(read_at(root.path(), FLOWS), expected);
+    let retried =
+        package_graphs::with_small_budget_for_test(&["."], || read_at(root.path(), FLOWS));
+    assert_eq!(retried, expected);
 }
 
 /// Links into one store, as pnpm makes them, and a link to a package of the workspace.
