@@ -268,3 +268,48 @@ export class Job {
   again() { return this.start(this.state.v); }
   start(v) { this.#dispatch({ v }); const go = () => this.f(v); return go(); }
 }
+=== an object that an object of the package gives | a>A b>B | a>A b>B
+import { connect } from "p";
+connect((v) => saveA(v)).child().send(readA());
+connect((v) => saveB(v)).child().send(readB());
+--- p
+export function connect(f) { return { child() { return { send(v) { f(v); } }; } }; }
+=== a method that gives its own object back | a>A b>B | a>A b>B
+import { connect } from "p";
+connect((v) => saveA(v)).child().child().send(readA());
+connect((v) => saveB(v)).child().child().send(readB());
+--- p
+class Channel {
+  constructor(f) { this.f = f; }
+  child() { return this; }
+  send(v) { this.f(v); }
+}
+export function connect(f) { return new Channel(f); }
+=== a function that a method gives for later | a>A b>B | a>A b>B
+import { connect } from "p";
+const one = connect((v) => saveA(v));
+const two = connect((v) => saveB(v));
+const first = one.wrap();
+const second = two.wrap();
+first(readA());
+second(readB());
+--- p
+export function connect(f) { return { wrap() { return (v) => f(v); } }; }
+=== a chain with a callback at each call | a>A b>B | a>A b>B
+import { connect } from "p";
+connect((v) => saveA(v)).map((v) => v).send(readA());
+connect((v) => saveB(v)).map((v) => v).send(readB());
+--- p
+export function connect(f) { return { map(g) { return { send(v) { f(g(v)); } }; } }; }
+=== a function given to an object that an object gave | a>A b>B | a>A b>B
+import { connect } from "p";
+const one = connect().channel();
+const two = connect().channel();
+one.on((v) => saveA(v));
+two.on((v) => saveB(v));
+one.send(readA());
+two.send(readB());
+--- p
+export function connect() {
+  return { channel() { let f; return { on(g) { f = g; }, send(v) { f(v); } }; } };
+}

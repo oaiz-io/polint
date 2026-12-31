@@ -463,10 +463,30 @@ impl<'p> Finder<'p> {
         }
         let own = |at: &usize| !self.inside[entries[*at].0.0 as usize];
 
-        // What is given to an object counts for the call that made it.
+        // An object that an object gave belongs to the call that made the first one, so
+        // what is given to it counts for all calls on the way there.
+        let on_the_way = |at: usize| {
+            let mut found = BTreeSet::new();
+            let mut work = makers[at].clone();
+            while let Some(maker) = work.pop() {
+                if own(&maker) && maker != at && found.insert(maker) {
+                    work.extend(&makers[maker]);
+                }
+            }
+            found
+        };
+        let ways: Vec<BTreeSet<usize>> = (0..entries.len())
+            .map(|at| {
+                if own(&at) {
+                    on_the_way(at)
+                } else {
+                    BTreeSet::new()
+                }
+            })
+            .collect();
         let mut to_object = given.clone();
-        for (at, functions) in given.iter().enumerate().filter(|(at, _)| own(at)) {
-            for maker in makers[at].iter().filter(|it| own(it)) {
+        for (functions, way) in given.iter().zip(&ways) {
+            for maker in way {
                 to_object[*maker].extend(functions);
             }
         }
@@ -474,7 +494,7 @@ impl<'p> Finder<'p> {
         let mut alone = Vec::new();
         for (at, (call, _)) in entries.iter().enumerate().filter(|(at, _)| own(at)) {
             let mut all = to_object[at].clone();
-            for maker in makers[at].iter().filter(|it| own(it)) {
+            for maker in &ways[at] {
                 all.extend(&to_object[*maker]);
             }
             if all.is_empty() {
