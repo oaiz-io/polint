@@ -844,6 +844,116 @@ fn a_named_package_changes_no_answer_about_a_page_that_does_not_use_it() {
     );
 }
 
+/// Which file an import of the app itself leads to is not for the list to decide, and one
+/// build of a package that has several is only one it may load.
+#[test]
+fn a_list_keeps_every_way_an_import_can_go() {
+    let audit = "import { audit } from \"#audit\";\naudit(readA());";
+    let own = "import { audit } from \"client/audit\";\naudit(readA());";
+    let outside = "import { audit } from \"q\";\naudit((v) => saveA(v), readA());";
+    let branches = r#"{"node":"./src/server.js","default":"./src/browser.js"}"#;
+    let client =
+        |maps: &str| format!(r#"{{"name":"client","version":"1.0.0","type":"module"{maps}}}"#);
+    let side = |save: &str| {
+        format!(
+            "import {{ save{save} }} from \"./io\";\nexport function audit(v) {{ save{save}(v); }}\n"
+        )
+    };
+    let q =
+        r#"{"name":"q","type":"module","exports":{"node":"./server.js","default":"./browser.js"}}"#;
+    let call = "export function audit(f, v) { f(v); }\n";
+    for loader in ["", "loader = \"conservative\"\n", "loader = \"node\"\n"] {
+        for (code, maps, package) in [
+            (
+                audit,
+                format!(r##","imports":{{"#audit":{branches}}}"##),
+                false,
+            ),
+            (
+                own,
+                format!(r#","exports":{{"./audit":{branches}}}"#),
+                false,
+            ),
+            (outside, String::new(), true),
+        ] {
+            let answers = ["[\"p\", \"q\"]", "false"].map(|packages| {
+                let root = tempfile::tempdir().expect("a directory");
+                let config = format!("[languages.ts]\npackage_graphs = {packages}\n{loader}");
+                let app =
+                    format!("{HEAD}import {{ connect }} from \"p\";\nconnect((v) => v);\n{code}\n");
+                write(
+                    root.path(),
+                    &[
+                        (".polint.toml", &config),
+                        ("package.json", &client(&maps)),
+                        ("src/io.d.ts", IO),
+                        ("src/app.js", &app),
+                        ("src/server.js", &side("A")),
+                        ("src/browser.js", &side("B")),
+                        ("node_modules/p/index.js", CONNECT),
+                        ("node_modules/q/package.json", q),
+                        ("node_modules/q/server.js", call),
+                        ("node_modules/q/browser.js", call),
+                    ],
+                );
+                let db = run(root.path(), &["dataflow", "call_graph"]).db;
+                let graph: Vec<_> = calls(&db)
+                    .into_iter()
+                    .filter(|it| it.contains("audit"))
+                    .collect();
+                (kept(&ask(&db, "a", "A")), kept(&ask(&db, "a", "B")), graph)
+            });
+            let [with, without] = answers;
+            if package {
+                assert_eq!(with.0.0.len(), 1, "the build that is read: {loader}");
+                let open = loader.contains("node") || !with.0.1;
+                assert!(open, "another build is possible: {loader}");
+                let exact = with.0.0.iter().any(|flow| flow.1 == FlowPrecision::Exact);
+                assert!(!exact, "{loader}");
+                if !loader.contains("node") {
+                    assert!(
+                        !with.2.iter().any(|it| it.contains("Exact")),
+                        "{:?}",
+                        with.2
+                    );
+                }
+            } else {
+                assert_eq!(with, without, "{loader} {code}");
+            }
+        }
+    }
+}
+
+/// Each call of the program with what it reaches and how sure that is.
+fn calls(db: &crate::core::AnalysisDb) -> Vec<String> {
+    let names = |id| {
+        let function = db
+            .functions()
+            .iter()
+            .find(|it| it.id == id)
+            .expect("a function");
+        format!("{}#{}", db.path_for(function.file), function.name)
+    };
+    let sites = db.call_sites();
+    let mut rows: Vec<String> = db
+        .refined_call_edges()
+        .iter()
+        .map(|edge| {
+            let site = sites.iter().find(|it| it.id == edge.site).expect("a call");
+            let to = edge
+                .target_function
+                .map(names)
+                .or(edge.synthetic_target.clone());
+            let tier = edge.precision.tier();
+            let at = format!("{}:{}", db.path_for(site.file), site.span.start_byte);
+            format!("{at} {to:?} {tier:?} {:?}", edge.status)
+        })
+        .collect();
+    rows.sort();
+    rows.dedup();
+    rows
+}
+
 /// A call polint has a model for answers the same whether or not the code of its package is
 /// in the program: every row of the model that says what comes back.
 #[test]

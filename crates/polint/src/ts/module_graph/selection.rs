@@ -47,20 +47,6 @@ impl TsSelectionConfig {
         !self.seeds.is_empty()
     }
 
-    /// The resolver for a program with the code of the named packages. Without a loader
-    /// in the settings, each way to load a package would bring its own build of it, so
-    /// an import then leads where a bundler goes.
-    pub(crate) fn resolver_for_named_packages(&self) -> TsResolverConfig {
-        let profile = match &self.resolver {
-            TsResolverConfig::Configured(profile) => profile.clone(),
-            TsResolverConfig::Conservative => TsLoaderProfile::without_node(),
-        };
-        TsResolverConfig::Configured(TsLoaderProfile {
-            named_packages: true,
-            ..profile
-        })
-    }
-
     /// Parses optional `[languages.ts]` selection settings:
     /// - `package_graphs = true | false | ["package", ...]` (default `false`)
     /// - `entries = ["src/main.ts", ...]` -> [`SelectionRoot::File`]

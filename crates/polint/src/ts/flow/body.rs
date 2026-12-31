@@ -1612,11 +1612,11 @@ impl<'l, 'db, 'a> Body<'l, 'db, 'a> {
         if let Some((path, name)) = import.declaration {
             return self.declaration(path, name);
         }
-        if import.name == "default"
-            && let Some(path) = import.module.file
-            && self.lowering.exported.contains_key(path)
+        if let Some(path) = import.module.file
+            && let Some(names) = self.lowering.exported.get(path)
+            && (import.name == "default" || (import.module.package && names.contains(import.name)))
         {
-            return self.declaration(path, "default");
+            return self.declaration(path, import.name);
         }
         let module = self.module(import.module, import.name == "*");
         if matches!(import.name, "*" | "default") {

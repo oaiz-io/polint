@@ -132,6 +132,9 @@ struct PackageBuildPlan<'a> {
 pub(crate) fn resolver_policy_label(config: &TsResolverConfig) -> String {
     match config {
         TsResolverConfig::Conservative => "conservative".to_string(),
+        TsResolverConfig::WithPackages(config) => {
+            format!("one build of a package, {}", resolver_policy_label(config))
+        }
         TsResolverConfig::Configured(profile) => {
             let mut hasher = CanonicalHasher::new("polint-ts-resolver-policy-v1");
             hasher.update_str_slice(&profile.shared_conditions);
@@ -139,9 +142,6 @@ pub(crate) fn resolver_policy_label(config: &TsResolverConfig) -> String {
             hasher.update_u64(profile.alias_fields.len() as u64);
             for group in &profile.alias_fields {
                 hasher.update_str_slice(group);
-            }
-            if profile.named_packages {
-                hasher.update_str("named packages");
             }
             format!("configured:{}", hasher.finalize_hex())
         }

@@ -104,10 +104,6 @@ pub(crate) struct TsLoaderProfile {
     pub(crate) main_fields: Vec<String>,
     /// `package.json` alias fields (e.g. `[["browser"]]` for browser loaders).
     pub(crate) alias_fields: Vec<Vec<String>>,
-    /// The program has the code of the packages the configuration names. An import
-    /// then leads to one build of a package, and a file of a package has one path,
-    /// however many links an installer made to it.
-    pub(crate) named_packages: bool,
 }
 
 impl TsLoaderProfile {
@@ -128,7 +124,6 @@ impl TsLoaderProfile {
             shared_conditions: shared.iter().map(|c| (*c).to_string()).collect(),
             main_fields: vec!["main".into()],
             alias_fields: Vec::new(),
-            named_packages: false,
         }
     }
 
@@ -166,6 +161,11 @@ pub(crate) enum TsResolverConfig {
     /// Known loader profile: resolve with exact request mode plus shared
     /// conditions and the configured `main_fields` / `alias_fields`.
     Configured(TsLoaderProfile),
+    /// The same for a program with the code of packages the settings name. Of the builds
+    /// of a package an import may load, one is read, and the import stays open for the
+    /// others. A file of a package has one path, however many links an installer made to
+    /// it. Requests that lead to files of the app are resolved as without the packages.
+    WithPackages(Box<TsResolverConfig>),
 }
 
 impl TsResolverConfig {
@@ -177,6 +177,7 @@ impl TsResolverConfig {
                 .map(|name| (*name).to_string())
                 .collect(),
             Self::Configured(profile) => profile.entry_conditions(),
+            Self::WithPackages(config) => config.entry_conditions(),
         }
     }
 }
@@ -1976,8 +1977,8 @@ enum ModeResolverKind {
 #[cfg(feature = "lang-typescript")]
 pub(crate) struct ModeResolvers {
     kind: ModeResolverKind,
-    /// The configured loader of a program with the code of named packages.
-    named_packages: Option<TsLoaderProfile>,
+    /// For a program with the code of packages: the loader that picks the build to read.
+    builds: Option<ModeResolverKind>,
     /// Reads the module format of an importing file.
     format: Resolver,
     /// The `package.json` files read for their `exports` and `imports` maps,
@@ -2128,8 +2129,32 @@ impl ModeResolvers {
             BoundedFs::new(),
             resolve_options(mode_conditions("import")),
         );
+        let configured = |profile: &TsLoaderProfile| {
+            let for_mode = |mode: LoadMode| {
+                base.clone_with_options(ResolveOptions {
+                    main_fields: profile.main_fields.clone(),
+                    alias_fields: profile.alias_fields.clone(),
+                    ..resolve_options(profile.conditions_for_mode(mode.condition()))
+                })
+            };
+            ModeResolverKind::Configured {
+                import: Box::new(for_mode(LoadMode::Import)),
+                require: Box::new(for_mode(LoadMode::Require)),
+            }
+        };
+        // Where the settings name no loader, the build a bundler reads.
+        let (config, builds) = match config {
+            TsResolverConfig::WithPackages(config) => {
+                let builds = match config.as_ref() {
+                    TsResolverConfig::Configured(profile) => configured(profile),
+                    _ => configured(&TsLoaderProfile::without_node()),
+                };
+                (config.as_ref(), Some(builds))
+            }
+            config => (config, None),
+        };
         let kind = match config {
-            TsResolverConfig::Conservative => {
+            TsResolverConfig::Conservative | TsResolverConfig::WithPackages(_) => {
                 let loaders = |mode: LoadMode| {
                     let conditions = || mode_conditions(mode.condition());
                     let fields =
@@ -2153,33 +2178,15 @@ impl ModeResolvers {
                     require: Box::new(loaders(LoadMode::Require)),
                 }
             }
-            TsResolverConfig::Configured(profile) => {
-                let for_mode = |mode: LoadMode| {
-                    base.clone_with_options(ResolveOptions {
-                        main_fields: profile.main_fields.clone(),
-                        alias_fields: profile.alias_fields.clone(),
-                        ..resolve_options(profile.conditions_for_mode(mode.condition()))
-                    })
-                };
-                ModeResolverKind::Configured {
-                    import: Box::new(for_mode(LoadMode::Import)),
-                    require: Box::new(for_mode(LoadMode::Require)),
-                }
-            }
+            TsResolverConfig::Configured(profile) => configured(profile),
         };
         let format = base.clone_with_options(ResolveOptions {
             module_type: true,
             ..resolve_options(mode_conditions("import"))
         });
-        let named_packages = match config {
-            TsResolverConfig::Configured(profile) if profile.named_packages => {
-                Some(profile.clone())
-            }
-            _ => None,
-        };
         Self {
             kind,
-            named_packages,
+            builds,
             format,
             manifests: Mutex::new(BTreeMap::new()),
             configs: BoundedFs::new(),
@@ -2206,8 +2213,36 @@ impl ModeResolvers {
             if let Some(refusal) = self.config_issue(importer) {
                 refusal.record();
             }
-            self.resolve_modes(importer, specifier, syntax)
+            let ways = self.resolve_modes(importer, specifier, syntax);
+            self.one_build(importer, specifier, syntax, ways)
         })
+    }
+
+    /// Of several builds of a package, the one to read. The answer stays open.
+    fn one_build(
+        &self,
+        importer: &Path,
+        specifier: &str,
+        syntax: ImportSyntax,
+        ways: ModeResolution,
+    ) -> ModeResolution {
+        let (Some(ModeResolverKind::Configured { import, require }), ModeResolution::Split(files)) =
+            (&self.builds, &ways)
+        else {
+            return ways;
+        };
+        // A link that leads out of `node_modules` is to a package of the workspace.
+        if files.is_empty() || !files.iter().all(|file| installed_path(file).is_some()) {
+            return ways;
+        }
+        let loader = match syntax {
+            ImportSyntax::Require => require,
+            ImportSyntax::Import | ImportSyntax::DynamicImport => import,
+        };
+        let build = resolve_with_refusal_recording(loader, importer, specifier);
+        let build = build.map(|resolution| resolution.into_path_buf()).ok();
+        let build = build.filter(|file| files.contains(file));
+        ModeResolution::Split(vec![build.unwrap_or_else(|| files[0].clone())])
     }
 
     /// Resolves `specifier` from `importer` using an explicit `LoadMode`
@@ -2492,29 +2527,13 @@ impl ModeResolvers {
     /// known by where it really is, and so is what it imports. A link that leads out of
     /// `node_modules`, to a package of the workspace, stays as it is.
     fn place(&self, path: &Path) -> PathBuf {
-        self.named_packages
+        self.builds
             .as_ref()
             .and_then(|_| installed_path(path))
             .unwrap_or_else(|| path.to_path_buf())
     }
 
     fn runs_as_module(&self, importer: &Path) -> bool {
-        let extension = importer.extension().and_then(|it| it.to_str());
-        if let Some(profile) = &self.named_packages
-            && !matches!(extension, Some("cjs" | "cts"))
-        {
-            // A bundler loads what is written as an import as one.
-            let node = profile.shared_conditions.iter().any(|it| it == "node");
-            if !node {
-                return true;
-            }
-            // The resolver knows no format of these.
-            if matches!(extension, Some("tsx" | "jsx")) {
-                let manifests = importer.ancestors().skip(1);
-                let nearest = manifests.filter_map(|directory| self.manifest(directory));
-                return nearest.take(1).any(|it| it["type"] == "module");
-            }
-        }
         let (Some(directory), Some(name)) = (importer.parent(), importer.file_name()) else {
             return false;
         };

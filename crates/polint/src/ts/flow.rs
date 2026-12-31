@@ -369,12 +369,23 @@ impl<'db> Lowering<'db> {
             .iter()
             .filter_map(|import| Some((import.import, *scripts.get(&import.target_node?)?)))
             .collect();
+        // The one build of a package that is read, where an import may load others.
+        let builds: HashMap<_, _> = db
+            .resolved_imports()
+            .iter()
+            .filter_map(|import| match import.alternatives[..] {
+                [build] => Some((import.import, *scripts.get(&build)?)),
+                _ => None,
+            })
+            .filter(|(_, path)| install_of(path).0 != ".")
+            .collect();
         let mut requests = HashMap::new();
         let mut modules = HashMap::new();
         let follows_packages = db.follows_packages();
         let of_app = |path: &str| install_of(path).0 == ".";
         for import in db.imports() {
-            let file = targets.get(&import.id).copied();
+            let builds = builds.get(&import.id).copied().filter(|_| follows_packages);
+            let file = targets.get(&import.id).copied().or(builds);
             let from_app = paths.get(&import.file).is_some_and(|path| of_app(path));
             let module = Module {
                 name: import.path.strip_prefix("node:").unwrap_or(&import.path),

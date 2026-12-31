@@ -1470,7 +1470,9 @@ impl AnalysisKernel {
                 if ts_resolver_config != crate::ts::module_graph::TsResolverConfig::Conservative {
                     ts_resolver_config
                 } else if packages.is_some() {
-                    selection_config.resolver_for_named_packages()
+                    crate::ts::module_graph::TsResolverConfig::WithPackages(Box::new(
+                        selection_config.resolver.clone(),
+                    ))
                 } else {
                     selection_config.resolver.clone()
                 };
