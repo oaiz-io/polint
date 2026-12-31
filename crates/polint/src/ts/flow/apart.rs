@@ -7,21 +7,26 @@
 //! is for: calls with the same functions are a group.
 //!
 //! A group shares nothing with another. All bodies of packages its calls reach are copied
-//! for it, with variables of their own, and in a copy a call that can come to functions of
-//! the app comes only to those of the group. What that leaves out is reported where it is
-//! left out: the call stays open, and a variable that others hold too has an unknown
-//! origin and gives what is written to it to code that is not followed.
+//! for it, with variables of their own, and in a copy a call does not come to the functions
+//! only other groups are given. What that leaves out is reported where it is left out: the
+//! call stays open, and a variable that others hold too has an unknown origin and gives
+//! what is written to it to code that is not followed.
 //!
-//! The common bodies stay for the calls that no group is known for. They do not call the
-//! functions given to an object the app goes on to use, which are called for that object.
+//! A function of the app that passes what it is given on to a package (`useSaver(run)`) is
+//! copied too. The app still calls the function itself, as it is: all that the app does
+//! without a package is found there, and the copy only adds what goes through the package.
+//!
+//! The common bodies stay for the calls that no group is known for. Those of packages do
+//! not call the functions given to an object the app goes on to use, which are called for
+//! that object.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::analysis_neutral::package_graph::install_of;
 use crate::analysis_neutral::taint::index::ProgramIndex;
 use crate::analysis_neutral::taint::ir::{
-    Algorithm, CallMode, Callee, FlowFunction, FlowProgram, FnId, Operand, Slot, Step, Stmt,
-    StmtKind, Sym,
+    Algorithm, CallMode, CallShape, Callee, FlowFunction, FlowProgram, FnId, Operand, Slot, Step,
+    Stmt, StmtKind, Sym,
 };
 
 /// The copies of all groups together have at most this many bodies for each body of a
@@ -38,14 +43,27 @@ type Given = BTreeSet<FnId>;
 /// with the body it was made of.
 pub(super) fn settle(program: &mut FlowProgram, index: &ProgramIndex) -> Vec<(FnId, FnId)> {
     let mut finder = Finder::new(program, index);
-    if !finder.inside.contains(&true) {
+    if !finder.package.contains(&true) {
         return Vec::new();
     }
     finder.add_forwarding();
-    let Groups { groups, mut owned } = finder.groups();
-    let inside = finder.inside;
+    let Groups {
+        groups,
+        mut alone,
+        mut owned,
+    } = finder.groups();
+    let from_packages = finder.called_by_packages();
+    let Finder {
+        inside, package, ..
+    } = finder;
 
+    let all_given: Given = groups
+        .iter()
+        .flat_map(|(given, _)| given)
+        .copied()
+        .collect();
     let count = program.functions.len();
+    let of_app: Vec<bool> = program.functions.iter().map(is_of_app).collect();
     let limit = inside.iter().filter(|it| **it).count() * COPIES;
     let owners = owners_of_variables(program, &inside);
     let mut copies: Vec<(FnId, FnId)> = Vec::new();
@@ -55,9 +73,14 @@ pub(super) fn settle(program: &mut FlowProgram, index: &ProgramIndex) -> Vec<(Fn
             // Never half a group: all its calls use the common bodies, which then call its
             // functions for any value.
             for (id, stmt) in calls {
-                program.functions[*id as usize].unsure.open.insert(*stmt);
+                let function = &mut program.functions[*id as usize];
+                let mut callees = callees_of(&function.stmts[*stmt as usize].kind);
+                if callees.any(|it| package[it as usize]) {
+                    function.unsure.open.insert(*stmt);
+                }
             }
-            owned.retain(|it| !given.contains(it));
+            owned.retain(|it| !given.contains(it) && !bodies.contains(it));
+            alone.extend(calls);
             continue;
         }
         let first = program.functions.len() as FnId;
@@ -65,7 +88,12 @@ pub(super) fn settle(program: &mut FlowProgram, index: &ProgramIndex) -> Vec<(Fn
         for id in &bodies {
             let mut copy = program.functions[*id as usize].clone();
             copy.copy_of = Some(*id);
-            keep_only(&mut copy, |it| inside[it as usize] || given.contains(&it));
+            // What only the app gives to a function of its own also goes to the function
+            // itself, which calls them all.
+            let says = !of_app[*id as usize] || from_packages.contains(id);
+            keep_only(&mut copy, says, |it| {
+                given.contains(&it) || !all_given.contains(&it)
+            });
             for stmt in &mut copy.stmts {
                 redirect(&mut stmt.kind, &copy_of);
             }
@@ -74,16 +102,34 @@ pub(super) fn settle(program: &mut FlowProgram, index: &ProgramIndex) -> Vec<(Fn
             program.functions.push(copy);
         }
         for (id, stmt) in calls {
-            let call = &mut program.functions[*id as usize].stmts[*stmt as usize];
-            redirect(&mut call.kind, &copy_of);
+            call_copies(
+                &mut program.functions[*id as usize],
+                *stmt,
+                &copy_of,
+                &of_app,
+            );
         }
+    }
+    // A call of the app that no group is known for can come to a function a copy made and
+    // the app kept.
+    let mut copies_of: HashMap<FnId, Vec<Callee>> = HashMap::new();
+    for (copy, original) in copies.iter().filter(|(_, it)| of_app[*it as usize]) {
+        let copies = copies_of.entry(*original).or_default();
+        copies.push(Callee::Body(*copy));
+    }
+    for (id, stmt) in alone {
+        let function = &mut program.functions[id as usize];
+        let callees = callees_of(&function.stmts[stmt as usize].kind);
+        let copies = callees.filter_map(|it| copies_of.get(&it)).flatten();
+        let copies = copies.cloned().collect();
+        call_beside(function, stmt, copies);
     }
     for (function, _) in program.functions[..count]
         .iter_mut()
-        .zip(&inside)
-        .filter(|(_, inside)| **inside)
+        .zip(&package)
+        .filter(|(_, package)| **package)
     {
-        keep_only(function, |it| !owned.contains(&it));
+        keep_only(function, true, |it| !owned.contains(&it));
     }
     copies
 }
@@ -91,6 +137,8 @@ pub(super) fn settle(program: &mut FlowProgram, index: &ProgramIndex) -> Vec<(Fn
 /// The calls of the app into packages, by the functions they are for.
 struct Groups {
     groups: Vec<(Given, Vec<Call>)>,
+    /// The calls that no function is known for.
+    alone: Vec<Call>,
     /// The functions given only to objects the app goes on to use.
     owned: Given,
 }
@@ -98,7 +146,9 @@ struct Groups {
 struct Finder<'p> {
     program: &'p FlowProgram,
     index: &'p ProgramIndex,
-    /// Whether each body is kept apart: those of packages, those the lowering made, and
+    /// Whether each body is one of a package.
+    package: Vec<bool>,
+    /// Whether each body is copied: those of packages, those the lowering made, and
     /// functions of the app that pass on what they are given.
     inside: Vec<bool>,
     /// What is written to the variables bodies share.
@@ -113,7 +163,12 @@ struct Origins {
 }
 
 fn is_of_app(function: &FlowFunction) -> bool {
-    !function.file.is_empty() && install_of(&function.file).0 == "."
+    is_of_app_file(&function.file)
+}
+
+/// Whether a file is one of the app. A body the lowering made has none.
+fn is_of_app_file(file: &str) -> bool {
+    !file.is_empty() && install_of(file).0 == "."
 }
 
 impl<'p> Finder<'p> {
@@ -137,13 +192,14 @@ impl<'p> Finder<'p> {
             }
         }
         let functions = program.functions.iter();
-        let packages = functions
-            .clone()
-            .any(|it| install_of(&it.file).0 != "." && !it.file.is_empty());
         Finder {
             program,
             index,
-            inside: functions.map(|it| packages && !is_of_app(it)).collect(),
+            package: functions
+                .clone()
+                .map(|it| install_of(&it.file).0 != ".")
+                .collect(),
+            inside: functions.map(|it| !is_of_app(it)).collect(),
             writes,
         }
     }
@@ -160,14 +216,54 @@ impl<'p> Finder<'p> {
         slots.map(|slot| (caller, slot)).collect()
     }
 
-    /// Functions of the app that pass on what they are given (`useSaver(run)`) are kept
-    /// apart like those of a package: the ones called from several places with different
-    /// functions as an argument, and the functions written in them.
+    /// The functions of the app that call a package, by themselves or by a function they
+    /// call or that is written in them.
+    fn leading_to_packages(&self) -> Vec<bool> {
+        let mut leads = vec![false; self.program.functions.len()];
+        let packages = (0..leads.len()).filter(|id| self.package[*id]);
+        let mut work: Vec<usize> = packages.collect();
+        while let Some(id) = work.pop() {
+            let callers = self.index.callers[id].iter().map(|(caller, _)| caller);
+            // A package that makes a closure of its own says nothing of who has it.
+            let creators = self.index.creators[id].iter().filter(|_| !self.package[id]);
+            for from in callers.chain(creators) {
+                let from = *from as usize;
+                if !self.inside[from] && !std::mem::replace(&mut leads[from], true) {
+                    work.push(from);
+                }
+            }
+        }
+        leads
+    }
+
+    /// The copied functions of the app that a package calls, by itself or by another one.
+    fn called_by_packages(&self) -> HashSet<FnId> {
+        let mut found = HashSet::new();
+        let packages = (0..self.package.len()).filter(|id| self.package[*id]);
+        let mut work: Vec<usize> = packages.collect();
+        while let Some(id) = work.pop() {
+            for stmt in &self.program.functions[id].stmts {
+                for callee in callees_of(&stmt.kind) {
+                    let copied = self.inside[callee as usize] && !self.package[callee as usize];
+                    if copied && found.insert(callee) {
+                        work.push(callee as usize);
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    /// Functions of the app that pass on to a package what they are given
+    /// (`useSaver(run)`) are kept apart like those of a package: the ones called from
+    /// several places with different functions as an argument, and the functions written in
+    /// them.
     fn add_forwarding(&mut self) {
+        let leads = self.leading_to_packages();
         let mut found = Vec::new();
         for (id, function) in self.program.functions.iter().enumerate() {
             let callers = &self.index.callers[id];
-            if self.inside[id] || callers.len() < 2 {
+            if !leads[id] || callers.len() < 2 {
                 continue;
             }
             let id = id as FnId;
@@ -304,19 +400,22 @@ impl<'p> Finder<'p> {
         found
     }
 
-    /// The calls of the app into packages, each with the bodies of them it enters.
+    /// The calls of the app into packages, each with the bodies of them it enters. Those
+    /// in the functions that are copied are the last.
     fn entries(&self) -> Vec<(Call, Vec<FnId>)> {
         let mut entries = Vec::new();
-        for (id, function) in self.program.functions.iter().enumerate() {
-            if self.inside[id] {
-                continue;
-            }
+        let functions = self.program.functions.iter().enumerate();
+        let own = functions.clone().filter(|(id, _)| !self.inside[*id]);
+        let copied = functions.filter(|(id, it)| self.inside[*id] && is_of_app(it));
+        for (id, function) in own.chain(copied) {
+            let copied = self.inside[id];
             for (at, stmt) in function.stmts.iter().enumerate() {
-                let StmtKind::Call { callees, .. } = &stmt.kind else {
-                    continue;
-                };
-                let bodies = callees.iter().filter_map(body_of);
-                let bodies: Vec<_> = bodies.filter(|it| self.inside[*it as usize]).collect();
+                let bodies = callees_of(&stmt.kind).filter(|it| {
+                    let forwards =
+                        || self.inside[*it as usize] && is_of_app(self.program.function(*it));
+                    self.package[*it as usize] || (!copied && forwards())
+                });
+                let bodies: Vec<_> = bodies.collect();
                 if !bodies.is_empty() {
                     entries.push(((id as FnId, at as u32), bodies));
                 }
@@ -354,24 +453,33 @@ impl<'p> Finder<'p> {
                     .collect(),
             );
             let mut functions = self.origins(slots(args).into_iter(), true).functions;
-            functions.retain(|it| !self.inside[*it as usize]);
+            // A copied function gives those written in it.
+            let copied = self.inside[*id as usize];
+            functions.retain(|it| {
+                let function = self.program.function(*it);
+                is_of_app(function) && self.inside[*it as usize] == copied
+            });
             given.push(functions);
         }
+        let own = |at: &usize| !self.inside[entries[*at].0.0 as usize];
 
         // What is given to an object counts for the call that made it.
         let mut to_object = given.clone();
-        for (functions, makers) in given.iter().zip(&makers) {
-            for maker in makers {
+        for (at, functions) in given.iter().enumerate().filter(|(at, _)| own(at)) {
+            for maker in makers[at].iter().filter(|it| own(it)) {
                 to_object[*maker].extend(functions);
             }
         }
         let mut groups: BTreeMap<Given, Vec<Call>> = BTreeMap::new();
-        for (at, (call, _)) in entries.iter().enumerate() {
+        let mut alone = Vec::new();
+        for (at, (call, _)) in entries.iter().enumerate().filter(|(at, _)| own(at)) {
             let mut all = to_object[at].clone();
-            for maker in &makers[at] {
+            for maker in makers[at].iter().filter(|it| own(it)) {
                 all.extend(&to_object[*maker]);
             }
-            if !all.is_empty() {
+            if all.is_empty() {
+                alone.push(*call);
+            } else {
                 groups.entry(all).or_default().push(*call);
             }
         }
@@ -398,6 +506,7 @@ impl<'p> Finder<'p> {
         }
         Groups {
             groups: groups.into_iter().collect(),
+            alone,
             owned: &owned - &handed_over,
         }
     }
@@ -410,13 +519,23 @@ fn body_of(callee: &Callee) -> Option<FnId> {
     }
 }
 
-/// Takes the other callees from the calls of a body. Such a call stays open.
-fn keep_only(function: &mut FlowFunction, keeps: impl Fn(FnId) -> bool) {
+/// The bodies a call can come to.
+fn callees_of(kind: &StmtKind) -> impl Iterator<Item = FnId> + '_ {
+    let callees = match kind {
+        StmtKind::Call { callees, .. } => callees.as_slice(),
+        _ => &[],
+    };
+    callees.iter().filter_map(body_of)
+}
+
+/// Takes the other callees from the calls of a body. If it `says` so, such a call stays
+/// open.
+fn keep_only(function: &mut FlowFunction, says: bool, keeps: impl Fn(FnId) -> bool) {
     for (at, stmt) in function.stmts.iter_mut().enumerate() {
         if let StmtKind::Call { callees, .. } = &mut stmt.kind {
             let before = callees.len();
             callees.retain(|callee| body_of(callee).is_none_or(&keeps));
-            if callees.len() < before {
+            if says && callees.len() < before {
                 function.unsure.open.insert(at as u32);
             }
         }
@@ -442,7 +561,56 @@ fn redirect(kind: &mut StmtKind, copy_of: &HashMap<FnId, FnId>) {
     }
 }
 
-/// The bodies kept apart that calls come to, or make a closure of on the way.
+/// Sends a call of the app to the copies of the bodies of packages it comes to. For a
+/// function of the app that is copied it still calls the function itself, and beside it, by
+/// a call that is not written, the copy.
+fn call_copies(
+    function: &mut FlowFunction,
+    stmt: u32,
+    copy_of: &HashMap<FnId, FnId>,
+    of_app: &[bool],
+) {
+    let callees = callees_of(&function.stmts[stmt as usize].kind);
+    let copies = callees.filter(|it| of_app[*it as usize]);
+    let copies = copies.filter_map(|it| copy_of.get(&it).copied());
+    let copies = copies.map(Callee::Body).collect();
+    call_beside(function, stmt, copies);
+    let in_package = |it: &&mut Callee| matches!(it, Callee::Body(id) if of_app.get(*id as usize) == Some(&false));
+    if let StmtKind::Call { callees, .. } = &mut function.stmts[stmt as usize].kind {
+        for callee in callees.iter_mut().filter(in_package) {
+            if let Callee::Body(id) = callee
+                && let Some(copy) = copy_of.get(id)
+            {
+                *id = *copy;
+            }
+        }
+    }
+}
+
+/// Adds a call that is not written: what a call passes also goes to other callees, and what
+/// these give is also its result.
+fn call_beside(function: &mut FlowFunction, stmt: u32, others: Vec<Callee>) {
+    let Stmt { mut kind, pos } = function.stmts[stmt as usize].clone();
+    let StmtKind::Call { callees, .. } = &mut kind else {
+        return;
+    };
+    if others.is_empty() {
+        return;
+    }
+    *callees = others;
+    let at = function.stmts.len() as u32;
+    let shape = CallShape {
+        implied: true,
+        ..function.call_shape(stmt)
+    };
+    function.unsure.calls.insert(at, shape);
+    if function.unsure.may.contains(&stmt) {
+        function.unsure.may.insert(at);
+    }
+    function.stmts.push(Stmt { kind, pos });
+}
+
+/// The copied bodies that calls come to, or make a closure of on the way.
 fn reached(program: &FlowProgram, inside: &[bool], calls: &[Call]) -> BTreeSet<FnId> {
     fn visit(kind: &StmtKind, work: &mut Vec<FnId>) {
         match kind {
@@ -502,8 +670,9 @@ fn own_variables(
             continue;
         };
         if copy_of.contains_key(owner) {
-            // Code that holds the function can call it outside of the group.
-            copy.unsure.exposed = true;
+            // Code that holds a function of a package can call it outside of the group. For
+            // one of the app that calls the function itself.
+            copy.unsure.exposed |= !is_of_app_file(&copy.file);
         } else {
             others.insert(*slot);
         }

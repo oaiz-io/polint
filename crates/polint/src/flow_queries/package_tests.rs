@@ -6,6 +6,7 @@ use crate::analysis_kernel::{AnalysisKernel, KernelInput, KernelOutput, package_
 use crate::analysis_plan::AnalysisPlan;
 use crate::cache::Cache;
 use crate::config::load_config;
+use crate::flow_queries::tests as app_tests;
 use crate::sdk::dataflow::{FlowAnswer, FlowPrecision, FlowSink, FlowSource, FlowSpec};
 
 /// Small apps with the packages they use: `=== name | truth | answer`, then the app, and
@@ -674,4 +675,171 @@ fn joined_graphs_of_packages_answer_every_question_as_the_whole_program() {
         (!wrong.is_empty()).then(|| format!("{}: {}", program.name, wrong.join("; ")))
     });
     assert!(wrong.is_empty(), "\n{wrong}");
+}
+
+/// Apps whose functions take different callbacks, some of which also go into a package:
+/// `name | code`. The callbacks and helpers of the app are found with a named package as
+/// without one.
+const CALLBACKS_IN_THE_APP: &[(&str, &str)] = &[
+    (
+        "a fixed helper beside the callback",
+        "function audit(v) { saveA(v); }
+function submit(v, done) { audit(v); done(v); }
+submit(readA(), (x) => saveB(x));
+submit(\"clean\", (x) => x);",
+    ),
+    (
+        "a closure that calls both",
+        "function audit(v) { saveA(v); }
+function submit(v, done) { return () => { audit(v); done(v); }; }
+submit(readA(), (x) => saveB(x))();
+submit(\"clean\", (x) => x)();",
+    ),
+    (
+        "a callback that calls back",
+        "function wrap(v, notify) { const get = () => v; notify(get); }
+wrap(readA(), (get) => saveA(get()));
+wrap(readB(), (get) => saveB(get()));",
+    ),
+    (
+        "a closure kept in a variable of the module",
+        "let pending;
+function wrap(v, notify) { pending = () => v; notify(); }
+wrap(\"clean\", () => {});
+wrap(readA(), () => { String(1); });
+saveA(pending());",
+    ),
+    (
+        "a helper and a package that both get the callback",
+        "function audit(v) { saveA(v); }
+function submit(v, done) { audit(v); done(v); connect(done); }
+submit(readA(), (x) => saveB(x));
+submit(\"clean\", (x) => { String(x); });",
+    ),
+    (
+        "a callback that calls back beside a package",
+        "function wrap(v, notify) { const get = () => v; notify(get); connect((x) => notify(() => x)); }
+wrap(readA(), (get) => saveA(get()));
+wrap(readB(), (get) => saveB(get()));",
+    ),
+    (
+        "a closure kept beside a package",
+        "let pending;
+function wrap(v, notify) { pending = () => v; notify(); connect(notify); }
+wrap(\"clean\", () => {});
+wrap(readA(), () => { String(1); });
+saveA(pending());",
+    ),
+];
+
+/// What a list must not take away: each flow with its tier, and whether the answer is
+/// complete.
+fn kept(answer: &FlowAnswer) -> (Vec<(String, FlowPrecision)>, bool) {
+    let flows = answer.flows.iter();
+    let place = |step: &crate::sdk::dataflow::FlowStep| {
+        format!("{}:{}:{}", step.path, step.line, step.column)
+    };
+    let mut flows: Vec<_> = flows
+        .map(|it| {
+            (
+                format!("{} > {}", place(&it.source), place(&it.sink)),
+                it.precision,
+            )
+        })
+        .collect();
+    flows.sort();
+    (flows, answer.is_complete())
+}
+
+const CONNECT: &str = "export function connect(f) { return { send(v) { f(v); } }; }\n";
+
+/// The same app with and without a named package, with a file that uses it.
+fn with_and_without(files: &[(String, String)]) -> [crate::core::AnalysisDb; 2] {
+    ["[\"p\"]", "false"].map(|packages| {
+        let root = tempfile::tempdir().expect("a directory");
+        let config = format!("[languages.ts]\npackage_graphs = {packages}\n");
+        let own = files
+            .iter()
+            .map(|(path, text)| (path.as_str(), text.as_str()));
+        let mut all: Vec<_> = own.collect();
+        all.extend([
+            (".polint.toml", config.as_str()),
+            (
+                "zz/uses.ts",
+                "import { connect } from \"p\";\nconnect((v: any) => v);\n",
+            ),
+            ("node_modules/p/index.js", CONNECT),
+        ]);
+        write(root.path(), &all);
+        run(root.path(), FLOWS).db
+    })
+}
+
+#[test]
+fn a_named_package_takes_no_flow_from_the_app() {
+    let mut wrong = Vec::new();
+    for (name, code) in CALLBACKS_IN_THE_APP {
+        let text = format!("{HEAD}import {{ connect }} from \"p\";\n{code}\n");
+        let files = [
+            ("src/io.d.ts".to_string(), IO.to_string()),
+            ("src/app.tsx".to_string(), text),
+        ];
+        let [with, without] = with_and_without(&files);
+        let mut any = false;
+        for (from, to) in [("a", "A"), ("a", "B"), ("b", "A"), ("b", "B")] {
+            let (found, complete) = kept(&ask(&with, from, to));
+            let (expected, was_complete) = kept(&ask(&without, from, to));
+            any |= !expected.is_empty();
+            let lost = expected.iter().any(|(place, tier)| {
+                !found
+                    .iter()
+                    .any(|(other, now)| other == place && now <= tier)
+            });
+            if lost || (was_complete && !complete) {
+                wrong.push(format!(
+                    "{name}: {from}>{to}: {expected:?} {was_complete} became {found:?} {complete} {:?}",
+                    ask(&with, from, to).unknowns
+                ));
+            }
+        }
+        assert!(any, "{name}: nothing to lose");
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// A named package and a file that uses it, to stand beside an app.
+fn package_beside(named: bool) -> Vec<(String, String)> {
+    let manifest = r#"{"name":"p","version":"1.0.0","type":"module","exports":"./index.js"}"#;
+    [
+        (".polint.toml", list(if named { "\"p\"" } else { "" })),
+        (
+            "zz/uses.ts",
+            "import { connect } from \"p\";\nconnect((v: any) => v);\n".to_string(),
+        ),
+        ("node_modules/p/package.json", manifest.to_string()),
+        ("node_modules/p/index.js", CONNECT.to_string()),
+    ]
+    .map(|(path, text)| (path.to_string(), text))
+    .to_vec()
+}
+
+/// All programs of the flow tables get the answers written there, or where the files beside
+/// them already change one, the answer without a list.
+#[test]
+fn a_named_package_changes_no_answer_about_a_program_that_does_not_use_it() {
+    let wrong = app_tests::wrong_programs(&package_beside(true), |_| true);
+    let differs = |name: &str| wrong.iter().any(|it| it.starts_with(&format!("{name}: ")));
+    let without = app_tests::wrong_programs(&package_beside(false), differs);
+    assert_eq!(wrong, without);
+}
+
+#[test]
+fn a_named_package_changes_no_answer_about_a_page_that_does_not_use_it() {
+    let wrong = app_tests::wrong_pages(&package_beside(true), |_| true);
+    assert!(
+        wrong.is_empty(),
+        "{} differ\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
 }

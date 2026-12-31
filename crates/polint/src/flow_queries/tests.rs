@@ -172,8 +172,18 @@ fn summary(answer: &FlowAnswer) -> String {
 
 #[test]
 fn every_program_gets_its_answer_and_no_flow_is_lost_in_silence() {
-    let wrong: Vec<String> = programs(PROGRAMS, "app.ts", HEAD)
+    let wrong = wrong_programs(&[], |_| true);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The programs whose answer is another one than expected, with `beside` as more files.
+pub(super) fn wrong_programs(
+    beside: &[(String, String)],
+    asked: impl Fn(&str) -> bool + Sync,
+) -> Vec<String> {
+    programs(PROGRAMS, "app.ts", HEAD)
         .par_iter()
+        .filter(|program| asked(program.name))
         .filter_map(|program| {
             let source =
                 if program.name.starts_with("request: ") || program.name.starts_with("origin: ") {
@@ -194,11 +204,11 @@ fn every_program_gets_its_answer_and_no_flow_is_lost_in_silence() {
                     .starts_with("one of two: ")
                     .then_some("sanitize")
             };
-            let answer = ask_cleaned(&program.files, source, FlowSink::model("exec"), sanitizer);
+            let files = [&program.files, beside].concat();
+            let answer = ask_cleaned(&files, source, FlowSink::model("exec"), sanitizer);
             differs(program, &answer)
         })
-        .collect();
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        .collect()
 }
 
 /// What is wrong with a program's answer, if anything.
@@ -223,11 +233,21 @@ fn differs(program: &Program, answer: &FlowAnswer) -> Option<String> {
 
 #[test]
 fn every_page_gets_its_answer_and_no_flow_is_lost_in_silence() {
-    let wrong: Vec<String> = programs(PAGE_PROGRAMS, "app.tsx", PAGE_HEAD)
+    let wrong = wrong_pages(&[], |_| true);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The pages whose answer is another one than expected, with `beside` as more files.
+pub(super) fn wrong_pages(
+    beside: &[(String, String)],
+    asked: impl Fn(&str) -> bool + Sync,
+) -> Vec<String> {
+    programs(PAGE_PROGRAMS, "app.tsx", PAGE_HEAD)
         .par_iter()
+        .filter(|program| asked(program.name))
         .filter_map(|program| {
             let root = tempfile::tempdir().expect("a directory");
-            let db = analyze(root.path(), &program.files);
+            let db = analyze(root.path(), &[&program.files, beside].concat());
             // What the client of a program reads, or the address of the page.
             let source = match program.name.starts_with("read: ") {
                 true => "oaiz_read",
@@ -240,8 +260,7 @@ fn every_page_gets_its_answer_and_no_flow_is_lost_in_silence() {
                 .fold(spec, |spec, kind| spec.sink(FlowSink::model(kind)));
             differs(program, &crate::flow_queries::flows(&db, &spec))
         })
-        .collect();
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        .collect()
 }
 
 /// One kind of source and one of sink, so that no other sink can hide the answer.
