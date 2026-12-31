@@ -238,6 +238,8 @@ pub(crate) struct NamedPackages<'a> {
     pub(crate) names: &'a BTreeSet<String>,
     /// The patterns of `[workspace] exclude` that count for files of packages.
     pub(crate) excludes: Option<&'a GlobSet>,
+    /// Where the packages are installed that could not be analyzed, with the reason.
+    pub(crate) left_out: &'a BTreeMap<String, String>,
 }
 
 impl NamedPackages<'_> {
@@ -245,8 +247,8 @@ impl NamedPackages<'_> {
     /// A named package brings those it needs, but for the ones polint has a model of.
     fn enters(&self, importer: &str, install: &str) -> bool {
         let name = package_of_install(install);
-        self.names.contains(name)
-            || (install_of(importer).0 != "." && !platform::describes_package(name))
+        let needed = install_of(importer).0 != "." && !platform::describes_package(name);
+        !self.left_out.contains_key(install) && (needed || self.names.contains(name))
     }
 }
 
@@ -281,8 +283,16 @@ fn unread_packages(
         .filter(|package| !package.source_files.is_empty())
         .map(|package| package_of_install(&package.name))
         .collect();
-    let names = named.into_iter().flat_map(|named| named.names);
-    let unread = names.filter(|name| !read.contains(name.as_str()));
+    let Some(named) = named else {
+        return Vec::new();
+    };
+    let left_out = named
+        .left_out
+        .keys()
+        .map(|install| package_of_install(install));
+    let left_out: BTreeSet<&str> = left_out.collect();
+    let names = named.names.iter().map(String::as_str);
+    let unread = names.filter(|name| !read.contains(name) && !left_out.contains(name));
     unread
         .filter_map(|name| {
             let mut imports = requests.iter().filter(|((_, specifier, _), _)| {
@@ -298,13 +308,13 @@ fn unread_packages(
                 return None;
             }
             let first = imports.next().map(|((importer, ..), _)| importer.clone());
-            Some((name.clone(), first))
+            Some((name.to_string(), first))
         })
         .collect()
 }
 
 /// The name of the package installed at a place.
-fn package_of_install(install: &str) -> &str {
+pub(crate) fn package_of_install(install: &str) -> &str {
     install.rsplit("node_modules/").next().unwrap_or(install)
 }
 

@@ -1728,6 +1728,7 @@ loader = "node"
             &cache,
             &crate::analysis_neutral::solver::budget::SolverBudget::default(),
             false,
+            &mut Default::default(),
         )
         .expect("prepared projection");
 

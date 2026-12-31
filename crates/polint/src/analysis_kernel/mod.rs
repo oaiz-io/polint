@@ -277,27 +277,33 @@ fn ts_selection_issue_diagnostics(
 #[cfg(feature = "lang-typescript")]
 fn unread_package_diagnostics(
     selected: &crate::ts::module_graph::selection::SelectionOutput,
-) -> impl Iterator<Item = Diagnostic> + '_ {
-    selected.unread_packages.iter().map(|(name, importer)| {
+    left_out: &BTreeMap<String, String>,
+) -> Vec<Diagnostic> {
+    use crate::ts::module_graph::selection::package_of_install;
+    let unread = selected.unread_packages.iter().map(|(name, importer)| {
         let why = match importer {
-            Some(importer) => {
-                format!(
-                    "`{importer}` imports it, but it is not installed, or an exclude pattern \
-                     leaves it out."
-                )
-            }
-            None => "no analyzed file imports it.".to_string(),
-        };
-        Diagnostic::info(
-            SCOPE_RULE_ID.to_string(),
-            "<workspace>",
-            crate::diagnostics::TextRange::point(1, 1),
-            format!(
-                "`[languages.ts] package_graphs` names `{name}`, which was not analyzed: {why}"
+            Some(importer) => format!(
+                "`{importer}` imports it, but it is not installed, or an exclude pattern \
+                 leaves it out"
             ),
-        )
-        .with_evidence("package", name.clone())
-    })
+            None => "no analyzed file imports it".to_string(),
+        };
+        (name.as_str(), why)
+    });
+    let left_out = left_out.iter();
+    let left_out = left_out.map(|(install, why)| (package_of_install(install), why.clone()));
+    unread
+        .chain(left_out)
+        .map(|(name, why)| {
+            Diagnostic::info(
+                SCOPE_RULE_ID.to_string(),
+                "<workspace>",
+                crate::diagnostics::TextRange::point(1, 1),
+                format!("`{name}` was not analyzed for `[languages.ts] package_graphs`: {why}."),
+            )
+            .with_evidence("package", name.to_string())
+        })
+        .collect()
 }
 
 fn log_loaded_source_files(db: &AnalysisDb) {
@@ -1343,6 +1349,45 @@ impl AnalysisKernel {
         ts_resolver_config: crate::ts::module_graph::TsResolverConfig,
         capture_ts_package_flows: bool,
     ) -> anyhow::Result<PackageKernelOutput> {
+        // A named package whose graph cannot be built is left out, and the run starts again
+        // without it.
+        let mut left_out = BTreeMap::new();
+        loop {
+            let known = left_out.len();
+            let output = Self::run_without_packages(
+                &input,
+                rule_check,
+                validation_mode,
+                changed_only_changeset,
+                explicit_paths,
+                ts_resolver_config.clone(),
+                capture_ts_package_flows,
+                &mut left_out,
+            )?;
+            match output {
+                Some(output) => return Ok(output),
+                None if left_out.len() > known => {}
+                None => anyhow::bail!("a named package could neither be analyzed nor left out"),
+            }
+        }
+    }
+
+    /// Runs without the packages in `left_out`, by where they are installed. Gives nothing
+    /// when it found another one that has to be left out.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The arguments of one run, and the packages it does without."
+    )]
+    fn run_without_packages(
+        input: &KernelInput<'_>,
+        rule_check: bool,
+        validation_mode: ValidationMode,
+        changed_only_changeset: Option<&crate::core::ReviewChangeset>,
+        explicit_paths: Option<&[String]>,
+        ts_resolver_config: crate::ts::module_graph::TsResolverConfig,
+        capture_ts_package_flows: bool,
+        left_out: &mut BTreeMap<String, String>,
+    ) -> anyhow::Result<Option<PackageKernelOutput>> {
         let active_demand = input.plan.active_demand();
         let run_cross_file_analysis = active_demand.iter().any(|demand| demand.is_cross_file());
         let rule_scope =
@@ -1405,6 +1450,8 @@ impl AnalysisKernel {
                 )?;
             let named = selection_config.packages.as_ref();
             let use_package_graphs = selection_config.package_graphs
+                // Without a graph of the app itself there is nothing to join.
+                && !left_out.contains_key(".")
                 && (wants_call_graph
                     || (named.is_some() && active_demand.contains(&FactDemand::DataFlow)))
                 && !capture_ts_package_flows;
@@ -1416,6 +1463,7 @@ impl AnalysisKernel {
                 crate::ts::module_graph::selection::NamedPackages {
                     names,
                     excludes: package_excludes.as_ref(),
+                    left_out,
                 }
             });
             let resolver =
@@ -1446,7 +1494,7 @@ impl AnalysisKernel {
                     )?;
                 let mut diags =
                     ts_selection_issue_diagnostics(&selected.issues, &selected.excluded_files);
-                diags.extend(unread_package_diagnostics(&selected));
+                diags.extend(unread_package_diagnostics(&selected, left_out));
                 (
                     Some(selected),
                     None,
@@ -1497,7 +1545,7 @@ impl AnalysisKernel {
                         )?;
                     let mut diags =
                         ts_selection_issue_diagnostics(&selected.issues, &selected.excluded_files);
-                    diags.extend(unread_package_diagnostics(&selected));
+                    diags.extend(unread_package_diagnostics(&selected, left_out));
                     (
                         Some(selected),
                         Some(non_ts),
@@ -1650,6 +1698,8 @@ impl AnalysisKernel {
         );
 
         #[cfg(feature = "lang-typescript")]
+        let mut unbuilt = BTreeMap::new();
+        #[cfg(feature = "lang-typescript")]
         let prepared_ts_package_projection = if use_package_graphs
             && enabled_providers.contains("polint.semantic_graph")
             && let Some(selected) = selected_ts.as_ref()
@@ -1668,10 +1718,16 @@ impl AnalysisKernel {
                 input.cache,
                 &solver_budget,
                 input.parallel,
+                &mut unbuilt,
             )
         } else {
             None
         };
+        #[cfg(feature = "lang-typescript")]
+        if names_packages && !unbuilt.is_empty() {
+            left_out.append(&mut unbuilt);
+            return Ok(None);
+        }
         #[cfg(not(feature = "lang-typescript"))]
         let prepared_ts_package_projection = None;
 
@@ -1706,6 +1762,17 @@ impl AnalysisKernel {
         }
         let mut diagnostics = load_diagnostics;
         diagnostics.extend(selection_diagnostics);
+        diagnostics.extend(left_out.get(".").map(|why| {
+            Diagnostic::info(
+                SCOPE_RULE_ID.to_string(),
+                "<workspace>",
+                crate::diagnostics::TextRange::point(1, 1),
+                format!(
+                    "No package was analyzed for `[languages.ts] package_graphs`: the app itself \
+                     cannot be joined with one: {why}."
+                ),
+            )
+        }));
         diagnostics.extend(scope_diagnostics);
         debug_assert_eq!(
             scheduled_order(),
@@ -1806,7 +1873,7 @@ impl AnalysisKernel {
         #[cfg(test)]
         let run_report = run_report.with_scc_closure_debug(scc_closure_debug);
 
-        Ok(PackageKernelOutput {
+        Ok(Some(PackageKernelOutput {
             output: KernelOutput {
                 db,
                 diagnostics,
@@ -1816,7 +1883,7 @@ impl AnalysisKernel {
                 runtime_blocked_rules,
             },
             ts_capture: ts_package_capture,
-        })
+        }))
     }
 
     #[cfg(test)]

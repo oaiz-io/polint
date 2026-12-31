@@ -384,6 +384,64 @@ fn a_named_package_that_is_not_read_is_said() {
     assert!(said[1].contains("`unused`") && said[1].contains("no analyzed file imports it"));
 }
 
+/// The check goes on without it: what it is given leaves the program, and the other
+/// packages are followed. The files are not analysed as one program instead.
+#[test]
+fn a_package_over_the_budget_is_left_out_and_said() {
+    let config = list("\"a\", \"dear\"");
+    let files = [
+        (".polint.toml", config.as_str()),
+        ("src/io.d.ts", IO),
+        (
+            "src/app.tsx",
+            "import { readA, readB, saveA, saveB } from \"./io\";
+import { run } from \"a\"; import { dear } from \"dear\";
+run((v) => saveA(v), readA()); dear((v) => saveB(v), readB());",
+        ),
+        (
+            "node_modules/a/index.js",
+            "export const run = (f, v) => { f(v); };",
+        ),
+        (
+            "node_modules/dear/index.js",
+            "import { part } from \"part\"; export const dear = (f, v) => part(f, v);",
+        ),
+        (
+            "node_modules/part/index.js",
+            "export const part = (f, v) => f(v);",
+        ),
+    ];
+    let dear = "node_modules/dear";
+    let part = "node_modules/part";
+    for (over, left, names) in [
+        (&[][..], 4, &[][..]),
+        (&[dear][..], 2, &["`dear`"][..]),
+        (&[part][..], 3, &["`part`"][..]),
+        (&[dear, part][..], 2, &["`dear`", "`part`"][..]),
+        // The app's own graph: no package can be joined to it.
+        (&["."][..], 1, &["the app itself"][..]),
+    ] {
+        let root = tempfile::tempdir().expect("a directory");
+        write(root.path(), &files);
+        let output = package_graphs::with_small_budget_for_test(over, || run(root.path(), FLOWS));
+        let sources = output.db.files().iter();
+        let sources = sources.filter(|file| !file.relative_path.ends_with(".d.ts"));
+        assert_eq!(sources.count(), left, "{over:?}");
+        let said = output.diagnostics.iter();
+        let said: Vec<_> = said
+            .filter(|it| it.message.contains("over the budget"))
+            .collect();
+        assert_eq!(said.len(), names.len(), "{over:?}: {said:?}");
+        for (diagnostic, name) in said.iter().zip(names) {
+            assert!(diagnostic.message.contains(name), "{}", diagnostic.message);
+        }
+        let followed = |from, to| !ask(&output.db, from, to).flows.is_empty();
+        assert_eq!(followed("a", "A"), over != ["."], "{over:?}");
+        assert_eq!(followed("b", "B"), over.is_empty(), "{over:?}");
+        assert!(over.is_empty() || !ask(&output.db, "b", "B").is_complete());
+    }
+}
+
 /// Links into one store, as pnpm makes them, and a link to a package of the workspace.
 #[cfg(unix)]
 #[test]
