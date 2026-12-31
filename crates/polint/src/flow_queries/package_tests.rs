@@ -6,6 +6,115 @@ use crate::analysis_kernel::{AnalysisKernel, KernelInput, KernelOutput};
 use crate::analysis_plan::AnalysisPlan;
 use crate::cache::Cache;
 use crate::config::load_config;
+use crate::sdk::dataflow::{FlowAnswer, FlowPrecision, FlowSink, FlowSource, FlowSpec};
+
+/// Small apps with the packages they use: `=== name | truth | answer`, then the app, and
+/// `--- p` before the code of each package. A pair `a>A` says that what `readA` gives
+/// reaches `saveA`. No answer is complete, since a package can be given a function by
+/// code that is not shown.
+const PROGRAMS: &str = include_str!("package_programs.txt");
+
+const HEAD: &str = "import { readA, readB, saveA, saveB } from \"./io\";\n";
+
+const IO: &str = "export declare function readA(): string;
+export declare function readB(): string;
+export declare function saveA(value: any): void;
+export declare function saveB(value: any): void;
+";
+
+struct Program {
+    name: &'static str,
+    truth: Vec<&'static str>,
+    answer: Vec<&'static str>,
+    files: Vec<(String, String)>,
+}
+
+fn programs() -> Vec<Program> {
+    let mut programs: Vec<Program> = Vec::new();
+    for line in PROGRAMS.lines() {
+        if let Some(title) = line.strip_prefix("=== ") {
+            let parts: Vec<_> = title.split(" | ").collect();
+            let [name, truth, answer] = parts[..] else {
+                panic!("a title is `name | truth | answer`: {title}");
+            };
+            let pairs = |text: &'static str| text.split(' ').filter(|it| *it != "-").collect();
+            programs.push(Program {
+                name,
+                truth: pairs(truth),
+                answer: pairs(answer),
+                files: vec![
+                    (".polint.toml".to_string(), list("\"p\"")),
+                    ("src/io.d.ts".to_string(), IO.to_string()),
+                    ("src/app.tsx".to_string(), HEAD.to_string()),
+                ],
+            });
+            continue;
+        }
+        let files = &mut programs.last_mut().expect("a title comes first").files;
+        if let Some(package) = line.strip_prefix("--- ") {
+            files.push((format!("node_modules/{package}/index.js"), String::new()));
+            continue;
+        }
+        let (_, text) = files.last_mut().expect("a file");
+        text.push_str(line);
+        text.push('\n');
+    }
+    programs
+}
+
+fn ask(db: &crate::core::AnalysisDb, from: &str, to: &str) -> FlowAnswer {
+    let spec = FlowSpec::new().source(FlowSource::call_result(format!(
+        "read{}",
+        from.to_uppercase()
+    )));
+    let spec = spec.sink(FlowSink::call(format!("save{to}")));
+    crate::flow_queries::flows(db, &spec)
+}
+
+/// A value goes where it goes and nowhere else; an answer that misses a pair says so.
+#[test]
+fn a_value_goes_through_a_package_to_the_function_its_call_was_given() {
+    let wrong = std::thread::scope(|scope| {
+        let programs = programs();
+        let check = |program: Program| {
+            let root = tempfile::tempdir().expect("a directory");
+            let files = program.files.iter();
+            let files: Vec<_> = files
+                .map(|(path, text)| (path.as_str(), text.as_str()))
+                .collect();
+            write(root.path(), &files);
+            let db = run(root.path(), FLOWS).db;
+            let mut wrong = Vec::new();
+            for pair in ["a>A", "a>B", "b>A", "b>B"] {
+                let (from, to) = pair.split_once('>').expect("a pair");
+                let answer = ask(&db, from, to);
+                let found = !answer.flows.is_empty();
+                let certain = answer
+                    .flows
+                    .iter()
+                    .any(|flow| flow.precision == FlowPrecision::Exact);
+                if found != program.answer.contains(&pair)
+                    || (found && !program.truth.contains(&pair))
+                    || (certain && program.truth.len() > 1)
+                    || (answer.is_complete() && program.truth.contains(&pair) && !found)
+                {
+                    let complete = answer.is_complete();
+                    wrong.push(format!(
+                        "{pair} found {found}, certain {certain}, complete {complete}"
+                    ));
+                }
+            }
+            (!wrong.is_empty()).then(|| format!("{}: {}", program.name, wrong.join("; ")))
+        };
+        let checks: Vec<_> = programs
+            .into_iter()
+            .map(|it| scope.spawn(move || check(it)))
+            .collect();
+        let checks = checks.into_iter().map(|it| it.join().expect("a program"));
+        checks.flatten().collect::<Vec<_>>()
+    });
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
 
 /// Writes the files, with a manifest for each installed package that has none.
 fn write(root: &Path, files: &[(&str, &str)]) {

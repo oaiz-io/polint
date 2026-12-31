@@ -1389,6 +1389,8 @@ impl AnalysisKernel {
         };
         let wants_call_graph = active_demand.contains(&FactDemand::CallGraph);
         #[cfg(feature = "lang-typescript")]
+        let mut names_packages = false;
+        #[cfg(feature = "lang-typescript")]
         let (
             selected_ts,
             discovered_non_ts,
@@ -1409,6 +1411,7 @@ impl AnalysisKernel {
             let package_excludes = crate::fs::build_named_package_exclude_set(input.loaded)?;
             // The walk applies the patterns to the files of named packages; the load does not
             // apply them again.
+            names_packages = named.is_some() && use_package_graphs;
             let packages = named.filter(|_| use_package_graphs).map(|names| {
                 crate::ts::module_graph::selection::NamedPackages {
                     names,
@@ -1641,6 +1644,10 @@ impl AnalysisKernel {
         let (mut db, load_diagnostics) = loaded?;
         db.set_syntax_restore_mask(syntax_restore_mask);
         log_loaded_source_files(&db);
+        #[cfg(feature = "lang-typescript")]
+        db.set_follows_packages(
+            names_packages && provider::graph_data_flow_requested(input.plan, &db),
+        );
 
         #[cfg(feature = "lang-typescript")]
         let prepared_ts_package_projection = if use_package_graphs

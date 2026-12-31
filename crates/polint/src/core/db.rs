@@ -229,6 +229,8 @@ pub struct AnalysisDb {
     /// A rule of the run asks for flows over TypeScript, so the graph keeps the names
     /// of library calls the call graph does not show.
     reads_flow_names: bool,
+    /// Flows follow values through the code of the packages the configuration names.
+    follows_packages: bool,
     corrected_calls: Option<Arc<CorrectedCalls>>,
     corrections_report: Option<Arc<crate::corrections::Report>>,
     defer_syntax_metadata: bool,
@@ -265,6 +267,7 @@ impl Clone for AnalysisDb {
             deferred_metric_metadata: self.deferred_metric_metadata,
             ts_flow_models: self.ts_flow_models.clone(),
             reads_flow_names: self.reads_flow_names,
+            follows_packages: self.follows_packages,
             corrected_calls: self.corrected_calls.clone(),
             corrections_report: self.corrections_report.clone(),
             defer_syntax_metadata: self.defer_syntax_metadata,
@@ -407,6 +410,7 @@ impl Default for AnalysisDb {
             deferred_syntax_metadata: Vec::new(),
             ts_flow_models: None,
             reads_flow_names: false,
+            follows_packages: false,
             corrected_calls: None,
             corrections_report: None,
             deferred_metric_metadata: false,
@@ -1764,6 +1768,10 @@ impl AnalysisDb {
 
     pub(crate) fn set_reads_flow_names(&mut self, reads: bool) {
         self.reads_flow_names = reads;
+    }
+
+    pub(crate) fn set_follows_packages(&mut self, follows: bool) {
+        self.follows_packages = follows;
     }
 
     pub(crate) fn semantic_constraints(&self) -> &[ConstraintFact] {
@@ -7566,6 +7574,10 @@ impl crate::analysis_neutral::AnalysisHost for AnalysisDb {
 
     fn reads_flow_names(&self) -> bool {
         self.reads_flow_names
+    }
+
+    fn follows_packages(&self) -> bool {
+        self.follows_packages
     }
 
     fn library_calls(&self) -> &[LibraryCall] {

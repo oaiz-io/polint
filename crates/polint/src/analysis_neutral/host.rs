@@ -571,6 +571,11 @@ pub trait AnalysisHost: FactDatabase {
         false
     }
 
+    /// Whether flows follow values through the code of packages the configuration names.
+    fn follows_packages(&self) -> bool {
+        false
+    }
+
     /// Whether in-memory derived providers may skip hashing their full output
     /// tables because no downstream cache or report reads their output digests.
     fn skip_in_memory_digests(&self) -> bool {

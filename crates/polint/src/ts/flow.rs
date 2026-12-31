@@ -6,6 +6,7 @@
 //! is passed to an open call or a named construct; where it can come out, the
 //! slot is marked as coming from outside. The solver reports both.
 
+mod apart;
 mod body;
 mod definitions;
 mod exposure;
@@ -145,6 +146,8 @@ struct Lowering<'db> {
     iterates: bool,
     /// The files with code that is run from text, which can write any variable.
     unseen_writers: HashSet<String>,
+    /// The code of packages is part of the program.
+    follows_packages: bool,
 }
 
 /// A requested module: its specifier without `node:`, and the scanned file it
@@ -421,6 +424,7 @@ impl<'db> Lowering<'db> {
             unread: Vec::new(),
             iterates: false,
             unseen_writers: HashSet::new(),
+            follows_packages: db.follows_packages(),
         }
     }
 
@@ -500,7 +504,19 @@ impl<'db> Lowering<'db> {
         self.program.link();
         let mut index = ProgramIndex::new(&self.program);
         names::settle(&mut self, &index);
-        exposure::settle(&mut self, &mut index);
+        let unused = exposure::settle(&mut self, &mut index);
+        if self.follows_packages {
+            let copies = apart::settle(&mut self.program, &index);
+            index = ProgramIndex::new(&self.program);
+            for (id, stmts) in &unused {
+                index.bodies[*id as usize].forget(stmts);
+            }
+            for (copy, original) in copies {
+                if let Some(stmts) = unused.get(&original) {
+                    index.bodies[copy as usize].forget(stmts);
+                }
+            }
+        }
         self.unread.sort();
         self.unread.dedup();
         TsFlowProgram {
