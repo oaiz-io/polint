@@ -3648,7 +3648,7 @@ impl<'p> Solver<'p> {
         for frame in top_frames.values().copied() {
             let function = self.frames[frame].function;
             for hit in self.frames[frame].hits.clone() {
-                let site = (function, hit.stmt, hit.sink);
+                let site = (self.program.written(function), hit.stmt, hit.sink);
                 if reported.contains(&site) {
                     continue;
                 }
@@ -3664,7 +3664,7 @@ impl<'p> Solver<'p> {
             let frame = self.summaries[&key].frame;
             let function = self.frames[frame].function;
             for hit in self.frames[frame].hits.clone() {
-                let site = (function, hit.stmt, hit.sink);
+                let site = (self.program.written(function), hit.stmt, hit.sink);
                 if reported.contains(&site) {
                     continue;
                 }
@@ -3784,7 +3784,7 @@ impl<'p> Solver<'p> {
             source_function: origin.function,
             source_pos,
             sink: self.query.sinks[hit.sink].clone(),
-            sink_function,
+            sink_function: self.program.written(sink_function),
             sink_pos,
             sink_argument: hit.argument.map(|position| {
                 let shape = self.program.function(sink_function).call_shape(hit.stmt);

@@ -64,6 +64,7 @@ pub(super) fn settle(program: &mut FlowProgram, index: &ProgramIndex) -> Vec<(Fn
         let copy_of: HashMap<FnId, FnId> = bodies.iter().copied().zip(first..).collect();
         for id in &bodies {
             let mut copy = program.functions[*id as usize].clone();
+            copy.copy_of = Some(*id);
             keep_only(&mut copy, |it| inside[it as usize] || given.contains(&it));
             for stmt in &mut copy.stmts {
                 redirect(&mut stmt.kind, &copy_of);

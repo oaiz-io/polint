@@ -62,6 +62,40 @@ fn programs() -> Vec<Program> {
     programs
 }
 
+/// An app of one file with a package `p`.
+fn app(app: &str, package: &str) -> crate::core::AnalysisDb {
+    let root = tempfile::tempdir().expect("a directory");
+    let app = format!("{HEAD}{app}");
+    let config = list("\"p\"");
+    write(
+        root.path(),
+        &[
+            (".polint.toml", &config),
+            ("src/io.d.ts", IO),
+            ("src/app.tsx", &app),
+            ("node_modules/p/index.js", package),
+        ],
+    );
+    run(root.path(), FLOWS).db
+}
+
+/// The value reaches the same line of the package for each call, once.
+#[test]
+fn a_sink_in_a_package_is_one_flow_however_many_calls_reach_it() {
+    let db = app(
+        "import { put } from \"p\";
+put(readA(), (v) => saveA(v));
+put(readA(), (v) => saveB(v));\n",
+        "export function put(v, f) { console.log(v); f(1); }\n",
+    );
+    let spec = FlowSpec::new().source(FlowSource::call_result("readA"));
+    let answer = crate::flow_queries::flows(&db, &spec.sink(FlowSink::call("console.log")));
+    let sinks: Vec<_> = answer.flows.iter().map(|flow| &flow.sink).collect();
+    assert_eq!(sinks.len(), 1, "{sinks:?}");
+    assert_eq!(sinks[0].path, "node_modules/p/index.js");
+    assert_eq!(sinks[0].function, "node_modules/p/index.js#put");
+}
+
 fn ask(db: &crate::core::AnalysisDb, from: &str, to: &str) -> FlowAnswer {
     let spec = FlowSpec::new().source(FlowSource::call_result(format!(
         "read{}",
