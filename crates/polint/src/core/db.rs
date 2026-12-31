@@ -1770,6 +1770,7 @@ impl AnalysisDb {
         self.reads_flow_names = reads;
     }
 
+    #[cfg(feature = "lang-typescript")]
     pub(crate) fn set_follows_packages(&mut self, follows: bool) {
         self.follows_packages = follows;
     }

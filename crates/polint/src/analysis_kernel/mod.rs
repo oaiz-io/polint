@@ -1800,7 +1800,7 @@ impl AnalysisKernel {
             ts_package_capture,
         } = run_scheduled_providers(
             &mut db,
-            &input,
+            input,
             input_snapshot,
             &enabled_providers,
             syntax_level_rule_check,
