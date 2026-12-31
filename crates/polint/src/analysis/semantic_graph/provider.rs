@@ -939,6 +939,10 @@ fn semantic_graph_output_digest(
             crate::analysis_neutral::AnalysisHost::reads_flow_names(db)
         ),
         format!(
+            "follows_packages={}",
+            crate::analysis_neutral::AnalysisHost::follows_packages(db)
+        ),
+        format!(
             "ts_direct_binding_parameters={}",
             ts_direct_binding_provider_parameter_digest()
         ),
@@ -1703,6 +1707,7 @@ loader = "node"
         .expect("sel cfg");
         let opts = crate::ts::module_graph::selection::SelectionOptions {
             workspace_excludes: None,
+            packages: None,
             implicit_app_include: None,
             implicit_app_scope: None,
             implicit_app_allowed_files: None,
@@ -1723,6 +1728,7 @@ loader = "node"
             &cache,
             &crate::analysis_neutral::solver::budget::SolverBudget::default(),
             false,
+            &mut Default::default(),
         )
         .expect("prepared projection");
 

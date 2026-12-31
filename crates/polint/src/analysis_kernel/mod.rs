@@ -200,7 +200,8 @@ fn ts_selection_issue_diagnostics(
                     "outside_root",
                     format!("target for `{}` escapes repository root", issue.specifier),
                 ),
-                SelectionOpenReason::WorkspaceExcluded(_) => return None,
+                SelectionOpenReason::WorkspaceExcluded(_)
+                | SelectionOpenReason::PackageNotNamed(_) => return None,
                 SelectionOpenReason::LooseNodeModulesFile(path) => (
                     "loose_node_modules_file",
                     format!(
@@ -270,6 +271,31 @@ fn ts_selection_issue_diagnostics(
         },
     ));
     diagnostics
+}
+
+/// A named package that was not analysed is said: what is given to it is lost there.
+#[cfg(feature = "lang-typescript")]
+fn unread_package_diagnostics(
+    selected: &crate::ts::module_graph::selection::SelectionOutput,
+    left_out: &BTreeMap<String, String>,
+) -> Vec<Diagnostic> {
+    use crate::ts::module_graph::selection::package_of_install;
+    let unread = selected.unread_packages.iter();
+    let unread = unread.map(|(name, why)| (name.as_str(), why.clone()));
+    let left_out = left_out.iter();
+    let left_out = left_out.map(|(install, why)| (package_of_install(install), why.clone()));
+    unread
+        .chain(left_out)
+        .map(|(name, why)| {
+            Diagnostic::info(
+                SCOPE_RULE_ID.to_string(),
+                "<workspace>",
+                crate::diagnostics::TextRange::point(1, 1),
+                format!("`{name}` was not analyzed for `[languages.ts] package_graphs`: {why}."),
+            )
+            .with_evidence("package", name.to_string())
+        })
+        .collect()
 }
 
 fn log_loaded_source_files(db: &AnalysisDb) {
@@ -1315,6 +1341,45 @@ impl AnalysisKernel {
         ts_resolver_config: crate::ts::module_graph::TsResolverConfig,
         capture_ts_package_flows: bool,
     ) -> anyhow::Result<PackageKernelOutput> {
+        // A named package whose graph cannot be built is left out, and the run starts again
+        // without it.
+        let mut left_out = BTreeMap::new();
+        loop {
+            let known = left_out.len();
+            let output = Self::run_without_packages(
+                &input,
+                rule_check,
+                validation_mode,
+                changed_only_changeset,
+                explicit_paths,
+                ts_resolver_config.clone(),
+                capture_ts_package_flows,
+                &mut left_out,
+            )?;
+            match output {
+                Some(output) => return Ok(output),
+                None if left_out.len() > known => {}
+                None => anyhow::bail!("a named package could neither be analyzed nor left out"),
+            }
+        }
+    }
+
+    /// Runs without the packages in `left_out`, by where they are installed. Gives nothing
+    /// when it found another one that has to be left out.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The arguments of one run, and the packages it does without."
+    )]
+    fn run_without_packages(
+        input: &KernelInput<'_>,
+        rule_check: bool,
+        validation_mode: ValidationMode,
+        changed_only_changeset: Option<&crate::core::ReviewChangeset>,
+        explicit_paths: Option<&[String]>,
+        ts_resolver_config: crate::ts::module_graph::TsResolverConfig,
+        capture_ts_package_flows: bool,
+        left_out: &mut BTreeMap<String, String>,
+    ) -> anyhow::Result<Option<PackageKernelOutput>> {
         let active_demand = input.plan.active_demand();
         let run_cross_file_analysis = active_demand.iter().any(|demand| demand.is_cross_file());
         let rule_scope =
@@ -1361,6 +1426,8 @@ impl AnalysisKernel {
         };
         let wants_call_graph = active_demand.contains(&FactDemand::CallGraph);
         #[cfg(feature = "lang-typescript")]
+        let mut names_packages = false;
+        #[cfg(feature = "lang-typescript")]
         let (
             selected_ts,
             discovered_non_ts,
@@ -1373,18 +1440,37 @@ impl AnalysisKernel {
                 crate::ts::module_graph::selection::TsSelectionConfig::from_settings(
                     &input.loaded.config.languages.ts,
                 )?;
-            let use_package_graphs =
-                selection_config.package_graphs && wants_call_graph && !capture_ts_package_flows;
+            let named = selection_config.packages.as_ref();
+            let use_package_graphs = selection_config.package_graphs
+                && (wants_call_graph
+                    || (named.is_some() && active_demand.contains(&FactDemand::DataFlow)))
+                && !capture_ts_package_flows;
+            let package_excludes = crate::fs::build_named_package_exclude_set(input.loaded)?;
+            // The walk applies the patterns to the files of named packages; the load does not
+            // apply them again.
+            names_packages = named.is_some() && use_package_graphs;
+            let packages = named.filter(|_| use_package_graphs).map(|names| {
+                crate::ts::module_graph::selection::NamedPackages {
+                    names,
+                    excludes: package_excludes.as_ref(),
+                    left_out,
+                }
+            });
             let resolver =
-                if ts_resolver_config == crate::ts::module_graph::TsResolverConfig::Conservative {
-                    selection_config.resolver.clone()
-                } else {
+                if ts_resolver_config != crate::ts::module_graph::TsResolverConfig::Conservative {
                     ts_resolver_config
+                } else if packages.is_some() {
+                    crate::ts::module_graph::TsResolverConfig::WithPackages(Box::new(
+                        selection_config.resolver.clone(),
+                    ))
+                } else {
+                    selection_config.resolver.clone()
                 };
             if selection_config.is_entry_driven() {
                 let ts_exclude_set = crate::fs::build_ts_selection_exclude_set(input.loaded)?;
                 let options = crate::ts::module_graph::selection::SelectionOptions {
                     workspace_excludes: ts_exclude_set.as_ref(),
+                    packages,
                     implicit_app_include: None,
                     implicit_app_scope: None,
                     implicit_app_allowed_files: None,
@@ -1398,12 +1484,17 @@ impl AnalysisKernel {
                         &resolver,
                         &options,
                     )?;
-                let diags =
+                if !selected.unreadable_packages.is_empty() {
+                    left_out.extend(selected.unreadable_packages);
+                    return Ok(None);
+                }
+                let mut diags =
                     ts_selection_issue_diagnostics(&selected.issues, &selected.excluded_files);
+                diags.extend(unread_package_diagnostics(&selected, left_out));
                 (
                     Some(selected),
                     None,
-                    ts_exclude_set,
+                    ts_exclude_set.filter(|_| packages.is_none()),
                     diags,
                     resolver,
                     use_package_graphs,
@@ -1434,6 +1525,7 @@ impl AnalysisKernel {
                     let app_include = input.loaded.include_set()?;
                     let options = crate::ts::module_graph::selection::SelectionOptions {
                         workspace_excludes: ts_exclude_set.as_ref(),
+                        packages,
                         implicit_app_include: Some(&app_include),
                         implicit_app_scope: rule_scope.as_ref().map(|s| &s.glob_set),
                         implicit_app_allowed_files: Some(&discovered_app_ts),
@@ -1447,12 +1539,17 @@ impl AnalysisKernel {
                             &resolver,
                             &options,
                         )?;
-                    let diags =
+                    if !selected.unreadable_packages.is_empty() {
+                        left_out.extend(selected.unreadable_packages);
+                        return Ok(None);
+                    }
+                    let mut diags =
                         ts_selection_issue_diagnostics(&selected.issues, &selected.excluded_files);
+                    diags.extend(unread_package_diagnostics(&selected, left_out));
                     (
                         Some(selected),
                         Some(non_ts),
-                        ts_exclude_set,
+                        ts_exclude_set.filter(|_| packages.is_none()),
                         diags,
                         resolver,
                         true,
@@ -1474,6 +1571,8 @@ impl AnalysisKernel {
         let effective_ts_resolver_config = ts_resolver_config;
         #[cfg(not(feature = "lang-typescript"))]
         let use_package_graphs = false;
+        #[cfg(not(feature = "lang-typescript"))]
+        let _ = left_out;
         let _ = (wants_call_graph, use_package_graphs);
 
         let eligible_changed_only_changeset = changed_only_changeset.filter(|_| {
@@ -1528,6 +1627,7 @@ impl AnalysisKernel {
                     input.loaded,
                     rule_scope.as_ref(),
                     &selected.whole_source_files,
+                    ts_exclude_set.as_ref(),
                     syntax_level_rule_check,
                 );
             }
@@ -1594,13 +1694,21 @@ impl AnalysisKernel {
         let (mut db, load_diagnostics) = loaded?;
         db.set_syntax_restore_mask(syntax_restore_mask);
         log_loaded_source_files(&db);
+        #[cfg(feature = "lang-typescript")]
+        db.set_follows_packages(
+            names_packages && provider::graph_data_flow_requested(input.plan, &db),
+        );
 
+        #[cfg(feature = "lang-typescript")]
+        let mut unbuilt = BTreeMap::new();
         #[cfg(feature = "lang-typescript")]
         let prepared_ts_package_projection = if use_package_graphs
             && enabled_providers.contains("polint.semantic_graph")
             && let Some(selected) = selected_ts.as_ref()
-            // A stored graph does not have the names of library calls flows read.
-            && !(provider::graph_data_flow_requested(input.plan, &db)
+            // Where the packages are not named, joined graphs do not have the names of
+            // library calls that flows read.
+            && !(!crate::analysis_neutral::AnalysisHost::follows_packages(&db)
+                && provider::graph_data_flow_requested(input.plan, &db)
                 && crate::ts::constraints::platform::names_calls_for_flows(
                     selected.resolved_requests.keys().map(|(_, module, _)| module.as_str()),
                 )) {
@@ -1612,10 +1720,20 @@ impl AnalysisKernel {
                 input.cache,
                 &solver_budget,
                 input.parallel,
+                &mut unbuilt,
             )
         } else {
             None
         };
+        #[cfg(feature = "lang-typescript")]
+        // Where only the app's own graph is missing, the same files are analyzed as one
+        // program, with the same answers.
+        unbuilt.remove(".");
+        #[cfg(feature = "lang-typescript")]
+        if names_packages && !unbuilt.is_empty() {
+            left_out.append(&mut unbuilt);
+            return Ok(None);
+        }
         #[cfg(not(feature = "lang-typescript"))]
         let prepared_ts_package_projection = None;
 
@@ -1677,7 +1795,7 @@ impl AnalysisKernel {
             ts_package_capture,
         } = run_scheduled_providers(
             &mut db,
-            &input,
+            input,
             input_snapshot,
             &enabled_providers,
             syntax_level_rule_check,
@@ -1750,7 +1868,7 @@ impl AnalysisKernel {
         #[cfg(test)]
         let run_report = run_report.with_scc_closure_debug(scc_closure_debug);
 
-        Ok(PackageKernelOutput {
+        Ok(Some(PackageKernelOutput {
             output: KernelOutput {
                 db,
                 diagnostics,
@@ -1760,7 +1878,7 @@ impl AnalysisKernel {
                 runtime_blocked_rules,
             },
             ts_capture: ts_package_capture,
-        })
+        }))
     }
 
     #[cfg(test)]

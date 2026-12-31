@@ -4,6 +4,8 @@
 #[cfg(all(test, feature = "lang-go"))]
 mod go_tests;
 #[cfg(all(test, feature = "lang-typescript"))]
+mod package_tests;
+#[cfg(all(test, feature = "lang-typescript"))]
 mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -101,31 +103,32 @@ fn ts_flows(db: &AnalysisDb, spec: &FlowSpec, answer: &mut FlowAnswer) {
             .collect(),
         ..query
     };
-    let unknown = solve(program, lowered.index(), &external, &origins);
+    let unknown = lowered.unknown_origins(&origins, || {
+        let found = solve(program, lowered.index(), &external, &origins);
+        let sinks = found.flows.iter();
+        crate::ts::flow::UnknownOrigins {
+            sinks: sinks
+                .map(|flow| (flow.sink_function, flow.sink_pos))
+                .collect(),
+            // An origin the search did not get to is not shown either.
+            cut: found.unknowns.into_iter().filter(cuts_short).collect(),
+        }
+    });
     let reached: BTreeSet<(FnId, Pos)> = output
         .flows
         .iter()
         .map(|flow| (flow.sink_function, flow.sink_pos))
         .collect();
     let mut unknowns: BTreeSet<FlowUnknown> = unknown
-        .flows
+        .sinks
         .iter()
-        .filter(|flow| !reached.contains(&(flow.sink_function, flow.sink_pos)))
-        .map(|flow| FlowUnknown::UnknownOrigin {
-            function: program.function(flow.sink_function).name.clone(),
-            line: flow.sink_pos.line,
+        .filter(|sink| !reached.contains(sink))
+        .map(|(function, pos)| FlowUnknown::UnknownOrigin {
+            function: program.function(*function).name.clone(),
+            line: pos.line,
         })
         .collect();
-    // An origin the second question did not get to is not shown either.
-    unknowns.extend(unknown.unknowns.iter().filter_map(|cut| match cut {
-        Unknown::UnitBudget(_) | Unknown::Deadline | Unknown::CallDepth(_) => {
-            Some(sdk_unknown(cut))
-        }
-        Unknown::UntrackedValue { construct, .. } if construct == solver::NO_PATH => {
-            Some(sdk_unknown(cut))
-        }
-        _ => None,
-    }));
+    unknowns.extend(unknown.cut.iter().map(sdk_unknown));
     unknowns.extend(
         lowered
             .unread()
@@ -143,6 +146,16 @@ fn ts_flows(db: &AnalysisDb, spec: &FlowSpec, answer: &mut FlowAnswer) {
         .filter(|unknown| !said.contains(unknown))
         .collect::<Vec<_>>();
     answer.unknowns.extend(new);
+}
+
+/// Whether an unknown says that a search ended before it saw everything.
+#[cfg(feature = "lang-typescript")]
+fn cuts_short(unknown: &Unknown) -> bool {
+    match unknown {
+        Unknown::UnitBudget(_) | Unknown::Deadline | Unknown::CallDepth(_) => true,
+        Unknown::UntrackedValue { construct, .. } => construct == solver::NO_PATH,
+        _ => false,
+    }
 }
 
 /// The calls written with the name of a function that a correction rejected

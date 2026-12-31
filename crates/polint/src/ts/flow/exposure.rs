@@ -18,8 +18,12 @@ use crate::analysis_neutral::taint::ir::{
 };
 
 /// Marks the bodies outside code can call and the reads that are only possible, and
-/// keeps the elements of the lists it does not get at their positions.
-pub(super) fn settle(lowering: &mut Lowering<'_>, index: &mut ProgramIndex) {
+/// keeps the elements of the lists it does not get at their positions. Gives the
+/// statements of each body that do not count for that.
+pub(super) fn settle(
+    lowering: &mut Lowering<'_>,
+    index: &mut ProgramIndex,
+) -> HashMap<FnId, HashSet<u32>> {
     let methods = methods_of(lowering);
     let anywhere = std::mem::take(&mut lowering.anywhere);
     let skipped: HashSet<(FnId, u32)> = anywhere.iter().map(|(id, _, at)| (*id, *at)).collect();
@@ -44,8 +48,8 @@ pub(super) fn settle(lowering: &mut Lowering<'_>, index: &mut ProgramIndex) {
             unused.entry(id).or_default().insert(stmt);
         }
     }
-    for (id, stmts) in unused {
-        index.bodies[id as usize].forget(&stmts);
+    for (id, stmts) in &unused {
+        index.bodies[*id as usize].forget(stmts);
     }
     for (id, exposed) in functions.into_iter().enumerate() {
         lowering.program.functions[id].unsure.exposed = exposed;
@@ -66,6 +70,7 @@ pub(super) fn settle(lowering: &mut Lowering<'_>, index: &mut ProgramIndex) {
                 .insert(read.stmt);
         }
     }
+    unused
 }
 
 /// Each class's methods, by the body of the class's function.

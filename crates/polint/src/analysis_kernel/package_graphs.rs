@@ -14,6 +14,7 @@ use sha2::{Digest as _, Sha256};
 
 use super::AnalysisKernel;
 use crate::analysis_api::SourceFile;
+use crate::analysis_neutral::AnalysisHost;
 use crate::analysis_neutral::package_graph::{
     CanonicalHasher, EntryConfig, GraphKey, LocalRequestFingerprint, PackageIdentity,
     compute_package_local_fingerprint, install_of,
@@ -131,6 +132,9 @@ struct PackageBuildPlan<'a> {
 pub(crate) fn resolver_policy_label(config: &TsResolverConfig) -> String {
     match config {
         TsResolverConfig::Conservative => "conservative".to_string(),
+        TsResolverConfig::WithPackages(config) => {
+            format!("one build of a package, {}", resolver_policy_label(config))
+        }
         TsResolverConfig::Configured(profile) => {
             let mut hasher = CanonicalHasher::new("polint-ts-resolver-policy-v1");
             hasher.update_str_slice(&profile.shared_conditions);
@@ -279,6 +283,13 @@ fn compute_tree_link_digest(tree: &Tree) -> String {
     hasher.finalize_hex()
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("isolated package `{package}` exceeded solver budget: {events}")]
+struct OverBudget {
+    package: String,
+    events: String,
+}
+
 fn build_and_validate_single_package(
     plan: &PackageBuildPlan<'_>,
     db_ts_files: &BTreeMap<&str, &SourceFile>,
@@ -319,6 +330,18 @@ fn build_and_validate_single_package(
         resolver_config.clone(),
         inner_parallel,
     )?;
+    #[cfg(test)]
+    let small = SMALL_BUDGET.with_borrow(|small| small.contains(&plan.pkg.name));
+    #[cfg(test)]
+    let small_budget = SolverBudget {
+        points_to: crate::analysis_neutral::solver::budget::PointsToSubBudget {
+            max_steps: 1,
+            ..solver_budget.points_to
+        },
+        ..*solver_budget
+    };
+    #[cfg(test)]
+    let solver_budget = if small { &small_budget } else { solver_budget };
     let graph = export_with_identity(
         &pkg_out.db,
         pkg_out.ts_capture,
@@ -330,11 +353,11 @@ fn build_and_validate_single_package(
 
     if graph.budget.status != PointsToBudgetStatus::WithinBudget || !graph.budget.events.is_empty()
     {
-        anyhow::bail!(
-            "isolated package `{}` exceeded solver budget: {:?}",
-            plan.pkg.name,
-            graph.budget.events
-        );
+        return Err(OverBudget {
+            package: plan.pkg.name.clone(),
+            events: format!("{:?}", graph.budget.events),
+        }
+        .into());
     }
     validate_ts_package_graph(
         &graph,
@@ -413,8 +436,35 @@ fn publish_to_store(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static WHOLE_PROGRAM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SMALL_BUDGET: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `check` with a budget the graphs of these installed packages go over.
+#[cfg(test)]
+pub(crate) fn with_small_budget_for_test<T>(installs: &[&str], check: impl FnOnce() -> T) -> T {
+    let names = installs.iter().map(ToString::to_string).collect();
+    SMALL_BUDGET.set(names);
+    let result = check();
+    SMALL_BUDGET.take();
+    result
+}
+
+/// Runs `check` without joined graphs: every file is analysed as one program.
+#[cfg(test)]
+pub(crate) fn with_whole_program_for_test<T>(check: impl FnOnce() -> T) -> T {
+    WHOLE_PROGRAM.set(true);
+    let result = check();
+    WHOLE_PROGRAM.set(false);
+    result
+}
+
 /// Loads cached TS/JS package graphs or builds misses in isolation, then runs
 /// the shared pre-solve stitch projection ready for `polint.semantic_graph`.
+///
+/// The packages whose own graph could not be built are put into `unbuilt`, with the reason.
 ///
 /// Returns `None` on any unrecoverable mismatch, budget failure, or unpinnable
 /// input so the outer run falls back cleanly to ordinary whole-program analysis
@@ -426,7 +476,12 @@ pub(crate) fn prepare_ts_package_graph_projection(
     cache: &Cache,
     solver_budget: &SolverBudget,
     parallel: bool,
+    unbuilt: &mut BTreeMap<String, String>,
 ) -> Option<PreparedTsPackageGraphProjection> {
+    #[cfg(test)]
+    if WHOLE_PROGRAM.get() {
+        return None;
+    }
     let total_started = std::time::Instant::now();
     let mut stats = PackageGraphRunStats::default();
 
@@ -660,18 +715,31 @@ pub(crate) fn prepare_ts_package_graph_projection(
             Ok((key, rep_idx, graph))
         };
 
-        let built_results: Vec<anyhow::Result<(GraphKey, usize, TsPackageGraph)>> =
-            if parallel && misses.len() > 1 {
-                misses
-                    .par_iter()
-                    .map(|item| build_one(item, false))
-                    .collect()
+        type Built = (GraphKey, usize, TsPackageGraph);
+        let failed = |error: anyhow::Error, plan: &PackageBuildPlan<'_>| {
+            let over = error.is::<OverBudget>();
+            let why = if over {
+                "over the budget"
             } else {
-                misses
-                    .iter()
-                    .map(|item| build_one(item, parallel))
-                    .collect()
+                "its analysis failed"
             };
+            (plan.pkg.name.clone(), why.to_string(), error)
+        };
+        let built_results: Vec<Result<Built, (String, String, anyhow::Error)>> = if parallel
+            && misses.len() > 1
+        {
+            misses
+                .par_iter()
+                .map(|item| build_one(item, false).map_err(|error| failed(error, &plans[item.1])))
+                .collect()
+        } else {
+            misses
+                .iter()
+                .map(|item| {
+                    build_one(item, parallel).map_err(|error| failed(error, &plans[item.1]))
+                })
+                .collect()
+        };
 
         for result in built_results {
             match result {
@@ -689,15 +757,19 @@ pub(crate) fn prepare_ts_package_graph_projection(
                     }
                     resolved_by_key.insert(key, (Arc::new(graph), false));
                 }
-                Err(error) => {
+                Err((package, why, error)) => {
                     tracing::debug!(
                         target: "polint::kernel::package_graphs",
+                        package = %package,
                         error = %error,
-                        "isolated package build failed; falling back to whole-program analysis"
+                        "isolated package build failed"
                     );
-                    return finish_fallback("isolated package build failed", &mut stats);
+                    unbuilt.insert(package, why);
                 }
             }
+        }
+        if !unbuilt.is_empty() {
+            return finish_fallback("isolated package build failed", &mut stats);
         }
     }
 
@@ -730,7 +802,7 @@ pub(crate) fn prepare_ts_package_graph_projection(
             .map(|(name, graph)| (name.as_str(), graph.as_ref()))
             .collect();
 
-        match project_stitched_graphs(&project_inputs, &tree) {
+        match project_stitched_graphs(&project_inputs, &tree, AnalysisHost::follows_packages(db)) {
             Ok((_, projection)) => break (named_graphs, graph_keys, link_digest, projection),
             Err(StitchError::InvalidBoundary { package, reason }) => {
                 let can_retry = plans

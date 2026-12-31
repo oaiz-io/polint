@@ -505,8 +505,9 @@ no tracked value leaves the program. Test a rule on a flow you know.
 
 #### Limits in TypeScript and JavaScript
 
-- The analysis does not enter packages. What goes into one without a model is
-  `LeavesProgram`, and its result is assumed to hold what went in.
+- The analysis enters only the packages the settings name, see [Packages](#packages).
+  What goes into another one without a model is `LeavesProgram`, and its result is
+  assumed to hold what went in.
 - A sink is a function its model names. `fs-extra` is not `fs`: a path given to
   it is no `file` sink until a `[[ts_flow_sink]]` table names its functions.
 - Elements of an array are one place, except in a list of at most 16 elements that is
@@ -580,12 +581,109 @@ These are not followed, and named by an unknown value where something is lost:
   `useState`): `UntrackedValue`.
 - The fields of an object inside of a prop, a state or a row. They are not told apart:
   after `<Card user={{ name: x, kind: "a" }}/>` a flow of `x` also reaches `user.kind`.
-- `useReducer`, context, `useMutation`, `useInfiniteQuery`, and the `select` and
-  `initialData` of a query.
+- `useReducer`, context, `useInfiniteQuery`, and the `select` and `initialData` of a query.
+- `useMutation`, unless its package is named, see [Packages](#packages).
 - Which of several results a value is: when one query gives the rows of different pages
   and a component picks by a `kind`, the rows of each page can reach every page.
 - An element as a value: what `child.props` or `cloneElement` gives is of unknown origin.
 - A tag in a file that makes its elements with a function of the program (`@jsx`).
+
+#### Packages
+
+A package is outside code until `.polint.toml` names it:
+
+```toml
+[languages.ts]
+package_graphs = ["@tanstack/react-query"]
+```
+
+Then a flow goes into its code and out again: from `save.mutate(value)` through the
+package to the `mutationFn` that `useMutation` was given there, and on to what that
+function does. Nothing else has to be set. A package the named one needs is read too. Name
+the package an import begins with, also for `import { x } from "package/part"`.
+
+What `flows` finds inside the app without a list, it finds with one, with one exception: with
+the package's code in the program, a value can be seen to arrive whose path cannot be shown.
+Then the answer names the line (`UntrackedValue`, "a flow whose path is not known") and does
+not list the flow. An answer that was complete can become open, since the package can now be
+seen calling functions of the app.
+
+**Whether a package is followed depends on how it is written.** This was measured on React
+Query. What works in a package: callbacks that are kept in a variable, a closure or a field
+of a class and called later, private fields, a class with a base in another package, `async`
+functions, listeners in an array, a `Map` or a `Set`, and what `useState`, `useMemo` and
+`useSyncExternalStore` give back. What can end a flow today, and is said each time:
+
+- `call`, `apply` and `bind`, methods that are put on a `prototype`, and Node's own
+  `EventEmitter`;
+- `Object.assign` or a spread of a parameter (`{ ...options }`) that has the callback;
+- a promise whose `resolve` is kept and called later;
+- a callback that returns a function which the package then calls, but for simple cases, and
+  a function that a package gives back and the app calls at once with another one
+  (`wrap(f)()(x)`).
+
+So try a rule on a flow you know before you rely on it.
+
+Where polint has a model of a function, as of `useQuery`, the model answers and the code is
+not entered. Do not name `react`: polint knows its hooks, nothing more is found, and answers
+that were complete become open.
+
+**Each call keeps its own functions.** All calls of a package run the same code. polint
+gives every group of calls with the same functions a copy of that code, so the value of
+one `mutate` call does not come out in the `mutationFn` of another. A function of the app
+that passes a function on to a package (`const useSaver = (run) => useMutation({ mutationFn:
+run })`) is kept apart in the same way.
+
+What an answer says:
+
+- A flow through a package is at most `Conservative`. Its `steps` show the lines of the
+  package and of the app.
+- A sink inside a package is reported in the file of the package, once, however many calls
+  reach it. The line of the app is in the `steps`. A rule for `src/**` can report there.
+- A value that goes into a package is `LeavesProgram` too, named or not: another build of the
+  package, or another call, can do more with it than the code that was read.
+- A named package that was not read gets one `polint/scope` line with the reason.
+
+**Ask for places, not for pairs.** Whether a value reaches a place (a request, a write, a
+link) is as reliable through a package as inside the app. The link between a value and "its"
+function is not reliable in two common cases: when the app writes values into the query cache itself (`onMutate` with
+`setQueryData`, an optimistic update), and when it sends its mutations through one shared
+hook of its own. A value given to one mutation can then come out in other mutations too.
+
+- polint does not tell query keys apart. What is written into the cache can come out of every
+  query, and where a component gives a row of a query to another mutation, it goes on into
+  that one.
+- In a hook with `if (id) update.mutate(..) else insert.mutate(..)` both branches count. polint
+  does not look at the condition.
+- In an app that does both, nearly every call can seem to reach nearly every function.
+
+Such a flow is `Conservative`, and its `steps` pass the write to the cache or the shared
+hook. So a rule should ask whether a value reaches a kind of place, and name the source it
+means (`FlowSource::call_result("readToken")`), not every value a page has. A rule about the
+way a value takes should read the `steps`, and warn rather than stop a build.
+
+What else is not told apart, or lost between calls. Each of these leaves the answer open:
+
+- Two hooks that call the same helper of the app: what the helper keeps in a variable of
+  its own can come back to both. A hook around a hook, where each passes a function of its
+  own on, can mix the two as well.
+- What a package shares between its calls. Two objects over one list, one store or one
+  callback that is replaced count as apart: of `a.fire(x)`, which runs the functions given
+  to `a` and to `b`, only the one given to `a` is found. The same for a value that one call
+  with a callback leaves for another one with another callback, and for an object of the app
+  that is handed over beside a callback.
+- Very many calls. All copies together have at most 64 times the bodies the named packages
+  have. The groups of calls beyond that share the code: their values can reach the
+  functions of each other. Which groups these are depends on the order of the files.
+
+What it costs: with React Query, the first check of a test app with one flow question took
+about 1.7 times the CPU time (1.6 to 1.9) and up to 0.8 GB more memory. A repeated one took
+about 1.4 times (1.3 to 1.7), since the graph of a package is stored and read again. Another
+package can cost far more. **Name one package at a time and look at the time.** Libraries
+that keep the app's functions and call them later are what this is for. Libraries of user
+interface parts, renderers, editors and generated clients can take minutes and several
+gigabytes, and can push a question over its deadline.
+Flows of the app itself are then missing too, and the answer says so with `Deadline`.
 
 Three questions a rule of an app can ask:
 

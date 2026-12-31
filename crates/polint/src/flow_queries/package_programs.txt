@@ -1,0 +1,356 @@
+=== a callback a package calls | a>A | a>A
+import { run } from "p";
+run((v) => saveA(v), readA());
+--- p
+export function run(f, v) { f(v); }
+=== a callback a package keeps and calls later | a>A | a>A
+import { keep, fire } from "p";
+keep((v) => saveA(v));
+fire(readA());
+--- p
+let held;
+export function keep(f) { held = f; }
+export function fire(v) { held(v); }
+=== two calls with a function each | a>A b>B | a>A b>B
+import { box } from "p";
+const one = box((v) => saveA(v));
+const two = box((v) => saveB(v));
+one.send(readA());
+two.send(readB());
+--- p
+export function box(f) { return { send: (v) => f(v) }; }
+=== what a call keeps does not come out of another | a>A b>B | a>A b>B
+import { job } from "p";
+const one = job((v) => saveA(v));
+const two = job((v) => saveB(v));
+one.start(readA());
+two.start(readB());
+--- p
+export function job(run) {
+  let state = {};
+  const dispatch = (action) => {
+    const reduce = (before) => ({ ...before, value: action.value });
+    state = reduce(state);
+  };
+  return {
+    start(value) { dispatch({ value }); return this.again(); },
+    again() { return run(state.value); },
+  };
+}
+=== a function of the app that passes a function on | a>A b>B | a>A b>B
+import { box } from "p";
+function command(run) { return box((v) => run(v)); }
+const one = command((v) => saveA(v));
+const two = command((v) => saveB(v));
+one.send(readA());
+two.send(readB());
+--- p
+export function box(f) { return { send: (v) => f(v) }; }
+=== a function of the app that hands a function over as it is | a>A b>B | a>A b>B
+import { box } from "p";
+function command(run) { return box(run); }
+const one = command((v) => saveA(v));
+const two = command((v) => saveB(v));
+one.send(readA());
+two.send(readB());
+--- p
+export function box(f) { return { send: (v) => f(v) }; }
+=== an object the package made itself | a>A | a>A
+import { bus } from "p";
+bus.listen((v) => saveA(v));
+bus.set(readA());
+--- p
+function make() {
+  const state = {}; let listener;
+  return { set(v) { state.value = v; listener(state.value); }, listen(f) { listener = f; } };
+}
+export const bus = make();
+=== every reader of an object the package made itself | a>A a>B | a>A a>B
+import { bus } from "p";
+bus.set(readA());
+bus.each((v) => saveA(v));
+bus.each((v) => saveB(v));
+--- p
+function make() {
+  const state = {};
+  return { set(v) { state.value = v; }, each(f) { f(state.value); } };
+}
+export const bus = make();
+=== one list for every function the package gets | a>A a>B | a>A a>B
+import { add, box, fire } from "p";
+box((v) => saveB(v));
+add((v) => saveA(v));
+fire(readA());
+--- p
+const all = [];
+export function add(f) { all.push(f); }
+export function fire(v) { for (const f of all) f(v); }
+export function box(f) { add(f); }
+=== objects that share a list count as apart | a>A a>B | a>A
+import { box } from "p";
+const one = box((v) => saveA(v));
+const two = box((v) => saveB(v));
+one.fire(readA());
+two.fire("x");
+--- p
+const all = [];
+export function box(f) { all.push(f); return { fire(v) { for (const g of all) g(v); } }; }
+=== a kept closure returns the value of the call that made it | a>A | -
+import { put, take } from "p";
+put(readA(), (v) => saveB(v));
+saveA(take());
+--- p
+let held;
+export function put(v, f) { held = () => { f("x"); return v; }; }
+export function take() { return held(); }
+=== a promise of the package | a>A | a>A
+import { run } from "p";
+run(readA()).then((v) => saveA(v));
+--- p
+export async function run(v) { await null; return v; }
+=== what the package gives back | a>A b>B | a>A b>B
+import { id } from "p";
+saveA(id(readA()));
+saveB(id(readB()));
+--- p
+export function id(v) { return v; }
+=== a class with private fields | a>A | a>A
+import { Box } from "p";
+const box = new Box({ on: (v) => saveA(v) });
+box.send(readA());
+--- p
+export class Box {
+  #options;
+  constructor(options) { this.#options = options; }
+  send(v) { return this.#options.on(v); }
+}
+=== a class of another package as the base | a>A | a>A
+import { Box } from "p";
+const box = new Box({ on: (v) => saveA(v) });
+box.send(readA());
+--- p
+import { Base } from "q";
+export class Box extends Base { send(v) { return this.fire(v); } }
+--- q
+export class Base {
+  constructor(options) { this.options = options; }
+  fire(v) { this.options.on(v); }
+}
+=== an object another package made | a>A | a>A
+import { make } from "p";
+make((v) => saveA(v)).send(readA());
+--- p
+import { Box } from "q";
+export function make(f) { return new Box(f); }
+--- q
+export class Box { constructor(f) { this.f = f; } send(v) { this.f(v); } }
+=== an event emitter with a list for each name | a>A | a>A
+import { Emitter } from "p";
+const emitter = new Emitter();
+emitter.on("a", (v) => saveA(v));
+emitter.emit("a", readA());
+--- p
+export class Emitter {
+  constructor() { this.map = new Map(); }
+  on(name, f) { const list = this.map.get(name) ?? []; list.push(f); this.map.set(name, list); }
+  emit(name, v) { for (const f of this.map.get(name) ?? []) f(v); }
+}
+=== an event emitter with a set | a>A | a>A
+import { Emitter } from "p";
+const emitter = new Emitter();
+emitter.on((v) => saveA(v));
+emitter.emit(readA());
+--- p
+export class Emitter {
+  constructor() { this.all = new Set(); }
+  on(f) { this.all.add(f); }
+  emit(v) { this.all.forEach((f) => f(v)); }
+}
+=== two versions of one package | a>A b>B | a>A b>B
+import { Box } from "q";
+import { make } from "p";
+new Box((v) => saveA(v)).send(readA());
+make((v) => saveB(v)).send(readB());
+--- p
+import { Box } from "q";
+export function make(f) { return new Box(f); }
+--- q
+export class Box { constructor(f) { this.f = f; } send(v) { this.f(v); } }
+--- p/node_modules/q
+export class Box { constructor(g) { this.g = g; } send(v) { this.g(v); } }
+=== hook: an object in a state | a>A | a>A
+import { useBox } from "p";
+export function Page() {
+  const box = useBox((v) => saveA(v));
+  return <button onClick={() => box.send(readA())}/>;
+}
+--- p
+import * as React from "react";
+import { Box } from "q";
+export function useBox(f) { const [box] = React.useState(() => new Box(f)); return box; }
+--- q
+export class Box { constructor(f) { this.f = f; } send(v) { this.f(v); } }
+=== hook: a memo | a>A | a>A
+import { useBox } from "p";
+export function Page() {
+  const box = useBox((v) => saveA(v));
+  return <button onClick={() => box.send(readA())}/>;
+}
+--- p
+import { useMemo } from "react";
+export function useBox(f) { return useMemo(() => ({ send: (v) => f(v) }), [f]); }
+=== hook: an outside store | a>A | a>A
+import { useBox } from "p";
+export function Page() {
+  const box = useBox((v) => saveA(v));
+  return <button onClick={() => box.send(readA())}/>;
+}
+--- p
+import { useSyncExternalStore } from "react";
+import { Box } from "q";
+export function useBox(f) {
+  const box = new Box(f);
+  return useSyncExternalStore((change) => change, () => box.get(), () => box.get());
+}
+--- q
+export class Box {
+  constructor(f) { this.result = { send: (v) => f(v) }; }
+  get() { return this.result; }
+}
+=== hook: two components with an object each | a>A b>B | a>A b>B
+import { useBox } from "p";
+export function One() {
+  const box = useBox((v) => saveA(v));
+  return <button onClick={() => box.send(readA())}/>;
+}
+export function Two() {
+  const box = useBox((v) => saveB(v));
+  return <button onClick={() => box.send(readB())}/>;
+}
+--- p
+import * as React from "react";
+import { Box } from "q";
+export function useBox(f) {
+  const [box] = React.useState(() => new Box(f));
+  const send = React.useCallback((v) => box.send(v), [box]);
+  return { send };
+}
+--- q
+export class Box { constructor(f) { this.f = f; } send(v) { this.f(v); } }
+=== hook: a job that goes on from what it kept | a>A b>B | a>A b>B
+import { useJob } from "p";
+export function One() {
+  const job = useJob((v) => saveA(v));
+  return <button onClick={() => job.start(readA())}/>;
+}
+export function Two() {
+  const job = useJob((v) => saveB(v));
+  return <button onClick={() => job.start(readB())}/>;
+}
+--- p
+import * as React from "react";
+import { Job } from "q";
+export function useJob(f) {
+  const [job] = React.useState(() => new Job(f));
+  return { start: React.useCallback((v) => job.start(v), [job]) };
+}
+--- q
+export class Job {
+  #watchers = [];
+  constructor(f) { this.f = f; }
+  #dispatch(action) {
+    const reduce = (state) => ({ ...state, v: action.v });
+    this.state = reduce(this.state);
+    [1].forEach(() => { this.#watchers.forEach((it) => it.update(action)); });
+  }
+  watch(it) { this.#watchers.push(it); }
+  update(action) { this.last = action; }
+  again() { return this.start(this.state.v); }
+  start(v) { this.#dispatch({ v }); const go = () => this.f(v); return go(); }
+}
+=== an object that an object of the package gives | a>A b>B | a>A b>B
+import { connect } from "p";
+connect((v) => saveA(v)).child().send(readA());
+connect((v) => saveB(v)).child().send(readB());
+--- p
+export function connect(f) { return { child() { return { send(v) { f(v); } }; } }; }
+=== a method that gives its own object back | a>A b>B | a>A b>B
+import { connect } from "p";
+connect((v) => saveA(v)).child().child().send(readA());
+connect((v) => saveB(v)).child().child().send(readB());
+--- p
+class Channel {
+  constructor(f) { this.f = f; }
+  child() { return this; }
+  send(v) { this.f(v); }
+}
+export function connect(f) { return new Channel(f); }
+=== a function that a method gives for later | a>A b>B | a>A b>B
+import { connect } from "p";
+const one = connect((v) => saveA(v));
+const two = connect((v) => saveB(v));
+const first = one.wrap();
+const second = two.wrap();
+first(readA());
+second(readB());
+--- p
+export function connect(f) { return { wrap() { return (v) => f(v); } }; }
+=== a chain with a callback at each call | a>A b>B | a>A b>B
+import { connect } from "p";
+connect((v) => saveA(v)).map((v) => v).send(readA());
+connect((v) => saveB(v)).map((v) => v).send(readB());
+--- p
+export function connect(f) { return { map(g) { return { send(v) { f(g(v)); } }; } }; }
+=== a function given to an object that an object gave | a>A b>B | a>A b>B
+import { connect } from "p";
+const one = connect().channel();
+const two = connect().channel();
+one.on((v) => saveA(v));
+two.on((v) => saveB(v));
+one.send(readA());
+two.send(readB());
+--- p
+export function connect() {
+  return { channel() { let f; return { on(g) { f = g; }, send(v) { f(v); } }; } };
+}
+=== two objects of one client | a>A b>B | a>A b>B
+import { create } from "p";
+const client = create();
+const one = client.channel((v) => saveA(v));
+const two = client.channel((v) => saveB(v));
+one.send(readA());
+two.send(readB());
+--- p
+export function create() { return { channel(f) { return { send(v) { f(v); } }; } }; }
+=== functions given later to two objects of one client | a>A b>B | a>A b>B
+import { create } from "p";
+const client = create();
+const one = client.channel();
+const two = client.channel();
+one.on((v) => saveA(v));
+two.on((v) => saveB(v));
+one.send(readA());
+two.send(readB());
+--- p
+export function create() {
+  return { channel() { let f; return { on(g) { f = g; }, send(v) { f(v); } }; } };
+}
+=== hooks from one factory with a handler for all | a>A b>B | a>A b>B
+import { createHooks } from "p";
+const hooks = createHooks({ onError: (e) => { String(e); } });
+export function One() {
+  const save = hooks.useSave({ run: (v) => saveA(v) });
+  return <button onClick={() => save.start(readA())}/>;
+}
+export function Two() {
+  const save = hooks.useSave({ run: (v) => saveB(v) });
+  return <button onClick={() => save.start(readB())}/>;
+}
+--- p
+export function createHooks(all) {
+  return {
+    useSave(own) {
+      return { start: (v) => { try { own.run(v); } catch (e) { all.onError(e); } } };
+    },
+  };
+}

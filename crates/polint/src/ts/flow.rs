@@ -6,12 +6,14 @@
 //! is passed to an open call or a named construct; where it can come out, the
 //! slot is marked as coming from outside. The solver reports both.
 
+mod apart;
 mod body;
 mod definitions;
 mod exposure;
 mod names;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rayon::prelude::*;
 
@@ -20,13 +22,15 @@ use crate::analysis_neutral::AnalysisHost;
 use crate::analysis_neutral::entrypoints::facts::{EntrypointKind, EntrypointPrecision};
 use crate::analysis_neutral::ids::CallSiteId;
 use crate::analysis_neutral::lowering_index::LoweringIndex;
+use crate::analysis_neutral::package_graph::install_of;
 use crate::analysis_neutral::refined_calls::facts::RefinedCallEdgeFact;
 use crate::analysis_neutral::semantic_graph::store::LibraryCall;
 use crate::analysis_neutral::taint::index::ProgramIndex;
 use crate::analysis_neutral::taint::ir::{
     Algorithm, CallMode, Callee, FlowFunction, FlowProgram, FnId, Operand, Pos, Slot, Step, Stmt,
-    StmtKind, Sym,
+    StmtKind, Sym, ValueKinds,
 };
+use crate::analysis_neutral::taint::solver::{Matcher, Query, SinkSpec, Unknown};
 use crate::internal_core::{FileId, FunctionId};
 use crate::ts::PARSER_RECOVERY_CONSTRUCT;
 use crate::ts::mir::{Bytes, ValueMir, lower_ts_value_mir};
@@ -39,6 +43,23 @@ pub(crate) struct TsFlowProgram {
     program: FlowProgram,
     index: ProgramIndex,
     unread: Vec<Unread>,
+    origins: Mutex<Vec<(OriginsQuestion, Arc<UnknownOrigins>)>>,
+}
+
+/// What decides where values of unknown origin go: all of a question but its sources.
+#[derive(PartialEq)]
+struct OriginsQuestion {
+    sinks: Vec<SinkSpec>,
+    sanitizers: Vec<Matcher>,
+    k: usize,
+    untracked: ValueKinds,
+}
+
+/// The sinks that get a value whose origin the program does not show, and what cut the
+/// search for them short.
+pub(crate) struct UnknownOrigins {
+    pub(crate) sinks: Vec<(FnId, Pos)>,
+    pub(crate) cut: Vec<Unknown>,
 }
 
 /// Source no body of the program covers.
@@ -69,6 +90,41 @@ impl TsFlowProgram {
 
     pub(crate) fn unread(&self) -> &[Unread] {
         &self.unread
+    }
+
+    /// Where values of unknown origin go for a query, worked out once for all questions
+    /// that differ only in their sources. A search the time cut short is not kept: another
+    /// question can have more of it left.
+    pub(crate) fn unknown_origins(
+        &self,
+        query: &Query,
+        solve: impl FnOnce() -> UnknownOrigins,
+    ) -> Arc<UnknownOrigins> {
+        let question = OriginsQuestion {
+            sinks: query.sinks.clone(),
+            sanitizers: query.sanitizers.clone(),
+            k: query.k,
+            untracked: query.untracked,
+        };
+        let known = |kept: &[(OriginsQuestion, Arc<UnknownOrigins>)]| {
+            let known = kept.iter().find(|(asked, _)| *asked == question);
+            known.map(|(_, origins)| Arc::clone(origins))
+        };
+        let kept = || self.origins.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(origins) = known(&kept()) {
+            return origins;
+        }
+        let origins = Arc::new(solve());
+        let mut kept = kept();
+        if known(&kept).is_none() && !origins.cut.contains(&Unknown::Deadline) {
+            kept.push((question, Arc::clone(&origins)));
+        }
+        origins
+    }
+
+    #[cfg(test)]
+    pub(crate) fn origins_asked(&self) -> usize {
+        self.origins.lock().expect("no test panicked").len()
     }
 }
 
@@ -145,6 +201,8 @@ struct Lowering<'db> {
     iterates: bool,
     /// The files with code that is run from text, which can write any variable.
     unseen_writers: HashSet<String>,
+    /// The code of packages is part of the program.
+    follows_packages: bool,
 }
 
 /// A requested module: its specifier without `node:`, and the scanned file it
@@ -153,6 +211,10 @@ struct Lowering<'db> {
 struct Module<'db> {
     name: &'db str,
     file: Option<&'db str>,
+    /// The file is one of a package that a file of the app requests. The module stays
+    /// code from outside, with the name models know it by, and what the file has comes
+    /// beside that: a list of packages only adds to what is known of the app.
+    package: bool,
 }
 
 /// An imported name.
@@ -307,12 +369,28 @@ impl<'db> Lowering<'db> {
             .iter()
             .filter_map(|import| Some((import.import, *scripts.get(&import.target_node?)?)))
             .collect();
+        // The one build of a package that is read, where an import may load others.
+        let builds: HashMap<_, _> = db
+            .resolved_imports()
+            .iter()
+            .filter_map(|import| match import.alternatives[..] {
+                [build] => Some((import.import, *scripts.get(&build)?)),
+                _ => None,
+            })
+            .filter(|(_, path)| install_of(path).0 != ".")
+            .collect();
         let mut requests = HashMap::new();
         let mut modules = HashMap::new();
+        let follows_packages = db.follows_packages();
+        let of_app = |path: &str| install_of(path).0 == ".";
         for import in db.imports() {
+            let builds = builds.get(&import.id).copied().filter(|_| follows_packages);
+            let file = targets.get(&import.id).copied().or(builds);
+            let from_app = paths.get(&import.file).is_some_and(|path| of_app(path));
             let module = Module {
                 name: import.path.strip_prefix("node:").unwrap_or(&import.path),
-                file: targets.get(&import.id).copied(),
+                file,
+                package: follows_packages && from_app && file.is_some_and(|path| !of_app(path)),
             };
             requests.insert((import.file, import.span.start_byte), module);
             modules
@@ -421,6 +499,7 @@ impl<'db> Lowering<'db> {
             unread: Vec::new(),
             iterates: false,
             unseen_writers: HashSet::new(),
+            follows_packages,
         }
     }
 
@@ -500,13 +579,26 @@ impl<'db> Lowering<'db> {
         self.program.link();
         let mut index = ProgramIndex::new(&self.program);
         names::settle(&mut self, &index);
-        exposure::settle(&mut self, &mut index);
+        let unused = exposure::settle(&mut self, &mut index);
+        if self.follows_packages {
+            let copies = apart::settle(&mut self.program, &index);
+            index = ProgramIndex::new(&self.program);
+            for (id, stmts) in &unused {
+                index.bodies[*id as usize].forget(stmts);
+            }
+            for (copy, original) in copies {
+                if let Some(stmts) = unused.get(&original) {
+                    index.bodies[copy as usize].forget(stmts);
+                }
+            }
+        }
         self.unread.sort();
         self.unread.dedup();
         TsFlowProgram {
             program: self.program,
             index,
             unread: self.unread,
+            origins: Mutex::default(),
         }
     }
 

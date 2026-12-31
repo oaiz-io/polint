@@ -41,6 +41,7 @@ use crate::analysis_neutral::semantic_graph::build::{
 use crate::analysis_neutral::semantic_graph::constraints::{ConstraintFact, ConstraintKind};
 use crate::analysis_neutral::solver::budget::SolverBudget;
 use crate::internal_core::StableKeyInterner;
+use crate::ts::points_to::package_graph::FlowSpan;
 use crate::ts::semantic_graph_build::{
     FunctionHandle, TsRequestResolution, ValueFlowFileInput, ValueFlowProjectionHost,
     project_value_flows_shared, should_retain_base_constraint,
@@ -284,6 +285,16 @@ pub(crate) struct ProjectedSignatureNodes {
     pub(crate) ret: Option<SemanticNodeId>,
 }
 
+/// A library call the call graph does not show, by the path of its file, with the function
+/// of the program it runs, if it runs one.
+#[derive(Debug, Clone)]
+pub(crate) struct NamedLibraryCall {
+    pub(crate) file: String,
+    pub(crate) span: FlowSpan,
+    pub(crate) name: String,
+    pub(crate) run: Option<SemanticNodeId>,
+}
+
 /// Shared pre-solve output of stitching package graphs: projected nodes and
 /// their explicit semantic roles, per-package local-to-projected maps,
 /// projected constraints, updated function signatures, and open imports.
@@ -298,6 +309,8 @@ pub(crate) struct ProjectedStitch {
     pub(crate) constraints: Vec<ConstraintEntry>,
     pub(crate) signatures: BTreeMap<SemanticNodeId, ProjectedSignatureNodes>,
     pub(crate) open_imports: Vec<OpenImport>,
+    /// The library calls only the data flow reads.
+    pub(crate) library_calls: Vec<NamedLibraryCall>,
     pub(crate) restore_ms: u128,
     pub(crate) project_ms: u128,
 }
@@ -310,6 +323,9 @@ struct StitchProjectionHost {
     signatures: BTreeMap<SemanticNodeId, ProjectedSignatureNodes>,
     scratch: String,
     local_scratch: String,
+    follows_packages: bool,
+    /// By the index of the file.
+    library_calls: Vec<(usize, FlowSpan, String, Option<SemanticNodeId>)>,
 }
 
 impl StitchProjectionHost {
@@ -354,6 +370,25 @@ impl ValueFlowProjectionHost for StitchProjectionHost {
 
     fn needs_constraint_owners(&self) -> bool {
         true
+    }
+
+    fn flow_names(&self) -> bool {
+        self.follows_packages
+    }
+
+    fn follows_packages(&self) -> bool {
+        self.follows_packages
+    }
+
+    fn library_call(
+        &mut self,
+        file: usize,
+        span: FlowSpan,
+        name: &str,
+        run: Option<&FunctionHandle>,
+    ) {
+        let run = run.map(|function| function.node);
+        self.library_calls.push((file, span, name.to_string(), run));
     }
 
     fn intern_value_flow_place(&mut self, owner: &str, identity: &str) -> SemanticNodeId {
@@ -507,6 +542,7 @@ pub(crate) type NamedTsGraph<'a> = (&'a str, &'a TsPackageGraph);
 pub(crate) fn project_stitched_graphs<'a>(
     graphs: &[NamedTsGraph<'a>],
     tree: &Tree,
+    follows_packages: bool,
 ) -> Result<(Vec<NamedTsGraph<'a>>, ProjectedStitch), StitchError> {
     let mut graphs = graphs.to_vec();
     graphs.sort_by_key(|(name, _)| *name);
@@ -870,6 +906,8 @@ pub(crate) fn project_stitched_graphs<'a>(
         signatures,
         scratch,
         local_scratch: String::new(),
+        follows_packages,
+        library_calls: Vec::new(),
     };
     project_value_flows_shared(&mut host, file_inputs);
     let t_project = t0.elapsed().as_millis().saturating_sub(t_restore);
@@ -884,6 +922,16 @@ pub(crate) fn project_stitched_graphs<'a>(
             constraints: host.constraints,
             signatures: host.signatures,
             open_imports,
+            library_calls: host
+                .library_calls
+                .into_iter()
+                .map(|(file, span, name, run)| NamedLibraryCall {
+                    file: ordered_files[file].0.clone(),
+                    span,
+                    name,
+                    run,
+                })
+                .collect(),
             restore_ms: t_restore,
             project_ms: t_project,
         },
@@ -897,7 +945,7 @@ pub(crate) fn stitch_with_budget_and_timings(
     budget: &SolverBudget,
 ) -> Result<(Stitched, StitchTimings), StitchError> {
     let t0 = std::time::Instant::now();
-    let (graphs, projected) = project_stitched_graphs(graphs, tree)?;
+    let (graphs, projected) = project_stitched_graphs(graphs, tree, false)?;
     let t_restore = projected.restore_ms;
     let t_project = projected.project_ms;
     let mut constraints_entries = projected.constraints;

@@ -546,6 +546,23 @@ pub(crate) fn build_semantic_graph_with_prepared_ts_projection<H: AnalysisHost>(
         .inner
         .push_raw_constraints(interner, raw_constraints);
 
+    for call in &projection.library_calls {
+        let file = *file_by_path
+            .get(call.file.as_str())
+            .ok_or_else(|| format!("library call in unknown file `{}`", call.file))?;
+        let run = call.run.map(|node| {
+            let function = proj_fn_to_db_fn.get(&node).copied();
+            function
+                .ok_or_else(|| format!("library call `{}` runs an unmapped function", call.name))
+        });
+        builder.library_calls.push(LibraryCall {
+            file,
+            span: call.span,
+            name: call.name.clone(),
+            run: run.transpose()?,
+        });
+    }
+
     builder.project_adaptation_models(interner, adaptation_models);
     Ok(builder.into_output())
 }

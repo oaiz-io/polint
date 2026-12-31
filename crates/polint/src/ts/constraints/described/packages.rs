@@ -2,7 +2,9 @@
 //! Follow the solve's existing copy, argument, return and property links.
 //! These names never close a value or turn a possible call into an exact one.
 use super::*;
-use crate::ts::constraints::platform::{App, embedded, object_of_method, object_of_type};
+use crate::ts::constraints::platform::{
+    App, Callback, Operation, embedded, object_of_method, object_of_type,
+};
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub(super) enum Boundary {
@@ -275,7 +277,73 @@ impl Names {
     }
 }
 
+/// The label of the list a state hook gives: the state and the function that sets it.
+const STATE: &str = "react#state";
+
+/// What the hooks of a program with the code of packages give back, by the rows that say
+/// so. The call graph needs the values there: a package keeps its objects in them.
+#[derive(Default)]
+struct HookValues {
+    /// By the result of each call of a state hook: what the state begins with.
+    states: HashMap<usize, Vec<usize>>,
+    /// Reads of a state: the hook's result, and where the state goes.
+    reads: Vec<(usize, usize)>,
+    /// What a hook gives back as it is, and where that goes.
+    results: Vec<(usize, usize)>,
+}
+
+impl HookValues {
+    fn links(self) -> Vec<(usize, usize)> {
+        let mut links = self.results;
+        for (hook, dst) in self.reads {
+            let states = self.states.get(&hook).into_iter().flatten();
+            links.extend(states.map(|&src| (src, dst)));
+        }
+        links
+    }
+}
+
 impl Solve<'_> {
+    /// Adds what a call of a hook gives back of the function or value in `slot`.
+    fn add_hook_value(
+        &self,
+        hooks: &mut HookValues,
+        callback: &Callback,
+        slot: usize,
+        result: usize,
+    ) {
+        let Some(model) = &callback.value else {
+            return;
+        };
+        let state = matches!(model.operation, Some(Operation::State));
+        let gives = |value: &String| {
+            let call = value.strip_prefix("$call");
+            let call = call.and_then(|number| model.calls.get(number.parse::<usize>().ok()?));
+            call.is_some_and(|call| call.param == callback.param)
+        };
+        if !state && !model.returns.iter().any(gives) {
+            return;
+        }
+        let returned = self.sets[slot].iter().filter_map(|token| {
+            let Token::Function(file, span) = self.tokens[token as usize] else {
+                return None;
+            };
+            let key = (file as usize, FlowVar::Return(span));
+            self.index.get(&key).copied()
+        });
+        let mut values: Vec<usize> = returned.collect();
+        if state {
+            // Without a function to begin with, a state begins with the value itself.
+            if values.is_empty() {
+                values.push(slot);
+            }
+            hooks.states.entry(result).or_default().extend(values);
+        } else {
+            let values = values.into_iter().map(|value| (value, result));
+            hooks.results.extend(values);
+        }
+    }
+
     /// Keep a visited pair per name and place. Access paths are bounded by
     /// the namespace, export, and member steps or by a declared factory path.
     /// Returns whether a new link can carry names on another pass.
@@ -300,6 +368,8 @@ impl Solve<'_> {
         };
         let universe = self.sets.len();
         let mut links = Vec::new();
+        let follows_packages = !self.reads.links.is_empty();
+        let mut hooks = HookValues::default();
         let mut writes = HashMap::<(Boundary, usize), Vec<usize>>::new();
         let mut reads = Vec::new();
         let mut scheduled = HashMap::<usize, Vec<(usize, usize)>>::new();
@@ -357,7 +427,14 @@ impl Solve<'_> {
                 if other(node, &value) {
                     continue;
                 }
-                if let Some(member) = value.member(field, app, self.flow_names) {
+                if let Boundary::Client(name, own, _) = &value
+                    && follows_packages
+                    && name.as_ref() == STATE
+                    && field.as_ref() == "exact:0"
+                {
+                    hooks.reads.push((*own, load.dst));
+                }
+                if let Some(member) = value.member(field, app, self.reads.names) {
                     if !member.hidden() {
                         reads.push(((value.clone(), load.field), load.dst));
                     }
@@ -420,15 +497,16 @@ impl Solve<'_> {
                 for factory in app
                     .factories
                     .iter()
-                    .filter(|it| self.flow_names || !it.flow)
+                    .filter(|it| self.reads.names || !it.flow)
                 {
                     if factory.names.iter().any(|name| name == label) {
                         let result = factory.result.as_str().into();
                         let client = if factory.methods.is_empty() {
                             Boundary::Method(result, factory.flow)
                         } else {
-                            // Nothing asks which object a hidden name is of.
-                            let own = if factory.flow {
+                            // Nothing asks which object a hidden name is of, but for the
+                            // hooks.
+                            let own = if factory.flow && !follows_packages {
                                 usize::MAX
                             } else {
                                 call.result
@@ -440,7 +518,7 @@ impl Solve<'_> {
                 }
                 for callback in &app.callbacks {
                     if !callback.names.iter().any(|n| n == label)
-                        || (callback.flow && !self.flow_names)
+                        || (callback.flow && !self.reads.names)
                     {
                         continue;
                     }
@@ -465,6 +543,9 @@ impl Solve<'_> {
                     let candidates = slots.as_ref();
                     for &arg in candidates {
                         for slot in self.callback_slots(arg, callback) {
+                            if follows_packages {
+                                self.add_hook_value(&mut hooks, callback, slot, call.result);
+                            }
                             if callback.flow {
                                 let run = self.sets[slot].iter();
                                 let run = run.map(|token| self.tokens[token as usize]);
@@ -559,6 +640,19 @@ impl Solve<'_> {
             }
         }
         for (src, dst) in links {
+            self.edge(src, dst);
+        }
+        for (src, dst) in hooks.links() {
+            // The graph gets the value by the same way.
+            if let (Some((from, source)), Some((file, value))) = (self.vars[src], self.vars[dst])
+                && file != usize::MAX
+            {
+                let sources = &mut self.descriptions[file].element_sources;
+                sources.insert((value, Capture::Variable(from, source)));
+                if from != file && from != usize::MAX {
+                    self.descriptions[from].capture_sources.insert(source);
+                }
+            }
             self.edge(src, dst);
         }
         self.edges.len() != before

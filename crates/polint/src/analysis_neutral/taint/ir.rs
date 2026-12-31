@@ -233,6 +233,8 @@ pub(crate) struct FlowFunction {
     pub(crate) has: BTreeMap<Slot, BTreeSet<Sym>>,
     /// What the frontend could not settle.
     pub(crate) unsure: Unsure,
+    /// The body this one is a copy of. A place in a copy is the same place.
+    pub(crate) copy_of: Option<FnId>,
 }
 
 /// What a frontend leaves unsure about a body.
@@ -493,6 +495,11 @@ impl FlowProgram {
 
     pub(crate) fn function(&self, id: FnId) -> &FlowFunction {
         &self.functions[id as usize]
+    }
+
+    /// The body a place is reported in: the one a copy was made of.
+    pub(crate) fn written(&self, id: FnId) -> FnId {
+        self.function(id).copy_of.unwrap_or(id)
     }
 
     /// Callees named before their bodies were added become body references.

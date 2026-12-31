@@ -164,6 +164,16 @@ pub(crate) fn names_calls_for_flows<'a>(mut modules: impl Iterator<Item = &'a st
     modules.any(|module| named.contains(module))
 }
 
+/// Whether the model has rows for a package.
+pub(crate) fn describes_package(package: &str) -> bool {
+    let app = embedded().and_then(|platform| platform.app.as_ref());
+    let factories = app.into_iter().flat_map(|app| &app.factories);
+    let callbacks = app.into_iter().flat_map(|app| &app.callbacks);
+    let names = factories.map(|row| &row.names);
+    let mut names = names.chain(callbacks.map(|row| &row.names)).flatten();
+    names.any(|name| name.split_once('#').is_some_and(|it| it.0 == package))
+}
+
 /// The name the methods of a library's object go by, from the type written for it.
 pub(crate) fn object_of_type(name: &str) -> Option<&'static str> {
     let app = embedded()?.app.as_ref()?;
